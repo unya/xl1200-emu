@@ -34,9 +34,11 @@ extern "C" {
 #define EMU_HOOK_BREAK (1U << 2)
 #define EMU_HOOK_WATCH (1U << 3)
 
-#define EMU_MACHINE_MAX_SCSI     7U
-#define EMU_MACHINE_MAX_HOSTFWDS 16U
-#define EMU_SCRIPT_MAX_SOFT_KEYS 32U
+#define EMU_MACHINE_MAX_SCSI      7U
+#define EMU_MACHINE_MAX_ESDI      7U
+#define EMU_MACHINE_MAX_IO_BOARDS 3U
+#define EMU_MACHINE_MAX_HOSTFWDS  16U
+#define EMU_SCRIPT_MAX_SOFT_KEYS  32U
 
 typedef enum EmuClockPref {
     EMU_CLOCK_AUTO          = 0,
@@ -78,6 +80,11 @@ typedef struct EmuMachineConfig {
     size_t               num_hostfwds;
     char                 serial_a[256];
     char                 serial_b[256];
+    char                 serial_console[256];
+    uint32_t             io_boards;         /* 1..3 Merlin I/O boards (default 1 = IO0 only) */
+    EmuMachineScsiCfg    esdi[EMU_MACHINE_MAX_ESDI];      /* IO0 ESDI drives 1..7 (idx id-1) */
+    EmuMachineScsiCfg    io1_scsi[EMU_MACHINE_MAX_SCSI];  /* IO1 SCSI targets 0..6 */
+    EmuMachineScsiCfg    io1_esdi[EMU_MACHINE_MAX_ESDI];  /* IO1 ESDI drives 1..7 (idx id-1) */
     bool                 debug_local;
     char                 debug_tcp[256];
     uint64_t             ckpt_interval;

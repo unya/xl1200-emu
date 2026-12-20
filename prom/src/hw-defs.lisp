@@ -75,6 +75,19 @@
 (defconst PMA-SCSI-START-WRAP      #x4401A000) ; (wrap_seg<<3)|start_seg = (7<<3)|5 = 0x3D
 (defconst PMA-SCSI-DMA-COUNTER     #x4401B800) ; DMA word offset within segment
 
+;;; National DP8466 ESDI Disk Controller & 64 KiB IO0 SRAM DMA Ring
+(defconst PMA-ESDI-SRAM-BASE       #x40000000) ; 16,384 words = 64 KiB DMA ring (seg 0..3)
+(defconst PMA-ESDI-CABLE-STATUS    #x44014000) ; RO: Ext<15:10>, Int<9:8,3:0> (ack,status,idx,attn,sec,rdy)
+(defconst PMA-ESDI-CTRL            #x44015800) ; <7>=DMA_TX, <6>=CLR_TRIG, <5>=CLR_OVR, <4>=EN_HD, <3>=RST_8466_N, <2>=CLR_8466_IRQ
+(defconst PMA-ESDI-INT-RESP        #x44016800) ; R:<9:6>=drive-sel resp, <5:2>=cmd-complete; W: clear cable IRQ
+(defconst PMA-ESDI-START-WRAP      #x44018000) ; (wrap_seg<<3)|start_seg = (4<<3)|0 = 0x20
+(defconst PMA-ESDI-OVERRUN         #x44018800) ; DMA overrun pointer
+(defconst PMA-ESDI-TRIGGER         #x44019000) ; DMA trigger pointer
+(defconst PMA-ESDI-DMA-COUNTER     #x44019800) ; R: 15-bit (start<<12)|cnt<11:0>, W: cnt<11:0>
+(defconst PMA-DP8466-BASE          #x44020000) ; National DP8466 64-byte register window (+0x00..+0x3F)
+(defconst PMA-ESDI-IFACE-CTRL      #x44028000) ; <15:14>=cable_en, <13>=REQ, <12>=CMD_DATA, <11>=int_xfer, <10:8>=drv_sel
+(defconst PMA-ESDI-HEAD-SELECT     #x44030000) ; <3:0>=head select
+
 ;;; Boot Data Area (sysdf1 BOOT-DATA-AREA), 46 words into the Boot Spy Block set aside by
 ;;; the Boot ROM and named in *BOOT-SPY-BLOCK-ADDRESS* (0xFFFE0007). Located in the top 256
 ;;; words under FEP overlays (0xF8000F00..0xF8000FFF) above the boot stack, so Genera world
@@ -115,10 +128,19 @@
 (defconst VMA-G-FB-COL             #xF8008010) ; 1bpp framebuffer text cursor column (0..119)
 (defconst VMA-G-FB-ROW             #xF8008011) ; 1bpp framebuffer text cursor row (0..55)
 (defconst VMA-G-SLB-STATE          #xF8008012) ; DUSCC Ch.A SLB packet parser state (1 = await keycode)
-(defconst VMA-G-DEFAULT-TID        #xF8008013) ; Preferred default boot SCSI target (0..6 or -1)
-(defconst VMA-G-ELIGIBLE-CNT       #xF8008014) ; Number of eligible SCSI boot devices discovered
+(defconst VMA-G-DEFAULT-TID        #xF8008013) ; Preferred default boot SCSI target (0..6 or 255)
+(defconst VMA-G-ELIGIBLE-CNT       #xF8008014) ; Number of eligible boot devices discovered (ESDI+SCSI)
 (defconst VMA-G-KBD-RDPTR          #xF8008015) ; Next byte to read from AM9517 Ch.0 console ring (0..#x3FF)
-(defconst VMA-SCSI-SCAN-TBL        #xF8008040) ; 7 targets x 4 words (kind, boot_loc, blksize, flags)
+(defconst VMA-G-ACTIVE-BUS         #xF8008016) ; Active boot bus: 0=SCSI (units 7..13), 1=ESDI (units 0..6)
+(defconst VMA-G-ESDI-PORT          #xF8008017) ; Last probed ESDI radial port (0..3; cable = port>>1)
+(defconst VMA-G-ESDI-CYLS          #xF8008018) ; Last probed ESDI cylinders
+(defconst VMA-G-ESDI-HEADS         #xF8008019) ; Last probed ESDI heads
+(defconst VMA-G-ESDI-SPT           #xF800801A) ; Last probed ESDI sectors/track
+(defconst VMA-G-ESDI-TOTAL         #xF800801B) ; Last probed ESDI total 1280B blocks
+(defconst VMA-G-DEFAULT-DEV        #xF800801C) ; Preferred default boot unit (0..6=ESDI, 7..13=SCSI, 255=none)
+(defconst VMA-G-SCRATCH2           #xF800801D) ; General scratch
+(defconst VMA-SCSI-SCAN-TBL        #xF8008040) ; 7 targets x 4 words (kind, boot_loc, total_blocks, blksize)
+(defconst VMA-ESDI-SCAN-TBL        #xF8008060) ; 7 drives (id 1..7) x 8 words (kind, boot_loc, total_blks, cyls, heads, spt, port, flags)
 
 ;;; Scratch Buffers in Zone 31 RAM
 (defconst VMA-CD-SECTOR-BUF        #xF8008100) ; 512 words = 2,048 bytes (CD-ROM sector)

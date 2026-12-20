@@ -284,7 +284,7 @@ static void test_file_capture_and_reconfigure(void) {
     char err[128] = {0};
     assert(!serial_host_configure(&sh, 0U, "bogus:foo", err, sizeof(err)));
     assert(err[0] != '\0');
-    assert(!serial_host_configure(&sh, 2U, "none", err, sizeof(err)));
+    assert(!serial_host_configure(&sh, 3U, "none", err, sizeof(err)));
 
     /* Configure file capture on Ch.B */
     assert(serial_host_configure(&sh, 1U, spec, err, sizeof(err)));
@@ -369,6 +369,31 @@ static void test_script_buffer_mode(void) {
     }
     uint8_t extra = 0U;
     assert(!cb.poll_rx_byte(cb.ctx, 1U, &extra));
+
+    /* Console SLB channel 2U in script mode + HDLC frame script read/write */
+    Xl1200SerialExtCallbacks ext_cb;
+    serial_host_fill_ext_callbacks(&sh, &ext_cb);
+    assert(serial_host_configure(&sh, XL1200_SERIAL_CH_CONSOLE, "script", err, sizeof(err)));
+    serial_host_get_status(&sh, XL1200_SERIAL_CH_CONSOLE, &st);
+    assert(st.mode == SERIAL_MODE_SCRIPT);
+    assert(st.connected);
+    cb.on_tx_byte(cb.ctx, XL1200_SERIAL_CH_CONSOLE, (uint8_t)'Z');
+    uint8_t c2 = 0U;
+    assert(serial_host_script_read(&sh, XL1200_SERIAL_CH_CONSOLE, &c2, 1U) == 1U);
+    assert(c2 == (uint8_t)'Z');
+
+    const uint8_t tx_frame[5] = { 0x01U, 0x03U, 0xAAU, 0x55U, 0xF0U };
+    ext_cb.tx_frame(ext_cb.ctx, 1U, tx_frame, sizeof(tx_frame));
+    uint8_t got_frame[32] = {0};
+    assert(serial_host_script_read_frame(&sh, 1U, got_frame, sizeof(got_frame)) == sizeof(tx_frame));
+    assert(memcmp(got_frame, tx_frame, sizeof(tx_frame)) == 0);
+
+    const uint8_t rx_frame[4] = { 0xDEU, 0xADU, 0xBEU, 0xEFU };
+    assert(serial_host_script_write_frame(&sh, 1U, rx_frame, sizeof(rx_frame)));
+    size_t got_len = 0U;
+    assert(ext_cb.rx_frame(ext_cb.ctx, 1U, got_frame, sizeof(got_frame), &got_len));
+    assert(got_len == sizeof(rx_frame));
+    assert(memcmp(got_frame, rx_frame, sizeof(rx_frame)) == 0);
 
     serial_host_destroy(&sh);
     printf("PASS: test_script_buffer_mode\n");

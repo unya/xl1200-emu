@@ -1,13 +1,47 @@
 ;;;; SPDX-License-Identifier: MIT
-;;;; fepfs-boot.lisp — Boot Path A: FEPFS SCSI Hard Disk (FEP7:, Target 0)
+;;;; fepfs-boot.lisp — FEPFS Hard Disk Boot (ESDI FEP0..6: & SCSI FEP7..13:)
 ;;;;
 ;;;; Sequence:
-;;;;   1. INQUIRY + READ CAPACITY on Target 0
+;;;;   1. Probe ESDI drives 1..7 (FEP0..6:) and SCSI targets 0..6 (FEP7..13:)
 ;;;;   2. Read 1,280-byte sector 0 -> verify "LABL" magic (0x4C42414C LE)
 ;;;;   3. Extract fep_dpn (word 53) -> read FEPF file header at fep_dpn
 ;;;;   4. Flatten direct & indirect (FEPP, bit 24) extent table into VMA-EXTENT-TBL
 ;;;;   5. Stream pages via fep-load-and-verify-stream
-;;;;   6. Write BOOT-FEP-KERNEL-DPN = (7 << 27) | fep_dpn to 0xF8040975
+;;;;   6. Write BOOT-FEP-KERNEL-DPN = (unit << 27) | fep_dpn to 0xF8000F35
+
+;;; (bswap32 val) — byte-swap 32-bit integer (BE <-> LE)
+;;; Locals: lp0=v
+(defproc bswap32 (1 1)
+  (push-n-nils (imm 1))
+  (push (fp 2))
+  (pop (lp 0))
+  (push (lp 0))
+  (ldb (byte 8 0))
+  (lsh (imm 24))
+  (push (lp 0))
+  (ldb (byte 8 8))
+  (lsh (imm 16))
+  (logior (sp-pop))
+  (push (lp 0))
+  (ldb (byte 8 16))
+  (lsh (imm 8))
+  (logior (sp-pop))
+  (push (lp 0))
+  (ldb (byte 8 24))
+  (logior (sp-pop))
+  (ret-tos))
+
+;;; (fepfs-read-sector bus dev-id lba dst-vma) — read one 1,280-byte sector from SCSI (bus=0) or ESDI (bus=1)
+;;; Args: fp2=bus (0=SCSI, 1=ESDI), fp3=dev-id, fp4=lba, fp5=dst-vma
+(defproc fepfs-read-sector (4 4)
+  (push (fp 2))
+  (zerop (sp-pop))
+  (branch-false frs-esdi)
+  (call-val scsi-read10 (push (fp 3)) (push (fp 4)) (push-fixnum 1) (push-fixnum 1280) (push (fp 5)))
+  (ret-tos)
+(:label frs-esdi)
+  (call-val esdi-read-block (push (fp 3)) (push (fp 4)) (push (fp 5)))
+  (ret-tos))
 
 ;;; (fepfs-append-extent dpn npages) — append (dpn, npages) pair to VMA-EXTENT-TBL
 (defproc fepfs-append-extent (2 2)
@@ -85,18 +119,17 @@
   (branch fsnp-check)
 
 (:label fsnp-read)
-  ;; Read 1 block (1,280 bytes) at lba = ext-dpn + off from active VMA-G-TARGET
+  ;; Read 1 block (1,280 bytes) at lba = ext-dpn + off from active bus/device
   (push (lp 2))
   (push (lp 1))
   (add (sp-pop))
   (pop (lp 2))
-  (call-compiled-even scsi-read10)
+  (call-compiled-even fepfs-read-sector)
+  (gvar-get VMA-G-ACTIVE-BUS)
   (gvar-get VMA-G-TARGET)
   (push (lp 2))
-  (push-fixnum 1)
-  (push-fixnum 1280)
   (push (fp 2))
-  (finish-call-n :value 5)
+  (finish-call-n :value 4)
   (zerop (sp-pop))
   (branch-true fsnp-fail)
 
@@ -108,10 +141,16 @@
 (:label fsnp-fail)
   (ret-fixnum 0))
 
-;;; (fepfs-probe-target tid) — probe SCSI target TID (0..6) for a bootable FEPFS disk
-;;; Returns fep_dpn (>0) if valid direct-access disk with LABL + FEPF kernel header, else 0.
+;;; (fepfs-probe-target tid) — probe SCSI target TID (0..6) for a direct-access FEPFS disk
+;;; Always records total_blocks (word 2) & blksize (word 3) in VMA-SCSI-SCAN-TBL when a
+;;; direct-access disk answers READ CAPACITY (even if blank/unformatted).
+;;; Returns fep_dpn (>0) if valid bootable LABL + FEPF kernel header, else 0.
+;;; Locals: lp0=fep-dpn, lp1=total-blocks, lp2=blksize
 (defproc fepfs-probe-target (1 1)
-  (push-n-nils (imm 1))
+  (push-n-nils (imm 3))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 2) (push-fixnum 0))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 3) (push-fixnum 0))
+
   ;; 1. INQUIRY Target TID
   (call-val scsi-inquiry (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
@@ -122,10 +161,22 @@
   (zerop (sp-pop))
   (branch-false fpt-no)
 
-  ;; 2. READ CAPACITY Target TID
+  ;; 2. READ CAPACITY Target TID -> last_lba (BE word 0), blksize (BE word 1)
   (call-val scsi-read-capacity (push (fp 2)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true fpt-no)
+
+  (call-compiled-even bswap32)
+  (gvar-get VMA-RAW-PAGE-BUF)
+  (finish-call-n :value 1)
+  (add (imm 1)) ; total_blocks = last_lba + 1
+  (pop (lp 1))
+  (call-compiled-even bswap32)
+  (gvar-get #xF8008401)
+  (finish-call-n :value 1)
+  (pop (lp 2)) ; blksize
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 2) (push (lp 1)))
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 3) (push (lp 2)))
 
   ;; 3. Read sector 0 (1,280 bytes) -> check "LABL" (0x4C42414C LE)
   (call-val scsi-read10 (push (fp 2)) (push-fixnum 0) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
@@ -160,19 +211,110 @@
 (:label fpt-no)
   (ret-fixnum 0))
 
-;;; (fepfs-boot-target tid fep-dpn) — load & verify IFEP kernel from FEPFS disk at SCSI TID (0..6)
-;;; Args: fp2=tid (0..6), fp3=fep-dpn
+;;; (fepfs-probe-esdi id) — probe ESDI drive ID (1..7) for presence and bootable FEPFS kernel
+;;; Populates VMA-ESDI-SCAN-TBL[id-1]: kind=3 (present blank/non-bootable) or 1 (bootable FEPFS).
+;;; Returns fep_dpn (>0) if bootable, else 0.
+;;; Locals: lp0=idx, lp1=fep-dpn
+(defproc fepfs-probe-esdi (1 1)
+  (push-n-nils (imm 2))
+  (push (fp 2))
+  (sub (imm 1))
+  (pop (lp 0)) ; idx = id - 1 (0..6)
+
+  ;; Clear table entry
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 1) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 2) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 3) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 4) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 5) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 6) (push-fixnum 0))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 7) (push-fixnum 0))
+
+  ;; 1. Probe ESDI hardware
+  (call-val esdi-probe-drive (push (fp 2)))
+  (zerop (sp-pop))
+  (branch-true fpe-no)
+
+  ;; Record geometry in VMA-ESDI-SCAN-TBL[idx] and mark present (kind=3)
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 3))
+  (call-compiled-even esdi-tbl-set)
+  (push (lp 0))
+  (push-fixnum 2)
+  (gvar-get VMA-G-ESDI-TOTAL)
+  (finish-call-n :effect 3)
+  (call-compiled-even esdi-tbl-set)
+  (push (lp 0))
+  (push-fixnum 3)
+  (gvar-get VMA-G-ESDI-CYLS)
+  (finish-call-n :effect 3)
+  (call-compiled-even esdi-tbl-set)
+  (push (lp 0))
+  (push-fixnum 4)
+  (gvar-get VMA-G-ESDI-HEADS)
+  (finish-call-n :effect 3)
+  (call-compiled-even esdi-tbl-set)
+  (push (lp 0))
+  (push-fixnum 5)
+  (gvar-get VMA-G-ESDI-SPT)
+  (finish-call-n :effect 3)
+  (call-compiled-even esdi-tbl-set)
+  (push (lp 0))
+  (push-fixnum 6)
+  (gvar-get VMA-G-ESDI-PORT)
+  (finish-call-n :effect 3)
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 7) (push-fixnum 1))
+
+  ;; 2. Read sector 0 -> check "LABL" (0x4C42414C LE)
+  (call-val esdi-read-block (push (fp 2)) (push-fixnum 0) (push-fixnum VMA-RAW-PAGE-BUF))
+  (zerop (sp-pop))
+  (branch-true fpe-no)
+  (gvar-get VMA-RAW-PAGE-BUF)
+  (push-fixnum #x4C42414C)
+  (equal-number (sp-pop))
+  (branch-false fpe-no)
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 7) (push-fixnum 3)) ; present | has_labl
+
+  ;; 3. Extract fep_dpn (LABL word 53 -> #xF8008435; mask <26:0>)
+  (gvar-get #xF8008435)
+  (ldb (byte 27 0))
+  (pop (lp 1))
+  (push (lp 1))
+  (zerop (sp-pop))
+  (branch-true fpe-no)
+
+  ;; 4. Verify FEPF header at fep_dpn
+  (call-val esdi-read-block (push (fp 2)) (push (lp 1)) (push-fixnum VMA-CD-SECTOR-BUF))
+  (zerop (sp-pop))
+  (branch-true fpe-no)
+  (gvar-get VMA-CD-SECTOR-BUF)
+  (push-fixnum #x46504546) ; "FEPF" LE
+  (equal-number (sp-pop))
+  (branch-false fpe-no)
+
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 0) (push-fixnum 1))
+  (call-void esdi-tbl-set (push (lp 0)) (push-fixnum 1) (push (lp 1)))
+  (push (lp 1))
+  (ret-tos)
+
+(:label fpe-no)
+  (ret-fixnum 0))
+
+;;; (fepfs-boot-disk bus dev-id fep-dpn boot-unit) — load & verify IFEP kernel from ESDI or SCSI FEPFS disk
+;;; Args: fp2=bus (0=SCSI, 1=ESDI), fp3=dev-id, fp4=fep-dpn, fp5=boot-unit (0..6 ESDI, 7..13 SCSI)
 ;;; Locals: lp0=fep-dpn, lp1=nent, lp2=i, lp3=w0, lp4=dpn, lp5=sub-n, lp6=j
 ;;; Returns 1 on success, 0 on error.
-(defproc fepfs-boot-target (2 2)
+(defproc fepfs-boot-disk (4 4)
   (push-n-nils (imm 7))
-  (gvar-store VMA-G-TARGET (push (fp 2)))
-  (push (fp 3))
+  (gvar-store VMA-G-ACTIVE-BUS (push (fp 2)))
+  (gvar-store VMA-G-TARGET (push (fp 3)))
+  (gvar-store VMA-G-BOOT-UNIT (push (fp 5)))
+  (push (fp 4))
   (pop (lp 0))
 
   ;; Read sector 0 (LABL) into VMA-RAW-PAGE-BUF and cache labl-color-startup-dpn (word 55)
   (gvar-store VMA-G-SCRATCH0 (push-fixnum 0))
-  (call-val scsi-read10 (push (fp 2)) (push-fixnum 0) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
+  (call-val fepfs-read-sector (push (fp 2)) (push (fp 3)) (push-fixnum 0) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true ftb-read-fepf)
   (gvar-get #xF8008437) ; LABL word 55 = labl-color-startup-dpn
@@ -182,7 +324,7 @@
 
 (:label ftb-read-fepf)
   ;; Re-read FEPF file header at fep_dpn into VMA-CD-SECTOR-BUF
-  (call-val scsi-read10 (push (fp 2)) (push (lp 0)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-CD-SECTOR-BUF))
+  (call-val fepfs-read-sector (push (fp 2)) (push (fp 3)) (push (lp 0)) (push-fixnum VMA-CD-SECTOR-BUF))
   (zerop (sp-pop))
   (branch-true ftb-fail)
   (gvar-get VMA-CD-SECTOR-BUF)
@@ -240,7 +382,7 @@
 
 (:label ftb-indirect)
   ;; Indirect FEPP block at lp4 -> read into VMA-RAW-PAGE-BUF; word 5 = sub_entries, 6.. = pairs
-  (call-val scsi-read10 (push (fp 2)) (push (lp 4)) (push-fixnum 1) (push-fixnum 1280) (push-fixnum VMA-RAW-PAGE-BUF))
+  (call-val fepfs-read-sector (push (fp 2)) (push (fp 3)) (push (lp 4)) (push-fixnum VMA-RAW-PAGE-BUF))
   (zerop (sp-pop))
   (branch-true ftb-fail)
   (gvar-get #xF8008405) ; word 5 = sub_entries
@@ -281,10 +423,7 @@
 (:label ftb-load)
   ;; Load & verify .fep kernel stream from flattened disk extents
   (call-void console-puts (push-locative str-load-fep-pfx))
-  (call-compiled-even console-put-uint)
-  (push (fp 2))
-  (add (imm 7))
-  (finish-call-n :effect 1)
+  (call-void console-put-uint (push (fp 5)))
   (call-void console-putln (push-locative str-load-disk-sfx))
   (call-void fb-draw-progress (push-fixnum 4))
   (merlin-led #x04)
@@ -293,9 +432,8 @@
   (zerop (sp-pop))
   (branch-true ftb-fail)
 
-  ;; Write BOOT-FEP-KERNEL-DPN = ((7 + tid) << 27) | (fep_dpn & 0x07FFFFFF) to 0xF8000F35
-  (push (fp 2))
-  (add (imm 7)) ; new_byte = unit (7..13)
+  ;; Write BOOT-FEP-KERNEL-DPN = (boot-unit << 27) | (fep_dpn & 0x07FFFFFF) to 0xF8000F35
+  (push (fp 5)) ; new_byte = boot-unit (0..6 ESDI, 7..13 SCSI)
   (push (lp 0))
   (ldb (byte 27 0)) ; target = dpn<26:0>
   (dpb (byte 5 27))
@@ -308,8 +446,7 @@
   (push (lp 4))
   (zerop (sp-pop))
   (branch-true ftb-done)
-  (push (fp 2))
-  (add (imm 7))
+  (push (fp 5))
   (push (lp 4))
   (ldb (byte 27 0))
   (dpb (byte 5 27))
@@ -320,3 +457,25 @@
 
 (:label ftb-fail)
   (ret-fixnum 0))
+
+;;; (fepfs-boot-target tid fep-dpn) — boot SCSI FEPFS disk at TID (0..6) -> FEP7..13:
+(defproc fepfs-boot-target (2 2)
+  (call-compiled-even fepfs-boot-disk)
+  (push-fixnum 0)
+  (push (fp 2))
+  (push (fp 3))
+  (push (fp 2))
+  (add (imm 7))
+  (finish-call-n :value 4)
+  (ret-tos))
+
+;;; (fepfs-boot-esdi id fep-dpn) — boot ESDI FEPFS disk at ID (1..7) -> FEP0..6:
+(defproc fepfs-boot-esdi (2 2)
+  (call-compiled-even fepfs-boot-disk)
+  (push-fixnum 1)
+  (push (fp 2))
+  (push (fp 3))
+  (push (fp 2))
+  (sub (imm 1))
+  (finish-call-n :value 4)
+  (ret-tos))

@@ -1,5 +1,5 @@
 ;;;; SPDX-License-Identifier: MIT
-;;;; boot-prom.lisp — Clean-Room Open-Source XL1200 SCSI & ISO-9660 CD-ROM Boot PROM
+;;;; boot-prom.lisp — Clean-Room Open-Source XL1200 ESDI, SCSI & ISO-9660 CD-ROM Boot PROM v1.2
 ;;;;
 ;;;; Assembles via tools/ivasm/ into a standard checksummed IFEP prom container
 ;;;; (custom-rom.dump + split 64 KiB Low 115988 / High 115989 EPROMs).
@@ -17,8 +17,10 @@
     (:include "entry.lisp")
     (:include "console.lisp")
     (:include "scsi-wd33c93a.lisp")
+    (:include "esdi-dp8466.lisp")
     (:include "fep-loader.lisp")
     (:include "fepfs-boot.lisp")
+    (:include "fepfs-format.lisp")
     (:include "iso9660-boot.lisp")
     (:include "boot-main.lisp")
     (:include "font8x8.lisp")))

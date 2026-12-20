@@ -119,16 +119,12 @@ static inline uint8_t ephemeral_group_bit(IvoryWord word) {
     return (uint8_t)(1U << group);
 }
 
-static inline bool is_board1_pma(uint32_t pma) {
-    return pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= UINT32_C(0x5FFFFFFF);
-}
-
 static inline bool is_exp_mem_pma(uint32_t pma) {
     return pma >= MERLIN_MEM_BOARD0_BASE_PMA && pma <= MERLIN_MEM_EXP_END_PMA;
 }
 
 static inline bool is_merlin_mmio_pma(uint32_t pma) {
-    if (is_board1_pma(pma) || is_exp_mem_pma(pma)) {
+    if (is_exp_mem_pma(pma)) {
         return false;
     }
     if (pma >= MERLIN_TIMER_BASE_PMA && pma < MERLIN_MEM_BOARD0_BASE_PMA) {
@@ -138,7 +134,7 @@ static inline bool is_merlin_mmio_pma(uint32_t pma) {
         pma < MERLIN_VRAM_BASE_PMA) {
         return true;
     }
-    if (pma >= UINT32_C(0x60000000)) {
+    if (pma >= MERLIN_IO_BOARD1_BASE_PMA) {
         return true;
     }
     return false;
@@ -610,7 +606,8 @@ IvoryStatus ivory_mem_raw_read_pma(IvoryMem *mem, uint32_t pma, IvoryWord *out) 
         return IVORY_OK;
     }
 
-    if (is_board1_pma(pma)) {
+    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_IO_BOARD1_END_PMA &&
+        (!mem->board || !mem->board->extra_io[0])) {
         return IVORY_ERR_BUS_FAULT;
     }
 
@@ -702,7 +699,8 @@ IvoryStatus ivory_mem_raw_write_pma(IvoryMem *mem, uint32_t pma, IvoryWord val) 
         return IVORY_OK;
     }
 
-    if (is_board1_pma(pma)) {
+    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_IO_BOARD1_END_PMA &&
+        (!mem->board || !mem->board->extra_io[0])) {
         return IVORY_ERR_BUS_FAULT;
     }
 

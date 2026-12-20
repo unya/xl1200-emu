@@ -201,6 +201,16 @@ static void term_push_raw_byte(UiSerialTermBuf *b, uint8_t byte) {
     b->raw_total++;
 }
 
+static const char *serial_ch_short_name(uint8_t ch) {
+    if (ch == 0U) {
+        return "Ch.A";
+    }
+    if (ch == 1U) {
+        return "Ch.B";
+    }
+    return "Console";
+}
+
 static const char *serial_mode_badge(const Xl1200SerialChannelStatus *cs,
                                      char *buf, size_t cap) {
     switch (cs->mode) {
@@ -222,6 +232,20 @@ static const char *serial_mode_badge(const Xl1200SerialChannelStatus *cs,
             return buf;
         }
         return "TCP-LISTEN";
+    case SERIAL_MODE_HDLC_TCP_LISTEN:
+        if (cs->bound_port != 0U) {
+            snprintf(buf, cap, "HDLC-LISTEN :%u", (unsigned)cs->bound_port);
+            return buf;
+        }
+        return "HDLC-LISTEN";
+    case SERIAL_MODE_HDLC_TCP_CONNECT:
+        return "HDLC-TCP";
+    case SERIAL_MODE_HDLC_UDP:
+        if (cs->bound_port != 0U) {
+            snprintf(buf, cap, "HDLC-UDP :%u", (unsigned)cs->bound_port);
+            return buf;
+        }
+        return "HDLC-UDP";
     }
     return "NONE";
 }
@@ -374,7 +398,7 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
     const int large = (host && host->large_font) ? 1 : 0;
     const int rh_lbl = large ? 22 : 18;
     const int rh_btn = large ? 30 : 26;
-    const mu_Rect def_rect = mu_rect(96, 68, 740, 480);
+    const mu_Rect def_rect = mu_rect(96, 68, 760, 480);
 
     if (st->reopen && ctx->id_stack.idx == 0) {
         mu_Container *cnt = mu_get_container(ctx, UI_SERIAL_TERM_WINDOW_TITLE);
@@ -412,13 +436,17 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
     }
 
     /* Row 1: Channel tabs & view controls */
-    mu_layout_row(ctx, 6, (int[]){ 156, 166, 92, 114, 72, -1 }, rh_btn);
-    if (mu_button(ctx, (st->active_ch == 0U) ? "[Ch.A (Diag/Aux)]" : "Ch.A (Diag/Aux)")) {
+    mu_layout_row(ctx, 7, (int[]){ 118, 124, 108, 92, 112, 68, -1 }, rh_btn);
+    if (mu_button(ctx, (st->active_ch == 0U) ? "[Ch.A (Diag)]" : "Ch.A (Diag)")) {
         st->active_ch = 0U;
         b = term_ensure_buf(st, st->active_ch);
     }
-    if (mu_button(ctx, (st->active_ch == 1U) ? "[Ch.B (Bulkhead)]" : "Ch.B (Bulkhead)")) {
+    if (mu_button(ctx, (st->active_ch == 1U) ? "[Ch.B (RS-232)]" : "Ch.B (RS-232)")) {
         st->active_ch = 1U;
+        b = term_ensure_buf(st, st->active_ch);
+    }
+    if (mu_button(ctx, (st->active_ch == XL1200_SERIAL_CH_CONSOLE) ? "[Console (SLB)]" : "Console (SLB)")) {
+        st->active_ch = XL1200_SERIAL_CH_CONSOLE;
         b = term_ensure_buf(st, st->active_ch);
     }
     if (mu_button(ctx, st->hex_view ? "View: Hex" : "View: Text")) {
@@ -445,12 +473,22 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
     const char *badge = serial_mode_badge(&cs, badge_buf, sizeof(badge_buf));
     const char *conn_str = cs.connected
                                ? "Online"
-                               : ((cs.mode == SERIAL_MODE_TCP_LISTEN || cs.mode == SERIAL_MODE_PIPE)
+                               : ((cs.mode == SERIAL_MODE_TCP_LISTEN ||
+                                   cs.mode == SERIAL_MODE_HDLC_TCP_LISTEN ||
+                                   cs.mode == SERIAL_MODE_PIPE)
                                       ? "Listening"
                                       : "Offline");
-    char info_buf[200];
-    snprintf(info_buf, sizeof(info_buf), "Mode: %.32s (%s)  TX: %" PRIu64 " B  RX: %" PRIu64 " B",
-             badge, conn_str, cs.tx_bytes, cs.rx_bytes);
+    char info_buf[220];
+    if (cs.mode == SERIAL_MODE_HDLC_TCP_LISTEN ||
+        cs.mode == SERIAL_MODE_HDLC_TCP_CONNECT ||
+        cs.mode == SERIAL_MODE_HDLC_UDP) {
+        snprintf(info_buf, sizeof(info_buf),
+                 "Mode: %.32s (%s)  TX: %" PRIu64 " F (%" PRIu64 " B)  RX: %" PRIu64 " F (%" PRIu64 " B)",
+                 badge, conn_str, cs.tx_frames, cs.tx_bytes, cs.rx_frames, cs.rx_bytes);
+    } else {
+        snprintf(info_buf, sizeof(info_buf), "Mode: %.32s (%s)  TX: %" PRIu64 " B  RX: %" PRIu64 " B",
+                 badge, conn_str, cs.tx_bytes, cs.rx_bytes);
+    }
 
     if (cs.mode == SERIAL_MODE_NONE && host && host->serial_host) {
         mu_layout_row(ctx, 2, (int[]){ -204, -1 }, rh_btn);
@@ -466,8 +504,8 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
             }
             if (ok) {
                 char msg[96];
-                snprintf(msg, sizeof(msg), "Serial Ch.%c attached to built-in terminal",
-                         (st->active_ch == 0U) ? 'A' : 'B');
+                snprintf(msg, sizeof(msg), "Serial %s attached to built-in terminal",
+                         serial_ch_short_name(st->active_ch));
                 term_set_status(st, host, msg);
             } else {
                 term_set_status(st, host, err[0] ? err : "Failed to attach built-in terminal");
@@ -481,13 +519,16 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
     /* Main scrollable output panel */
     int footer_h = (rh_btn * 2) + (st->status_msg[0] ? rh_lbl + 6 : 0) + 18;
     mu_layout_row(ctx, 1, (int[]){ -1 }, -footer_h);
-    mu_begin_panel(ctx, (st->active_ch == 0U) ? "ser_term_panel_a" : "ser_term_panel_b");
+    const char *panel_id = (st->active_ch == 0U)
+                               ? "ser_term_panel_a"
+                               : ((st->active_ch == 1U) ? "ser_term_panel_b" : "ser_term_panel_c");
+    mu_begin_panel(ctx, panel_id);
 
     if (!b || (b->raw_len == 0U && b->line_count <= 1U && b->line_lens[0] == 0U)) {
         mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
         char empty_msg[96];
         snprintf(empty_msg, sizeof(empty_msg),
-                 "(No serial traffic on Ch.%c yet)", (st->active_ch == 0U) ? 'A' : 'B');
+                 "(No serial traffic on %s yet)", serial_ch_short_name(st->active_ch));
         mu_label(ctx, empty_msg);
     } else if (st->hex_view) {
         /* Render up to the most recent 256 hex rows (4096 bytes) to stay well within MU_COMMANDLIST_SIZE */

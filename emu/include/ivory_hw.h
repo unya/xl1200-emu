@@ -1137,7 +1137,11 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_ECO_MEM0_SHIFT             4U
 #define MERLIN_ECO_MEM1_SHIFT             8U
 #define MERLIN_ECO_MEM2_SHIFT             12U
+#define MERLIN_ECO_IO0_SHIFT              16U
+#define MERLIN_ECO_IO1_SHIFT              20U
+#define MERLIN_ECO_IO2_SHIFT              24U
 #define MERLIN_ECO_NIBBLE_PRESENT         UINT32_C(0x1)
+#define MERLIN_ECO_IO_NIBBLE_PRESENT      UINT32_C(0x5)
 #define MERLIN_ECO_NIBBLE_ABSENT          UINT32_C(0xF)
 
 /*
@@ -1180,37 +1184,52 @@ static inline uint32_t ivory_pht_rehash_next(uint32_t state) {
 #define MERLIN_SCSI_IO_BUF_WORDS         UINT32_C(0x00002000) /* #o20000 words       */
 #define MERLIN_IO0_MAC_MIRROR_PMA        UINT32_C(0x41008000) /* 6-byte MAC mirror   */
 
-#define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000)
+#define MERLIN_ESDI_CABLE_STATUS_PMA     UINT32_C(0x44014000) /* #o10400240000 RO    */
 #define MERLIN_SERIAL_CTRL_PMA           UINT32_C(0x44014800) /* #o10400244000       */
 #define MERLIN_SCSI_CTRL_PMA             UINT32_C(0x44015000) /* #o10400250000       */
+#define MERLIN_ESDI_CTRL_PMA             UINT32_C(0x44015800) /* #o10400254000 R/W   */
 #define MERLIN_IO0_ID_ROM_BASE_PMA       UINT32_C(0x44016000) /* Primary I/O 0 IDROM */
 #define MERLIN_IO0_ID_ROM_SIZE           32U                  /* 32-byte ID ROM      */
+#define MERLIN_ESDI_IRQ_PMA              UINT32_C(0x44016800) /* #o10400264000 R/W   */
 #define MERLIN_DUSCC_WRITE_PMA           UINT32_C(0x44017000) /* #o10400270000       */
 #define MERLIN_DUSCC_READ_PMA            UINT32_C(0x44017100) /* #o10400270400       */
 #define MERLIN_DMAC_WRITE_PMA            UINT32_C(0x44017200) /* #o10400271000       */
 #define MERLIN_DMAC_READ_PMA             UINT32_C(0x44017300) /* #o10400271400       */
 #define MERLIN_SCSI_POLL_WRITE_PMA       UINT32_C(0x44017800) /* #o10400274000       */
 #define MERLIN_SCSI_POLL_READ_PMA        UINT32_C(0x44017900) /* #o10400274400       */
+#define MERLIN_ESDI_START_WRAP_PMA       UINT32_C(0x44018000) /* #o10400300000       */
+#define MERLIN_ESDI_OVERRUN_PMA          UINT32_C(0x44018800) /* #o10400304000       */
+#define MERLIN_ESDI_TRIGGER_PMA          UINT32_C(0x44019000) /* #o10400310000       */
+#define MERLIN_ESDI_DMA_COUNTER_PMA      UINT32_C(0x44019800) /* #o10400314000       */
 #define MERLIN_SCSI_START_WRAP_PMA       UINT32_C(0x4401A000) /* #o10400320000       */
 #define MERLIN_SCSI_OVERRUN_PMA          UINT32_C(0x4401A800) /* #o10400324000       */
 #define MERLIN_SCSI_TRIGGER_PMA          UINT32_C(0x4401B000) /* #o10400330000       */
 #define MERLIN_SCSI_DMA_COUNTER_PMA      UINT32_C(0x4401B800) /* #o10400334000       */
-#define MERLIN_ESDI_DP8466_BASE_PMA      UINT32_C(0x44020000) /* DP8466 ESDI ctrl    */
+#define MERLIN_ESDI_DP8466_BASE_PMA      UINT32_C(0x44020000) /* #o10400400000 DP8466*/
 #define MERLIN_ESDI_DP8466_REGS          UINT32_C(0x40)
 #define MERLIN_VIDEO_VPOS_PMA            UINT32_C(0x44024000) /* #o10400440000       */
+#define MERLIN_ESDI_IFACE_PMA            UINT32_C(0x44028000) /* #o10400500000 R/W   */
 #define MERLIN_VIDEO_CTRL_PMA            UINT32_C(0x4402C000) /* #o10400540000       */
 #define ETH_82586_CTRL_INHIBIT_RESET     UINT32_C(0x80)       /* <7>: 0=reset, 1=run */
 #define ETH_82586_CTRL_CA                UINT32_C(0x40)       /* <6>: 1->0 CA pulse  */
 #define ETH_82586_CTRL_INHIBIT_LOOPBACK  UINT32_C(0x20)       /* <5>: 0=ext loopback */
 #define MERLIN_VIDEO_SCN2674_DATA_PMA    UINT32_C(0x4402D000) /* #o10400550000 SCN2674 IR port  */
 #define MERLIN_VIDEO_SCN2674_CTRL_PMA    UINT32_C(0x4402D001) /* #o10400550001 SCN2674 cmd port */
+#define MERLIN_ESDI_HEAD_SEL_PMA         UINT32_C(0x44030000) /* #o10400600000 W     */
 /* Legacy aliases preserved for source compatibility (real IC is Signetics SCN2674 AVDC) */
 #define MERLIN_VIDEO_8158_DATA_PMA       MERLIN_VIDEO_SCN2674_DATA_PMA
 #define MERLIN_VIDEO_8158_CTRL_PMA       MERLIN_VIDEO_SCN2674_CTRL_PMA
 #define MERLIN_VRAM_BASE_PMA             UINT32_C(0x48000000) /* 64 KW real / 512 KW backing */
 
-/* Merlin I/O Board 1 (unpopulated -> bus fault) & VME / VIC068 */
+/* Merlin I/O Boards 1 & 2 (Slots 1 & 2, 0x5xxxxxxx & 0x6xxxxxxx) & VME / VIC068 */
 #define MERLIN_IO_BOARD1_BASE_PMA        UINT32_C(0x50000000)
+#define MERLIN_IO_BOARD1_END_PMA         UINT32_C(0x5FFFFFFF)
+#define MERLIN_IO1_MAC_MIRROR_PMA        UINT32_C(0x51008000)
+#define MERLIN_IO1_ID_ROM_BASE_PMA       UINT32_C(0x54016000)
+#define MERLIN_IO_BOARD2_BASE_PMA        UINT32_C(0x60000000)
+#define MERLIN_IO_BOARD2_END_PMA         UINT32_C(0x6FFFFFFF)
+#define MERLIN_IO2_MAC_MIRROR_PMA        UINT32_C(0x61008000)
+#define MERLIN_IO2_ID_ROM_BASE_PMA       UINT32_C(0x64016000)
 #define MERLIN_VME_SLAVE_BUF_BASE_PMA    UINT32_C(0x80000000) /* 256 KW Merlin-II Slave Buffer  */
 #define MERLIN_VME_SLAVE_BUF_WORDS       UINT32_C(0x00040000) /* 0x80000000..0x8003FFFF         */
 #define MERLIN_VIC068_BASE_PMA           UINT32_C(0x88000000)

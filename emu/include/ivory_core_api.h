@@ -269,6 +269,34 @@ typedef struct IvoryCoreApi {
                                                     const uint32_t *rgba,
                                                     uint32_t width, uint32_t height,
                                                     uint32_t frame_seq);
+
+    /* National DP8466 ESDI, Secondary I/O Boards (Slots 1 & 2) & VME Slave Buffer */
+    IvoryStatus (*merlin_io_enable_slot)(MerlinBoard *board, uint8_t slot, bool enable);
+    bool        (*merlin_io_slot_enabled)(const MerlinBoard *board, uint8_t slot);
+    void        (*merlin_io_set_mac)(MerlinBoard *board, uint8_t slot, const uint8_t mac[6]);
+    void        (*merlin_io_set_eth_callbacks)(MerlinBoard *board, uint8_t slot,
+                                               const EthHostCallbacks *cb, const char *label);
+    IvoryStatus (*merlin_io_attach_scsi_disk)(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                              const char *image_path, bool read_only);
+    IvoryStatus (*merlin_io_attach_scsi_disk_overlay)(MerlinBoard *board, uint8_t slot,
+                                                      uint8_t target_id,
+                                                      const char *base_path,
+                                                      const char *overlay_path);
+    IvoryStatus (*merlin_io_attach_scsi_cdrom)(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                               const char *image_path);
+    IvoryStatus (*merlin_io_attach_scsi_tape)(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                              const char *image_path, bool read_only);
+    IvoryStatus (*merlin_esdi_attach_disk)(MerlinBoard *board, uint8_t io_slot,
+                                           uint8_t port, uint8_t drive_id,
+                                           const char *image_path, bool read_only);
+    IvoryStatus (*merlin_esdi_attach_disk_overlay)(MerlinBoard *board, uint8_t io_slot,
+                                                   uint8_t port, uint8_t drive_id,
+                                                   const char *base_path,
+                                                   const char *overlay_path);
+    void        (*merlin_esdi_detach_disk)(MerlinBoard *board, uint8_t io_slot, uint8_t drive_id);
+    bool        (*vme_bus_slave_read32)(const VmeBus *bus, uint32_t word_offset, uint32_t *out);
+    bool        (*vme_bus_slave_write32)(VmeBus *bus, uint32_t word_offset, uint32_t val);
+    void        (*vme_bus_raise_slave_irq)(VmeBus *bus);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

@@ -158,7 +158,23 @@ static const IvoryCoreApi k_ivory_core_api = {
     .vme_framethrower_read_spad            = vme_framethrower_read_spad,
     .vme_framethrower_debug_step           = vme_framethrower_debug_step,
     .vme_framethrower_step_cycles          = vme_framethrower_step_cycles,
-    .vme_framethrower_set_video_frame      = vme_framethrower_set_video_frame
+    .vme_framethrower_set_video_frame      = vme_framethrower_set_video_frame,
+
+    /* National DP8466 ESDI, Secondary I/O Boards (Slots 1 & 2) & VME Slave Buffer */
+    .merlin_io_enable_slot              = merlin_io_enable_slot,
+    .merlin_io_slot_enabled             = merlin_io_slot_enabled,
+    .merlin_io_set_mac                  = merlin_io_set_mac,
+    .merlin_io_set_eth_callbacks        = merlin_io_set_eth_callbacks,
+    .merlin_io_attach_scsi_disk         = merlin_io_attach_scsi_disk,
+    .merlin_io_attach_scsi_disk_overlay = merlin_io_attach_scsi_disk_overlay,
+    .merlin_io_attach_scsi_cdrom        = merlin_io_attach_scsi_cdrom,
+    .merlin_io_attach_scsi_tape         = merlin_io_attach_scsi_tape,
+    .merlin_esdi_attach_disk            = merlin_esdi_attach_disk,
+    .merlin_esdi_attach_disk_overlay    = merlin_esdi_attach_disk_overlay,
+    .merlin_esdi_detach_disk            = merlin_esdi_detach_disk,
+    .vme_bus_slave_read32               = vme_bus_slave_read32,
+    .vme_bus_slave_write32              = vme_bus_slave_write32,
+    .vme_bus_raise_slave_irq            = vme_bus_raise_slave_irq
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

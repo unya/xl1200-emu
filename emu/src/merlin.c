@@ -13,6 +13,7 @@
 #include "ivory_emu.h"
 #include "ivory_framethrower.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /*
@@ -33,10 +34,10 @@
 #define TIMER_IDX_IRQ        9U
 #define TIMER_IDX_LATCH(c)   (10U + (c))
 
-#define MERLIN_IRQ_HP_MASK       UINT32_C(0x4FF7FF0D) /* High-priority sequence break sources (interrupts.lisp:1236) */
+#define MERLIN_IRQ_HP_MASK       UINT32_C(0x4FFFFF0D) /* High-priority sequence break sources (incl. IO2 Eth bit 19) */
 #define MERLIN_IRQ_LP_MASK       UINT32_C(0x00000002) /* Low-priority sequence break source (timer1&2 bit 1) */
 #define MERLIN_SCSI_MMIO_END       UINT32_C(0x4401B8FF)
-#define MERLIN_BOARD1_END          UINT32_C(0x5FFFFFFF)
+#define MERLIN_BOARD1_END          MERLIN_IO_BOARD1_END_PMA
 #define MERLIN_NVRAM_MAC_OFFSET    0x20U
 #define MERLIN_DMA_PENDING_CONSOLE     0x01U
 #define MERLIN_DMA_PENDING_SCSI        0x02U
@@ -406,9 +407,12 @@ static uint32_t merlin_pending_irqs_masked(const MerlinBoard *board, uint32_t ma
         }
     }
 
-    /* I/O Board 0 SCSI, Serial (SCC <16> / DMAC <17>), and Intel 82586 Ethernet (<18>) */
+    /* I/O Board 0 SCSI, ESDI (<12:15>), Serial (SCC <16> / DMAC <17>), and Ethernet (<18>) */
     if (board->scsi.irq_pending) {
         pending.bits.scsi_controller = 1U;
+    }
+    if (board->esdi != NULL) {
+        pending.raw |= (esdi_dp8466_pending_irqs(board->esdi) << 12);
     }
     if (board->console.scc_irq_pending ||
         (board->console.irq_pending && !board->console.dmac_irq_pending)) {
@@ -419,6 +423,14 @@ static uint32_t merlin_pending_irqs_masked(const MerlinBoard *board, uint32_t ma
     }
     if ((mask & (UINT32_C(1) << 18)) != 0U && eth_82586_irq_pending(&board->eth)) {
         pending.bits.net_controller = 1U;
+    }
+
+    /* Secondary I/O Boards: Slot 1 (<20:27>, <30>) and Slot 2 (<19>) */
+    if (board->extra_io[0] != NULL) {
+        pending.raw |= merlin_io_board_pending_irqs(board->extra_io[0], mask);
+    }
+    if (board->extra_io[1] != NULL) {
+        pending.raw |= merlin_io_board_pending_irqs(board->extra_io[1], mask);
     }
 
     return pending.raw;
@@ -475,6 +487,11 @@ static bool merlin_is_vme_slave_buf_pma(uint32_t pma) {
 
 static bool merlin_is_vme_polled_pma(uint32_t pma) {
     return (pma & UINT32_C(0xCFFFF000)) == MERLIN_VIC068_BASE_PMA;
+}
+
+static inline bool merlin_esdi_twiddle_ids(const MerlinBoard *board) {
+    uint32_t eco_io0 = (board->vme_timeout >> MERLIN_ECO_IO0_SHIFT) & 0x0FU;
+    return (eco_io0 != 0x0U) && (eco_io0 != 0xFU);
 }
 
 /* -------------------------------------------------------------------------- *
@@ -561,6 +578,14 @@ void merlin_destroy(MerlinBoard *board) {
     if (board == NULL) {
         return;
     }
+    esdi_dp8466_destroy(board->esdi);
+    board->esdi = NULL;
+    merlin_io_board_destroy(board->extra_io[0]);
+    board->extra_io[0] = NULL;
+    merlin_io_board_destroy(board->extra_io[1]);
+    board->extra_io[1] = NULL;
+    free(board->serial_ext);
+    board->serial_ext = NULL;
     vme_bus_destroy(board->vme);
     board->vme = NULL;
     board->pv_idle_yield_us = 0U;
@@ -607,6 +632,15 @@ void merlin_reset(MerlinBoard *board) {
      * merlin_reset & merlin_warm_reset. */
 
     scsi_wd33c93_reset(&board->scsi);
+    if (board->esdi != NULL) {
+        esdi_dp8466_reset(board->esdi);
+    }
+    if (board->extra_io[0] != NULL) {
+        merlin_io_board_reset(board->extra_io[0]);
+    }
+    if (board->extra_io[1] != NULL) {
+        merlin_io_board_reset(board->extra_io[1]);
+    }
     console_hw_reset(&board->console);
     eth_82586_reset(&board->eth);
     vme_bus_reset(board->vme);
@@ -743,6 +777,9 @@ void merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu) {
             board->dma_service_pending &= (uint8_t)~MERLIN_DMA_PENDING_SCSI;
         }
     }
+    if (board->extra_io[0] != NULL) {
+        merlin_io_board_service_dma(board->extra_io[0]);
+    }
 
     merlin_refresh_irq_cache(board);
 }
@@ -859,6 +896,13 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
         }
     }
 
+    if (board->extra_io[0] != NULL) {
+        merlin_io_board_tick(board->extra_io[0], delta_us);
+    }
+    if (board->extra_io[1] != NULL) {
+        merlin_io_board_tick(board->extra_io[1], delta_us);
+    }
+
     if (delta_us == 0U) {
         merlin_refresh_irq_cache(board);
         return;
@@ -971,9 +1015,26 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_ERR_BUS_FAULT;
     }
 
-    /* Unpopulated I/O Board 1 */
-    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_BOARD1_END) {
-        return IVORY_ERR_BUS_FAULT;
+    /* Secondary I/O Board 1 (0x50000000..0x5FFFFFFF) */
+    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_IO_BOARD1_END_PMA) {
+        if (board->extra_io[0] == NULL) {
+            return IVORY_ERR_BUS_FAULT;
+        }
+        IvoryStatus st = merlin_io_board_read(board->extra_io[0], pma,
+                                              merlin_esdi_twiddle_ids(board), out);
+        merlin_refresh_irq_cache(board);
+        return st;
+    }
+
+    /* Secondary I/O Board 2 (0x60000000..0x6FFFFFFF) */
+    if (pma >= MERLIN_IO_BOARD2_BASE_PMA && pma <= MERLIN_IO_BOARD2_END_PMA) {
+        if (board->extra_io[1] == NULL) {
+            return IVORY_ERR_BUS_FAULT;
+        }
+        IvoryStatus st = merlin_io_board_read(board->extra_io[1], pma,
+                                              merlin_esdi_twiddle_ids(board), out);
+        merlin_refresh_irq_cache(board);
+        return st;
     }
 
     /* Merlin-II 82C54 Timers (0x08000000..0x08000003 ONLY; offsets 4..15 unmapped) */
@@ -1052,15 +1113,27 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_OK;
     }
 
-    /* I/O Board 0 ESDI Cable Status & DP8466 Controller */
-    if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
-        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_cable_status);
-        return IVORY_OK;
-    }
-    if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
-        pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
-        uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
-        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_dp8466[reg]);
+    /* I/O Board 0 ESDI Cable Status, Control, DMA Ring, Interface & DP8466 Controller */
+    if (pma >= MERLIN_IO_BOARD0_BASE_PMA && pma < MERLIN_VRAM_BASE_PMA &&
+        esdi_dp8466_is_mmio_offset(pma & UINT32_C(0x0FFFFFFF))) {
+        if (board->esdi != NULL) {
+            uint32_t val = esdi_dp8466_read(board->esdi, pma & UINT32_C(0x0FFFFFFF),
+                                            merlin_esdi_twiddle_ids(board));
+            *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+            merlin_refresh_irq_cache(board);
+            return IVORY_OK;
+        }
+        if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
+            *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_cable_status);
+            return IVORY_OK;
+        }
+        if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
+            pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
+            uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
+            *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, board->esdi_dp8466[reg]);
+            return IVORY_OK;
+        }
+        *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0U);
         return IVORY_OK;
     }
 
@@ -1148,9 +1221,9 @@ IvoryStatus merlin_io_read(MerlinBoard *board, uint32_t pma, IvoryWord *out) {
         return IVORY_OK;
     }
 
-    /* Merlin-II VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases): BERR when absent */
+    /* Merlin-II 1 MiB VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases) */
     if (merlin_is_vme_slave_buf_pma(pma)) {
-        return IVORY_ERR_BUS_FAULT;
+        return vme_bus_slave_buf_read(board->vme, pma, out);
     }
 
     /* Merlin-II Polled VMEbus & VIC068 (0x88000000..0x880002FF + 0x98/A8/B8_000080) */
@@ -1181,9 +1254,28 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         return IVORY_ERR_BUS_FAULT;
     }
 
-    /* Unpopulated I/O Board 1 */
-    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_BOARD1_END) {
-        return IVORY_ERR_BUS_FAULT;
+    /* Secondary I/O Board 1 (0x50000000..0x5FFFFFFF) */
+    if (pma >= MERLIN_IO_BOARD1_BASE_PMA && pma <= MERLIN_IO_BOARD1_END_PMA) {
+        if (board->extra_io[0] == NULL) {
+            return IVORY_ERR_BUS_FAULT;
+        }
+        board->mmio_activity_count++;
+        IvoryStatus st = merlin_io_board_write(board->extra_io[0], pma,
+                                               merlin_esdi_twiddle_ids(board), val);
+        merlin_refresh_irq_cache(board);
+        return st;
+    }
+
+    /* Secondary I/O Board 2 (0x60000000..0x6FFFFFFF) */
+    if (pma >= MERLIN_IO_BOARD2_BASE_PMA && pma <= MERLIN_IO_BOARD2_END_PMA) {
+        if (board->extra_io[1] == NULL) {
+            return IVORY_ERR_BUS_FAULT;
+        }
+        board->mmio_activity_count++;
+        IvoryStatus st = merlin_io_board_write(board->extra_io[1], pma,
+                                               merlin_esdi_twiddle_ids(board), val);
+        merlin_refresh_irq_cache(board);
+        return st;
     }
 
     /* Merlin-II 82C54 Timers (0x08000000..0x08000003 ONLY; offsets 4..15 unmapped) */
@@ -1266,27 +1358,40 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         return IVORY_OK;
     }
 
-    /* I/O Board 0 ESDI Cable Status & DP8466 Controller */
-    if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
-        board->esdi_cable_status = data;
-        return IVORY_OK;
-    }
-    if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
-        pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
-        uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
-        uint8_t val8 = (uint8_t)(data & 0xFFU);
-        board->esdi_dp8466[reg] = val8;
-        if (reg == 0x11U) {
-            if ((val8 & 0x01U) != 0U) {
-                board->esdi_dp8466[0x00U] = 0U;
+    /* I/O Board 0 ESDI Cable Status, Control, DMA Ring, Interface & DP8466 Controller */
+    if (pma >= MERLIN_IO_BOARD0_BASE_PMA && pma < MERLIN_VRAM_BASE_PMA &&
+        esdi_dp8466_is_mmio_offset(pma & UINT32_C(0x0FFFFFFF))) {
+        board->mmio_activity_count++;
+        if (board->esdi != NULL) {
+            esdi_dp8466_write(board->esdi, pma & UINT32_C(0x0FFFFFFF), data,
+                              merlin_esdi_twiddle_ids(board),
+                              board->io_sram,
+                              board->io_sram != NULL ? MERLIN_IO_SRAM_WORDS : 0U);
+            merlin_refresh_irq_cache(board);
+            return IVORY_OK;
+        }
+        if (pma == MERLIN_ESDI_CABLE_STATUS_PMA) {
+            board->esdi_cable_status = data;
+            return IVORY_OK;
+        }
+        if (pma >= MERLIN_ESDI_DP8466_BASE_PMA &&
+            pma < (MERLIN_ESDI_DP8466_BASE_PMA + MERLIN_ESDI_DP8466_REGS)) {
+            uint32_t reg = pma - MERLIN_ESDI_DP8466_BASE_PMA;
+            uint8_t val8 = (uint8_t)(data & 0xFFU);
+            board->esdi_dp8466[reg] = val8;
+            if (reg == 0x11U) {
+                if ((val8 & 0x01U) != 0U) {
+                    board->esdi_dp8466[0x00U] = 0U;
+                }
+                if ((val8 & 0x40U) != 0U) {
+                    board->esdi_dp8466[0x00U] |= 0x40U;
+                }
+            } else if (reg == 0x10U) {
+                if (val8 == 0x03U) {
+                    board->esdi_dp8466[0x00U] |= 0x02U;
+                }
             }
-            if ((val8 & 0x40U) != 0U) {
-                board->esdi_dp8466[0x00U] |= 0x40U;
-            }
-        } else if (reg == 0x10U) {
-            if (val8 == 0x03U) {
-                board->esdi_dp8466[0x00U] |= 0x02U;
-            }
+            return IVORY_OK;
         }
         return IVORY_OK;
     }
@@ -1356,9 +1461,9 @@ IvoryStatus merlin_io_write(MerlinBoard *board, uint32_t pma, IvoryWord val) {
         return IVORY_OK;
     }
 
-    /* Merlin-II VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases): BERR when absent */
+    /* Merlin-II 1 MiB VME Slave Buffer (0x80000000..0x8003FFFF + shuffle aliases) */
     if (merlin_is_vme_slave_buf_pma(pma)) {
-        return IVORY_ERR_BUS_FAULT;
+        return vme_bus_slave_buf_write(board->vme, pma, val);
     }
 
     /* Merlin-II Polled VMEbus & VIC068 (0x88000000..0x880002FF + 0x98/A8/B8_000080) */

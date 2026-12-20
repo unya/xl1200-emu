@@ -43,6 +43,8 @@ struct VmeBus {
     bool      irq_lp;
     uint8_t   irq_slot_mask;  /* Bitmask of occupied slots with ops->pending_irq_mask != NULL */
     uint8_t   tick_slot_mask; /* Bitmask of occupied slots with ops->tick != NULL */
+    bool      slave_irq_pending; /* Merlin-II VME slave trigger IRQ (reserved vector #x5F) */
+    uint32_t *slave_buf;      /* 256K x 32-bit (1 MiB) Merlin-II VME slave buffer */
     uintptr_t core_cookie;
 };
 
@@ -236,11 +238,17 @@ static void vme_reset_registers(VmeBus *bus) {
     bus->vic_regs[VIC_REG_AMOD] = VIC_AMOD_DEFAULT;
     bus->irq_hp = false;
     bus->irq_lp = false;
+    bus->slave_irq_pending = false;
 }
 
 VmeBus *vme_bus_create(void) {
     VmeBus *bus = (VmeBus *)calloc(1U, sizeof(VmeBus));
     if (bus == NULL) {
+        return NULL;
+    }
+    bus->slave_buf = (uint32_t *)calloc(MERLIN_VME_SLAVE_BUF_WORDS, sizeof(uint32_t));
+    if (bus->slave_buf == NULL) {
+        free(bus);
         return NULL;
     }
     bus->core_cookie = (uintptr_t)&vme_bus_rebind_ops;
@@ -263,6 +271,8 @@ void vme_bus_destroy(VmeBus *bus) {
     }
     bus->irq_slot_mask = 0U;
     bus->tick_slot_mask = 0U;
+    free(bus->slave_buf);
+    bus->slave_buf = NULL;
     free(bus);
 }
 
@@ -271,6 +281,9 @@ void vme_bus_reset(VmeBus *bus) {
         return;
     }
     vme_reset_registers(bus);
+    if (bus->slave_buf != NULL) {
+        memset(bus->slave_buf, 0, (size_t)MERLIN_VME_SLAVE_BUF_WORDS * sizeof(uint32_t));
+    }
     for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {
         VmeSlot *slot = &bus->slots[i];
         if (slot->occupied && slot->ops != NULL && slot->ops->reset != NULL) {
@@ -598,12 +611,78 @@ bool vme_bus_direct_pma_is_nosync_vram(const VmeBus *bus, uint32_t pma) {
 }
 
 /* ========================================================================== *
+ * 4b. Merlin-II 1 MiB VME Slave Buffer (PMA 0x80000000..0x8003FFFF)          *
+ * ========================================================================== */
+
+IvoryStatus vme_bus_slave_buf_read(VmeBus *bus, uint32_t pma, IvoryWord *out) {
+    if (bus == NULL || bus->slave_buf == NULL || out == NULL) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+    uint32_t unshuffled = pma & UINT32_C(0xCFFFFFFF);
+    if (unshuffled < MERLIN_VME_SLAVE_BUF_BASE_PMA ||
+        unshuffled >= (MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS)) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+    uint32_t shuffle = (pma >> 28) & 3U;
+    uint32_t idx = unshuffled - MERLIN_VME_SLAVE_BUF_BASE_PMA;
+    uint32_t val = vme_bus_shuffle32(bus->slave_buf[idx], shuffle);
+    *out = ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, val);
+    return IVORY_OK;
+}
+
+IvoryStatus vme_bus_slave_buf_write(VmeBus *bus, uint32_t pma, IvoryWord val) {
+    if (bus == NULL || bus->slave_buf == NULL) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+    uint32_t unshuffled = pma & UINT32_C(0xCFFFFFFF);
+    if (unshuffled < MERLIN_VME_SLAVE_BUF_BASE_PMA ||
+        unshuffled >= (MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS)) {
+        return IVORY_ERR_BUS_FAULT;
+    }
+    uint32_t shuffle = (pma >> 28) & 3U;
+    uint32_t idx = unshuffled - MERLIN_VME_SLAVE_BUF_BASE_PMA;
+    bus->slave_buf[idx] = vme_bus_shuffle32(val.q.pointer, shuffle);
+    return IVORY_OK;
+}
+
+bool vme_bus_slave_read32(const VmeBus *bus, uint32_t word_offset, uint32_t *out) {
+    if (bus == NULL || bus->slave_buf == NULL || out == NULL ||
+        word_offset >= MERLIN_VME_SLAVE_BUF_WORDS) {
+        return false;
+    }
+    *out = bus->slave_buf[word_offset];
+    return true;
+}
+
+bool vme_bus_slave_write32(VmeBus *bus, uint32_t word_offset, uint32_t val) {
+    if (bus == NULL || bus->slave_buf == NULL ||
+        word_offset >= MERLIN_VME_SLAVE_BUF_WORDS) {
+        return false;
+    }
+    bus->slave_buf[word_offset] = val;
+    return true;
+}
+
+void vme_bus_raise_slave_irq(VmeBus *bus) {
+    if (bus == NULL) {
+        return;
+    }
+    bus->slave_irq_pending = true;
+    bus->irq_hp = true;
+}
+
+/* ========================================================================== *
  * 5. VME IRQ Aggregation & Merlin-II IACK Cycle                              *
  * ========================================================================== */
 
 uint32_t vme_bus_pending_merlin_irqs(const VmeBus *bus) {
-    if (bus == NULL || bus->irq_slot_mask == 0U) {
+    if (bus == NULL) {
         return 0U;
+    }
+
+    uint32_t merlin_bits = bus->slave_irq_pending ? UINT32_C(0x08) : 0U;
+    if (bus->irq_slot_mask == 0U) {
+        return merlin_bits;
     }
 
     uint8_t pending_levels = 0U;
@@ -619,10 +698,9 @@ uint32_t vme_bus_pending_merlin_irqs(const VmeBus *bus) {
     }
 
     if (pending_levels == 0U) {
-        return 0U;
+        return merlin_bits;
     }
 
-    uint32_t merlin_bits = 0U;
     for (uint32_t lvl = 1U; lvl <= 7U; lvl++) {
         if ((pending_levels & (1U << (lvl - 1U))) == 0U) {
             continue;
@@ -645,7 +723,7 @@ void vme_bus_refresh_irqs(MerlinBoard *board) {
     if (board == NULL || board->vme == NULL) {
         return;
     }
-    if (board->vme->irq_slot_mask == 0U) {
+    if (board->vme->irq_slot_mask == 0U && !board->vme->slave_irq_pending) {
         if (board->vme->irq_lp) {
             board->vme->irq_lp = false;
         }
@@ -689,6 +767,13 @@ static bool vme_try_ack_level(VmeBus *bus, uint8_t level, uint8_t *out_vec) {
 }
 
 static void vme_exec_iack(VmeBus *bus, uint32_t req_val) {
+    /* Merlin-II VME slave trigger interrupt uses reserved local vector #x5F (auto-cleared) */
+    if (bus->slave_irq_pending) {
+        bus->slave_irq_pending = false;
+        bus->polled_data = VME_RESERVED_SLAVE_VECTOR;
+        return;
+    }
+
     uint32_t req_ipl = (req_val >> 1) & 7U;
     uint8_t vec = 0U;
 

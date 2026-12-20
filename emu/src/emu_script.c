@@ -291,6 +291,8 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->net_chaos_addr[0] = '\0';
     safe_copy(cfg->serial_a, sizeof(cfg->serial_a), "none");
     safe_copy(cfg->serial_b, sizeof(cfg->serial_b), "none");
+    safe_copy(cfg->serial_console, sizeof(cfg->serial_console), "none");
+    cfg->io_boards = 1U;
     cfg->debug_local = true;
     cfg->ckpt_interval = 0U;
     cfg->ckpt_max = 16U;
@@ -523,6 +525,103 @@ static bool parse_scsi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig 
     }
 
     cfg->scsi[tid] = scfg;
+    return true;
+}
+
+static bool parse_esdi_entry(s7_scheme *sc, EmuScriptCtx *ctx, EmuMachineConfig *cfg,
+                             s7_pointer entry) {
+    if (!s7_is_pair(entry)) {
+        return false;
+    }
+    s7_pointer p_id = s7_car(entry);
+    s7_pointer rest = s7_cdr(entry);
+    if (!s7_is_integer(p_id) || !s7_is_pair(rest)) {
+        return false;
+    }
+    s7_int did = s7_integer(p_id);
+    if (did < 1 || did > (s7_int)EMU_MACHINE_MAX_ESDI) {
+        return false;
+    }
+    uint32_t idx = (uint32_t)(did - 1);
+    uint32_t io_slot = 0U;
+
+    EmuMachineScsiCfg scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.kind = SCSI_DEV_DISK;
+    scfg.read_only = true;
+
+    s7_pointer head = s7_car(rest);
+    if (kw_eq(sc, head, "none")) {
+        scfg.kind = SCSI_DEV_NONE;
+        cfg->esdi[idx] = scfg;
+        return true;
+    }
+    if (kw_eq(sc, head, "disk")) {
+        rest = s7_cdr(rest);
+        if (!s7_is_pair(rest)) {
+            return false;
+        }
+        head = s7_car(rest);
+    }
+    if (!s7_is_string(head)) {
+        return false;
+    }
+    resolve_cfg_path(ctx->base_dir, s7_string(head), scfg.path, sizeof(scfg.path));
+    rest = s7_cdr(rest);
+
+    while (s7_is_pair(rest)) {
+        s7_pointer k = s7_car(rest);
+        rest = s7_cdr(rest);
+        if (!s7_is_pair(rest)) {
+            return false;
+        }
+        s7_pointer v = s7_car(rest);
+        rest = s7_cdr(rest);
+
+        if (kw_eq(sc, k, "mode")) {
+            if (kw_eq(sc, v, "ro")) {
+                scfg.read_only = true;
+                scfg.overlay_enabled = false;
+            } else if (kw_eq(sc, v, "rw")) {
+                scfg.read_only = false;
+                scfg.overlay_enabled = false;
+            } else if (kw_eq(sc, v, "overlay")) {
+                scfg.read_only = false;
+                scfg.overlay_enabled = true;
+            } else {
+                return false;
+            }
+        } else if (kw_eq(sc, k, "overlay")) {
+            if (s7_is_string(v)) {
+                scfg.overlay_enabled = true;
+                scfg.read_only = false;
+                resolve_cfg_path(ctx->base_dir, s7_string(v), scfg.overlay_path,
+                                 sizeof(scfg.overlay_path));
+            } else if (!s7_boolean(sc, v)) {
+                scfg.overlay_path[0] = '\0';
+            } else {
+                return false;
+            }
+        } else if (kw_eq(sc, k, "read-only")) {
+            scfg.read_only = s7_boolean(sc, v);
+        } else if (kw_eq(sc, k, "slot")) {
+            if (!s7_is_integer(v) || s7_integer(v) < 0 || s7_integer(v) > 1) {
+                return false;
+            }
+            io_slot = (uint32_t)s7_integer(v);
+        } else {
+            return false;
+        }
+    }
+
+    if (io_slot == 1U) {
+        cfg->io1_esdi[idx] = scfg;
+        if (cfg->io_boards < 2U) {
+            cfg->io_boards = 2U;
+        }
+    } else {
+        cfg->esdi[idx] = scfg;
+    }
     return true;
 }
 
@@ -1011,6 +1110,23 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                                                    "valid SCSI spec");
                 }
             }
+        } else if (kw_eq(sc, k, "esdi-disks") || kw_eq(sc, k, "esdi")) {
+            if (!s7_is_list(sc, v)) {
+                return s7_wrong_type_arg_error(sc, "define-machine :esdi-disks", 0, v, "list");
+            }
+            for (s7_pointer it = v; s7_is_pair(it); it = s7_cdr(it)) {
+                if (!parse_esdi_entry(sc, ctx, &tmp, s7_car(it))) {
+                    return s7_wrong_type_arg_error(sc, "define-machine :esdi-disks", 0, s7_car(it),
+                                                   "valid ESDI disk spec");
+                }
+            }
+        } else if (kw_eq(sc, k, "io-boards")) {
+            if (!s7_is_integer(v) || s7_integer(v) < 1 ||
+                s7_integer(v) > (s7_int)EMU_MACHINE_MAX_IO_BOARDS) {
+                return s7_wrong_type_arg_error(sc, "define-machine :io-boards", 0, v,
+                                               "integer 1..3");
+            }
+            tmp.io_boards = (uint32_t)s7_integer(v);
         } else if (kw_eq(sc, k, "net")) {
             if (!s7_boolean(sc, v)) {
                 tmp.net_mode = ETH_BACKEND_NONE;
@@ -1083,6 +1199,11 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
         } else if (kw_eq(sc, k, "serial-b")) {
             if (!parse_serial_spec(sc, ctx, v, tmp.serial_b, sizeof(tmp.serial_b))) {
                 return s7_wrong_type_arg_error(sc, "define-machine :serial-b", 0, v, "serial spec");
+            }
+        } else if (kw_eq(sc, k, "serial-console")) {
+            if (!parse_serial_spec(sc, ctx, v, tmp.serial_console, sizeof(tmp.serial_console))) {
+                return s7_wrong_type_arg_error(sc, "define-machine :serial-console", 0, v,
+                                               "serial spec");
             }
         } else if (kw_eq(sc, k, "debug-local")) {
             tmp.debug_local = s7_boolean(sc, v);
@@ -1373,6 +1494,57 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     fputs("  :serial-b     ", fp);
     append_escaped_scm_str(fp, cfg->serial_b[0] ? cfg->serial_b : "none");
     fputc('\n', fp);
+    if (cfg->serial_console[0] != '\0' && strcmp(cfg->serial_console, "none") != 0) {
+        fputs("  :serial-console ", fp);
+        append_escaped_scm_str(fp, cfg->serial_console);
+        fputc('\n', fp);
+    }
+    if (cfg->io_boards > 1U && cfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS) {
+        fprintf(fp, "  :io-boards    %u\n", (unsigned)cfg->io_boards);
+    }
+    {
+        bool any_esdi = false;
+        for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+            if ((cfg->esdi[i].kind != SCSI_DEV_NONE && cfg->esdi[i].path[0] != '\0') ||
+                (cfg->io1_esdi[i].kind != SCSI_DEV_NONE && cfg->io1_esdi[i].path[0] != '\0')) {
+                any_esdi = true;
+                break;
+            }
+        }
+        if (any_esdi) {
+            fputs("  :esdi-disks   '(", fp);
+            bool first_esdi = true;
+            for (uint32_t slot = 0U; slot < 2U; slot++) {
+                const EmuMachineScsiCfg *arr = (slot == 0U) ? cfg->esdi : cfg->io1_esdi;
+                for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+                    const EmuMachineScsiCfg *ec = &arr[i];
+                    if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                        continue;
+                    }
+                    if (!first_esdi) {
+                        fputs("\n                    ", fp);
+                    }
+                    first_esdi = false;
+                    fprintf(fp, "(%u ", i + 1U);
+                    append_escaped_scm_str(fp, ec->path);
+                    if (ec->overlay_enabled) {
+                        fputs(" :mode :overlay", fp);
+                        if (ec->overlay_path[0] != '\0') {
+                            fputs(" :overlay ", fp);
+                            append_escaped_scm_str(fp, ec->overlay_path);
+                        }
+                    } else {
+                        fprintf(fp, " :mode %s", ec->read_only ? ":ro" : ":rw");
+                    }
+                    if (slot == 1U) {
+                        fputs(" :slot 1", fp);
+                    }
+                    fputc(')', fp);
+                }
+            }
+            fputs(")\n", fp);
+        }
+    }
 
     fprintf(fp, "  :debug-local  %s\n", cfg->debug_local ? "#t" : "#f");
     fputs("  :debug-tcp    ", fp);

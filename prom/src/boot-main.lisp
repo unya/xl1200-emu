@@ -1,6 +1,6 @@
 ;;;; SPDX-License-Identifier: MIT
-;;;; boot-main.lisp — 3-Second Interruptible Boot Prompt, SCSI 0..6 Scan,
-;;;;                  Interactive Boot Device Menu & IFEP Kernel Handoff
+;;;; boot-main.lisp — 3-Second Interruptible Boot Prompt, ESDI 1..7 & SCSI 0..6 Scan,
+;;;;                  Interactive Boot & FEPFS Formatter Menu & IFEP Kernel Handoff
 
 ;;; (scan-tbl-get tid off) — read word OFF (0..3) of target TID (0..6) in VMA-SCSI-SCAN-TBL
 (defproc scan-tbl-get (2 2)
@@ -27,22 +27,32 @@
   (memory-write (sp-pop))
   (ret-fixnum 0))
 
-;;; (scan-target tid) — probe one SCSI target (0..6) and record its bootable media in
-;;; VMA-SCSI-SCAN-TBL: 1 = FEPFS disk (dpn), 2 = ISO-9660 CD-ROM (lba), 0 = none. Returns kind.
+;;; (scan-target tid) — probe one SCSI target (0..6) and record its media in VMA-SCSI-SCAN-TBL:
+;;;   1 = bootable FEPFS disk (dpn), 2 = ISO-9660 CD-ROM (lba), 3 = unbootable writable disk, 0 = none.
+;;; Returns 1 or 2 if bootable, else 0.
 ;;; Locals: lp0=boot location (dpn or lba)
 (defproc scan-target (1 1)
   (push-n-nils (imm 1))
   (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 0))
   (call-void scan-tbl-set (push (fp 2)) (push-fixnum 1) (push-fixnum 0))
-  ;; 1. Try FEPFS hard disk probe
+  ;; 1. Try FEPFS hard disk probe (also records total_blocks & blksize if direct-access disk)
   (call-val fepfs-probe-target (push (fp 2)))
   (pop (lp 0))
   (push (lp 0))
   (zerop (sp-pop))
-  (branch-true stg-try-cd)
+  (branch-true stg-chk-raw-disk)
   (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 1))
   (call-void scan-tbl-set (push (fp 2)) (push-fixnum 1) (push (lp 0)))
   (ret-fixnum 1)
+
+(:label stg-chk-raw-disk)
+  ;; If direct-access disk responded to READ CAPACITY (blksize != 0), mark kind=3 for formatter
+  (call-val scan-tbl-get (push (fp 2)) (push-fixnum 3))
+  (zerop (sp-pop))
+  (branch-true stg-try-cd)
+  (call-void scan-tbl-set (push (fp 2)) (push-fixnum 0) (push-fixnum 3))
+  (ret-fixnum 0)
+
 (:label stg-try-cd)
   ;; 2. Try ISO-9660 CD-ROM probe
   (call-val iso9660-probe-target (push (fp 2)))
@@ -56,105 +66,188 @@
 (:label stg-none)
   (ret-fixnum 0))
 
-;;; (scsi-scan-all) — probe SCSI targets 0..6 for bootable FEPFS disks and ISO-9660 CD-ROMs
-;;; Populates VMA-SCSI-SCAN-TBL (kind: 0=none, 1=FEPFS disk, 2=ISO-9660 CD-ROM; word 1=dpn/lba),
-;;; sets VMA-G-ELIGIBLE-CNT and VMA-G-DEFAULT-TID (255 if none), returns eligible count.
-;;; Locals: lp0=tid, lp1=loc, lp2=cnt
-(defproc scsi-scan-all (0 0)
-  (push-n-nils (imm 3))
+;;; (scan-all-devices) — probe ESDI drives 1..7 (FEP0..6:) and SCSI targets 0..6 (FEP7..13:/CART7..13:)
+;;; Sets VMA-G-ELIGIBLE-CNT and VMA-G-DEFAULT-DEV (0..6=ESDI, 7..13=SCSI, 255=none).
+;;; Returns eligible boot device count.
+;;; Locals: lp0=i, lp1=cnt
+(defproc scan-all-devices (0 0)
+  (push-n-nils (imm 2))
   (push-fixnum 0)
-  (pop (lp 2)) ; cnt = 0
+  (pop (lp 1)) ; cnt = 0
   (gvar-store VMA-G-ELIGIBLE-CNT (push-fixnum 0))
-  (gvar-store VMA-G-DEFAULT-TID (push-fixnum 255))
+  (gvar-store VMA-G-DEFAULT-DEV (push-fixnum 255))
 
+  ;; 1. Scan ESDI drives 1..7
+  (push-fixnum 1)
+  (pop (lp 0))
+(:label sad-esdi-loop)
+  (push (lp 0))
+  (lessp (imm 8))
+  (branch-false sad-scsi-init)
+  (call-val fepfs-probe-esdi (push (lp 0)))
+  (zerop (sp-pop))
+  (branch-true sad-esdi-next)
+  (increment (lp 1))
+(:label sad-esdi-next)
+  (increment (lp 0))
+  (branch sad-esdi-loop)
+
+(:label sad-scsi-init)
+  ;; 2. Scan SCSI targets 0..6
   (push-fixnum 0)
-  (pop (lp 0)) ; tid = 0..6
-(:label ssa-loop)
+  (pop (lp 0))
+(:label sad-scsi-loop)
   (push (lp 0))
   (lessp (imm 7))
-  (branch-false ssa-pick-def)
-
+  (branch-false sad-pick-def)
   (call-val scan-target (push (lp 0)))
   (zerop (sp-pop))
-  (branch-true ssa-next)
-  (increment (lp 2))
-
-(:label ssa-next)
+  (branch-true sad-scsi-next)
+  (increment (lp 1))
+(:label sad-scsi-next)
   (increment (lp 0))
-  (branch ssa-loop)
+  (branch sad-scsi-loop)
 
-(:label ssa-pick-def)
-  (gvar-store VMA-G-ELIGIBLE-CNT (push (lp 2)))
-  ;; Priority 1: Target 0 FEPFS disk (FEP7:)
+(:label sad-pick-def)
+  (gvar-store VMA-G-ELIGIBLE-CNT (push (lp 1)))
+
+  ;; Priority 1: First bootable ESDI disk (FEP0..6:, dev 0..6)
+  (push-fixnum 0)
+  (pop (lp 0))
+(:label sad-def-esdi)
+  (push (lp 0))
+  (lessp (imm 7))
+  (branch-false sad-def-scsi0)
+  (call-val esdi-tbl-get (push (lp 0)) (push-fixnum 0))
+  (equal-number (imm 1))
+  (branch-false sad-def-esdi-next)
+  (gvar-store VMA-G-DEFAULT-DEV (push (lp 0)))
+  (branch sad-done)
+(:label sad-def-esdi-next)
+  (increment (lp 0))
+  (branch sad-def-esdi)
+
+(:label sad-def-scsi0)
+  ;; Priority 2: SCSI Target 0 FEPFS disk (FEP7:, dev 7)
   (call-val scan-tbl-get (push-fixnum 0) (push-fixnum 0))
   (equal-number (imm 1))
-  (branch-false ssa-any-disk)
-  (gvar-store VMA-G-DEFAULT-TID (push-fixnum 0))
-  (branch ssa-done)
+  (branch-false sad-def-any-scsi)
+  (gvar-store VMA-G-DEFAULT-DEV (push-fixnum 7))
+  (branch sad-done)
 
-(:label ssa-any-disk)
-  ;; Priority 2: First bootable FEPFS disk on SCSI 0..6
+(:label sad-def-any-scsi)
+  ;; Priority 3: First bootable SCSI FEPFS disk (FEP7..13:, dev 7..13)
   (push-fixnum 0)
   (pop (lp 0))
-(:label ssa-disk-loop)
+(:label sad-def-scsi-loop)
   (push (lp 0))
   (lessp (imm 7))
-  (branch-false ssa-cd4)
+  (branch-false sad-def-cd4)
   (call-val scan-tbl-get (push (lp 0)) (push-fixnum 0))
   (equal-number (imm 1))
-  (branch-false ssa-disk-next)
-  (gvar-store VMA-G-DEFAULT-TID (push (lp 0)))
-  (branch ssa-done)
-(:label ssa-disk-next)
+  (branch-false sad-def-scsi-next)
+  (gvar-store VMA-G-DEFAULT-DEV (push (lp 0)) (add (imm 7)))
+  (branch sad-done)
+(:label sad-def-scsi-next)
   (increment (lp 0))
-  (branch ssa-disk-loop)
+  (branch sad-def-scsi-loop)
 
-(:label ssa-cd4)
-  ;; Priority 3: Target 4 ISO-9660 CD-ROM (CART11:)
+(:label sad-def-cd4)
+  ;; Priority 4: SCSI Target 4 ISO-9660 CD-ROM (CART11:, dev 11)
   (call-val scan-tbl-get (push-fixnum 4) (push-fixnum 0))
   (equal-number (imm 2))
-  (branch-false ssa-any-cd)
-  (gvar-store VMA-G-DEFAULT-TID (push-fixnum 4))
-  (branch ssa-done)
+  (branch-false sad-def-any-cd)
+  (gvar-store VMA-G-DEFAULT-DEV (push-fixnum 11))
+  (branch sad-done)
 
-(:label ssa-any-cd)
-  ;; Priority 4: First bootable ISO-9660 CD-ROM on SCSI 0..6
+(:label sad-def-any-cd)
+  ;; Priority 5: First bootable ISO-9660 CD-ROM on SCSI 0..6
   (push-fixnum 0)
   (pop (lp 0))
-(:label ssa-cd-loop)
+(:label sad-def-cd-loop)
   (push (lp 0))
   (lessp (imm 7))
-  (branch-false ssa-done)
+  (branch-false sad-done)
   (call-val scan-tbl-get (push (lp 0)) (push-fixnum 0))
   (equal-number (imm 2))
-  (branch-false ssa-cd-next)
-  (gvar-store VMA-G-DEFAULT-TID (push (lp 0)))
-  (branch ssa-done)
-(:label ssa-cd-next)
+  (branch-false sad-def-cd-next)
+  (gvar-store VMA-G-DEFAULT-DEV (push (lp 0)) (add (imm 7)))
+  (branch sad-done)
+(:label sad-def-cd-next)
   (increment (lp 0))
-  (branch ssa-cd-loop)
+  (branch sad-def-cd-loop)
 
-(:label ssa-done)
-  (push (lp 2))
+(:label sad-done)
+  (push (lp 1))
   (ret-tos))
 
-;;; (print-eligible-devices) — list every detected bootable SCSI device on framebuffer + serial
-;;; Locals: lp0=tid, lp1=kind, lp2=loc
+;;; (print-eligible-devices) — list every detected bootable ESDI & SCSI device + Formatter option
+;;; Locals: lp0=i, lp1=kind, lp2=loc
 (defproc print-eligible-devices (0 0)
   (push-n-nils (imm 3))
   (call-void console-putln (push-locative str-menu-hdr))
+
+  ;; 1. Bootable ESDI disks ([A]..[G] -> FEP0..6:)
+  (push-fixnum 0)
+  (pop (lp 0))
+(:label ped-esdi-loop)
+  (push (lp 0))
+  (lessp (imm 7))
+  (branch-false ped-scsi-init)
+  (call-val esdi-tbl-get (push (lp 0)) (push-fixnum 0))
+  (equal-number (imm 1))
+  (branch-false ped-esdi-next)
+  (call-val esdi-tbl-get (push (lp 0)) (push-fixnum 1))
+  (pop (lp 2))
+
+  ;; "  [<A+i>] ESDI ID <1+i> -> FEP<i>:   (FEPFS Disk, dpn=<loc>)"
+  (call-void console-puts (push-locative str-item-lbr))
+  (call-compiled-even console-putc)
+  (push (lp 0))
+  (add (imm 65))
+  (finish-call-n :effect 1)
+  (call-void console-puts (push-locative str-fmt-esdi-mid))
+  (call-compiled-even console-put-uint)
+  (push (lp 0))
+  (add (imm 1))
+  (finish-call-n :effect 1)
+  (call-void console-puts (push-locative str-item-arr))
+  (call-void console-puts (push-locative str-dev-fep))
+  (call-void console-put-uint (push (lp 0)))
+  (call-void console-puts (push-locative str-dev-disk))
+  (call-void console-put-uint (push (lp 2)))
+  (call-void console-puts (push-locative str-rparen))
+
+  (push (lp 0))
+  (gvar-get VMA-G-DEFAULT-DEV)
+  (equal-number (sp-pop))
+  (branch-false ped-esdi-eol)
+  (call-void console-puts (push-locative str-def-tag))
+(:label ped-esdi-eol)
+  (call-void console-putc (push-fixnum 13))
+  (call-void console-putc (push-fixnum 10))
+(:label ped-esdi-next)
+  (increment (lp 0))
+  (branch ped-esdi-loop)
+
+(:label ped-scsi-init)
+  ;; 2. Bootable SCSI disks & CD-ROMs ([0]..[6] -> FEP7..13: / CART7..13:)
   (push-fixnum 0)
   (pop (lp 0))
 (:label ped-loop)
   (push (lp 0))
   (lessp (imm 7))
-  (branch-false ped-done)
+  (branch-false ped-tools)
   (call-val scan-tbl-get (push (lp 0)) (push-fixnum 0))
   (pop (lp 1))
   (push (lp 1))
-  (zerop (sp-pop))
-  (branch-true ped-next)
+  (equal-number (imm 1))
+  (branch-true ped-show)
+  (push (lp 1))
+  (equal-number (imm 2))
+  (branch-false ped-next)
 
+(:label ped-show)
   (call-val scan-tbl-get (push (lp 0)) (push-fixnum 1))
   (pop (lp 2))
 
@@ -193,7 +286,8 @@
 
 (:label ped-def-chk)
   (push (lp 0))
-  (gvar-get VMA-G-DEFAULT-TID)
+  (add (imm 7))
+  (gvar-get VMA-G-DEFAULT-DEV)
   (equal-number (sp-pop))
   (branch-false ped-eol)
   (call-void console-puts (push-locative str-def-tag))
@@ -206,7 +300,9 @@
   (increment (lp 0))
   (branch ped-loop)
 
-(:label ped-done)
+(:label ped-tools)
+  (call-void console-putln (push-locative str-menu-fmt))
+  (call-void console-putln (push-locative str-menu-rescan))
   (ret-fixnum 0))
 
 ;;; (wait-interrupt-3s) — 3-second countdown using IVORY_REG_MICROSECOND_CLOCK (#o47)
@@ -275,17 +371,15 @@
   (call-void console-putc (push-fixnum 10))
   (ret-fixnum 0))
 
-;;; (select-boot-target-interactive) — display eligible devices and read target ID 0..6 or Enter
-;;; Returns selected eligible SCSI target ID (0..6).
-;;; Locals: lp0=key, lp1=chosen
-(defproc select-boot-target-interactive (0 0)
-  (push-n-nils (imm 2))
+;;; (select-boot-device-interactive) — display boot menu + [F] Format + [R] Rescan
+;;; Returns selected boot unit (0..6 = ESDI FEP0..6:, 7..13 = SCSI FEP7..13:/CART7..13:).
+;;; Locals: lp0=key, lp1=chosen, lp2=kind
+(defproc select-boot-device-interactive (0 0)
+  (push-n-nils (imm 3))
+
+(:label sbdi-show)
   (call-void print-eligible-devices)
-  (call-void console-puts (push-locative str-sel-pfx))
-  (call-compiled-even console-put-uint)
-  (gvar-get VMA-G-DEFAULT-TID)
-  (finish-call-n :effect 1)
-  (call-void console-puts (push-locative str-sel-sfx))
+  (call-void console-puts (push-locative str-sel-prompt))
 
 (:label sbt-wait)
   (call-val console-poll-key)
@@ -294,7 +388,23 @@
   (zerop (sp-pop))
   (branch-true sbt-wait)
 
-  ;; Enter (13/10) or Escape (27) -> default target
+  ;; 'F' (70) or 'f' (102) -> Format disk with FEPFS
+  (push (lp 0))
+  (equal-number (imm 70))
+  (branch-true sbt-format)
+  (push (lp 0))
+  (equal-number (imm 102))
+  (branch-true sbt-format)
+
+  ;; 'R' (82) or 'r' (114) -> Rescan ESDI & SCSI buses
+  (push (lp 0))
+  (equal-number (imm 82))
+  (branch-true sbt-rescan)
+  (push (lp 0))
+  (equal-number (imm 114))
+  (branch-true sbt-rescan)
+
+  ;; Enter (13/10) or Escape (27) -> default device
   (push (lp 0))
   (equal-number (imm 13))
   (branch-true sbt-default)
@@ -305,106 +415,201 @@
   (equal-number (imm 27))
   (branch-true sbt-default)
 
-  ;; Digit '0'..'6' (48..54)
+  ;; Digit '0'..'6' (48..54) -> SCSI target 0..6 (unit 7..13)
   (push (lp 0))
   (lessp (imm 48))
   (branch-true sbt-wait)
   (push (lp 0))
   (greaterp (imm 54))
-  (branch-true sbt-wait)
+  (branch-true sbt-chk-esdi)
 
   (push (lp 0))
   (sub (imm 48))
-  (pop (lp 1))
+  (pop (lp 1)) ; tid = 0..6
   (call-void console-putc (push (lp 0)))
   (call-void console-putc (push-fixnum 13))
   (call-void console-putc (push-fixnum 10))
 
-  ;; Verify chosen target is eligible (kind != 0); if empty during initial scan, re-probe
-  ;; in case a CD-ROM was inserted or a disk spun up since power-on.
+  ;; Verify chosen SCSI target is bootable (kind 1 or 2); re-probe if not
   (call-val scan-tbl-get (push (lp 1)) (push-fixnum 0))
-  (zerop (sp-pop))
-  (branch-false sbt-ok)
+  (pop (lp 2))
+  (push (lp 2))
+  (equal-number (imm 1))
+  (branch-true sbt-scsi-ok)
+  (push (lp 2))
+  (equal-number (imm 2))
+  (branch-true sbt-scsi-ok)
   (call-val scan-target (push (lp 1)))
   (zerop (sp-pop))
-  (branch-false sbt-ok)
+  (branch-false sbt-scsi-ok)
 
   (call-void console-puts (push-locative str-not-elig-pfx))
   (call-void console-put-uint (push (lp 1)))
   (call-void console-puts (push-locative str-not-elig-sfx))
   (branch sbt-wait)
 
-(:label sbt-default)
-  (gvar-get VMA-G-DEFAULT-TID)
-  (pop (lp 1))
-  (call-void console-put-uint (push (lp 1)))
+(:label sbt-scsi-ok)
+  (push (lp 1))
+  (add (imm 7)) ; unit 7..13
+  (ret-tos)
+
+(:label sbt-chk-esdi)
+  ;; 'A'..'G' (65..71) or 'a'..'g' (97..103) -> ESDI drive 1..7 (unit 0..6)
+  (push (lp 0))
+  (lessp (imm 97))
+  (branch-true sbt-chk-esdi-uc)
+  (push (lp 0))
+  (greaterp (imm 103))
+  (branch-true sbt-wait)
+  (push (lp 0))
+  (sub (imm 32))
+  (pop (lp 0))
+(:label sbt-chk-esdi-uc)
+  (push (lp 0))
+  (lessp (imm 65))
+  (branch-true sbt-wait)
+  (push (lp 0))
+  (greaterp (imm 71))
+  (branch-true sbt-wait)
+
+  (push (lp 0))
+  (sub (imm 65))
+  (pop (lp 1)) ; unit = 0..6 (drive ID = unit + 1)
+  (call-void console-putc (push (lp 0)))
   (call-void console-putc (push-fixnum 13))
   (call-void console-putc (push-fixnum 10))
 
-(:label sbt-ok)
+  (call-val esdi-tbl-get (push (lp 1)) (push-fixnum 0))
+  (equal-number (imm 1))
+  (branch-true sbt-esdi-ok)
+  (call-compiled-even fepfs-probe-esdi)
+  (push (lp 1))
+  (add (imm 1))
+  (finish-call-n :value 1)
+  (zerop (sp-pop))
+  (branch-false sbt-esdi-ok)
+
+  (call-void console-puts (push-locative str-not-elig-pfx))
+  (call-void console-putc (push (lp 0)))
+  (call-void console-puts (push-locative str-not-elig-sfx))
+  (branch sbt-wait)
+
+(:label sbt-esdi-ok)
+  (push (lp 1)) ; unit 0..6
+  (ret-tos)
+
+(:label sbt-format)
+  (call-void console-putc (push (lp 0)))
+  (call-void console-putc (push-fixnum 13))
+  (call-void console-putc (push-fixnum 10))
+  (call-void fepfs-format-interactive)
+  (call-void scan-all-devices)
+  (branch sbdi-show)
+
+(:label sbt-rescan)
+  (call-void console-putc (push (lp 0)))
+  (call-void console-putc (push-fixnum 13))
+  (call-void console-putc (push-fixnum 10))
+  (call-void console-putln (push-locative str-scanning))
+  (call-void scan-all-devices)
+  (branch sbdi-show)
+
+(:label sbt-default)
+  (gvar-get VMA-G-DEFAULT-DEV)
+  (pop (lp 1))
+  (push (lp 1))
+  (equal-number (imm 255))
+  (branch-false sbt-def-ok)
+  (call-void console-putln (push-locative str-no-boot))
+  (branch sbdi-show)
+(:label sbt-def-ok)
+  (call-void console-putc (push-fixnum 13))
+  (call-void console-putc (push-fixnum 10))
   (push (lp 1))
   (ret-tos))
 
-;;; (boot-selected-target tid) — boot FEPFS disk or ISO-9660 CD-ROM at SCSI target TID (0..6)
-;;; Locals: lp0=kind, lp1=loc
-(defproc boot-selected-target (1 1)
-  (push-n-nils (imm 2))
-  (call-val scan-tbl-get (push (fp 2)) (push-fixnum 0))
+;;; (boot-selected-device dev-unit) — boot ESDI (0..6) or SCSI (7..13) device
+;;; Locals: lp0=tid, lp1=kind, lp2=loc
+(defproc boot-selected-device (1 1)
+  (push-n-nils (imm 3))
+  (push (fp 2))
+  (lessp (imm 7))
+  (branch-false bsd-scsi)
+  ;; ESDI unit 0..6 -> drive ID 1..7
+  (call-val esdi-tbl-get (push (fp 2)) (push-fixnum 1))
+  (pop (lp 2))
+  (call-compiled-even fepfs-boot-esdi)
+  (push (fp 2))
+  (add (imm 1))
+  (push (lp 2))
+  (finish-call-n :value 2)
+  (ret-tos)
+
+(:label bsd-scsi)
+  ;; SCSI unit 7..13 -> target 0..6
+  (push (fp 2))
+  (sub (imm 7))
   (pop (lp 0))
-  (call-val scan-tbl-get (push (fp 2)) (push-fixnum 1))
+  (call-val scan-tbl-get (push (lp 0)) (push-fixnum 0))
   (pop (lp 1))
-  (push (lp 0))
+  (call-val scan-tbl-get (push (lp 0)) (push-fixnum 1))
+  (pop (lp 2))
+  (push (lp 1))
   (equal-number (imm 1))
-  (branch-false bst-chk-cd)
-  (call-val fepfs-boot-target (push (fp 2)) (push (lp 1)))
+  (branch-false bsd-chk-cd)
+  (call-val fepfs-boot-target (push (lp 0)) (push (lp 2)))
   (ret-tos)
-(:label bst-chk-cd)
-  (push (lp 0))
+(:label bsd-chk-cd)
+  (push (lp 1))
   (equal-number (imm 2))
-  (branch-false bst-fail)
-  (call-val iso9660-boot-target (push (fp 2)) (push (lp 1)))
+  (branch-false bsd-fail)
+  (call-val iso9660-boot-target (push (lp 0)) (push (lp 2)))
   (ret-tos)
-(:label bst-fail)
+(:label bsd-fail)
   (ret-fixnum 0))
 
 ;;; (boot-main) — top-level boot orchestrator
-;;; Locals: lp0=interrupted, lp1=chosen-tid
+;;; Locals: lp0=interrupted, lp1=chosen-dev, lp2=elig-cnt
 (defproc boot-main (0 0)
-  (push-n-nils (imm 2))
+  (push-n-nils (imm 3))
   (call-void fb-draw-progress (push-fixnum 0))
   (call-void console-putln (push-locative str-banner))
 
-  ;; 1. Reset WD33C93A SCSI bus
+  ;; 1. Initialize Merlin IO0 ESDI (DP8466) and reset WD33C93A SCSI bus
   (merlin-led #x03)
   (call-void fb-draw-progress (push-fixnum 1))
+  (call-void esdi-init)
   (call-void scsi-reset)
 
   ;; 2. 3-second interruptible countdown prompt on framebuffer + serial
   (call-val wait-interrupt-3s)
   (pop (lp 0))
 
-  ;; 3. Scan SCSI targets 0..6 for bootable FEPFS disks and ISO-9660 CD-ROMs
+  ;; 3. Scan ESDI drives 1..7 and SCSI targets 0..6
   (call-void console-putln (push-locative str-scanning))
   (call-void fb-draw-progress (push-fixnum 2))
-  (call-val scsi-scan-all)
-  (zerop (sp-pop))
-  (branch-true bm-no-boot)
+  (call-val scan-all-devices)
+  (pop (lp 2))
 
-  ;; 4. Interactive device selection menu if interrupted, else auto-boot default
+  ;; 4. Interactive menu if interrupted (allows [F] Format even on blank disks!), else auto-boot
   (push (lp 0))
   (zerop (sp-pop))
   (branch-false bm-interactive)
-  (gvar-get VMA-G-DEFAULT-TID)
+
+  (push (lp 2))
+  (zerop (sp-pop))
+  (branch-true bm-no-boot)
+  (gvar-get VMA-G-DEFAULT-DEV)
   (pop (lp 1))
   (branch bm-do-boot)
 
 (:label bm-interactive)
-  (call-val select-boot-target-interactive)
+  (call-val select-boot-device-interactive)
   (pop (lp 1))
 
 (:label bm-do-boot)
   (call-void fb-draw-progress (push-fixnum 3))
-  (call-val boot-selected-target (push (lp 1)))
+  (call-val boot-selected-device (push (lp 1)))
   (zerop (sp-pop))
   (branch-false bm-handoff)
   (call-void console-putln (push-locative str-boot-fail))
@@ -427,13 +632,13 @@
 ;;; =========================================================================
 ;;; Diagnostic & Boot Menu String Constants (NUL-terminated packed LE 4-char/word)
 ;;; =========================================================================
-(defstring str-banner        "XL1200 Clean-Room SCSI/CD-ROM Boot PROM v1.2")
-(defstring str-prompt-3s     "Press any key within 3s to select SCSI boot device... ")
+(defstring str-banner        "XL1200 Clean-Room ESDI/SCSI/CD-ROM Boot PROM v1.2")
+(defstring str-prompt-3s     "Press any key within 3s for boot menu / FEPFS formatter... ")
 (defstring str-cnt-3         "3 ")
 (defstring str-cnt-2         "2 ")
 (defstring str-cnt-1         "1 ")
-(defstring str-scanning      "PROM: scanning SCSI bus (IDs 0..6)...")
-(defstring str-menu-hdr      "Eligible SCSI boot devices:")
+(defstring str-scanning      "PROM: scanning ESDI (1..7) and SCSI (0..6)...")
+(defstring str-menu-hdr      "Eligible boot devices & tools:")
 (defstring str-item-lbr      "  [")
 (defstring str-item-mid      "] SCSI ID ")
 (defstring str-item-arr      " -> ")
@@ -443,17 +648,18 @@
 (defstring str-dev-cd        ": (ISO-9660 CD-ROM, lba=")
 (defstring str-rparen        ")")
 (defstring str-def-tag       " [default]")
-(defstring str-sel-pfx       "Select SCSI target ID [0-6] (Enter = default ID ")
-(defstring str-sel-sfx       "): ")
-(defstring str-not-elig-pfx  "  Target ")
-(defstring str-not-elig-sfx  " has no bootable media; select [0-6] (Enter = default): ")
+(defstring str-menu-fmt      "  [F] Format disk with FEPFS")
+(defstring str-menu-rescan   "  [R] Rescan ESDI & SCSI buses")
+(defstring str-sel-prompt    "Select ([A-G]=ESDI, [0-6]=SCSI, [F]=Format, [R]=Rescan, Enter=default): ")
+(defstring str-not-elig-pfx  "  Device ")
+(defstring str-not-elig-sfx  " has no bootable media; try again: ")
 (defstring str-load-fep-pfx  "PROM: loading IFEP kernel from FEP")
 (defstring str-load-disk-sfx ":...")
 (defstring str-load-cart-pfx "PROM: loading IFEP kernel from CART")
 (defstring str-load-cd-sfx   ": (ISO-9660)...")
 (defstring str-handoff       "PROM: cache=2, handing off to FEP-STARTUP...")
-(defstring str-no-boot       "PROM: ERROR - no bootable SCSI disk or CD-ROM found.")
-(defstring str-boot-fail     "PROM: ERROR - failed to load IFEP kernel from selected target.")
+(defstring str-no-boot       "PROM: ERROR - no bootable ESDI/SCSI disk or CD-ROM found.")
+(defstring str-boot-fail     "PROM: ERROR - failed to load IFEP kernel from selected device.")
 
 (defstring str-iso-sys       "SYS")
 (defstring str-iso-ifep      "IFEP")

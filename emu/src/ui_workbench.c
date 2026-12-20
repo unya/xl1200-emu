@@ -296,6 +296,7 @@ struct UiWorkbench {
     char            buf_rom_hi_path[512];
     char            buf_kernel_path[512];
     int             setup_ram_mw;
+    int             setup_io_boards;
     int             chk_realtime_clock;
     int             chk_idle_yield;
     int             chk_overscan_trim;
@@ -339,6 +340,7 @@ struct UiWorkbench {
     char            buf_hostfwd_new[128];
     char            buf_serial_a[256];
     char            buf_serial_b[256];
+    char            buf_serial_console[256];
     EthIfInfo       net_ifs[32];
     size_t          net_if_count;
     char            net_if_err[128];
@@ -605,6 +607,9 @@ static void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->setup_ram_mw = (c->ram_mw >= 1U && c->ram_mw <= IVORY_MERLIN_MAX_TOTAL_RAM_MW)
                            ? (int)c->ram_mw
                            : 8;
+    wb->setup_io_boards = (c->io_boards >= 1U && c->io_boards <= EMU_MACHINE_MAX_IO_BOARDS)
+                              ? (int)c->io_boards
+                              : 1;
     wb->chk_realtime_clock = c->realtime_clock ? 1 : 0;
     wb->chk_idle_yield = c->idle_yield ? 1 : 0;
     wb->chk_overscan_trim = c->overscan_trim ? 1 : 0;
@@ -706,6 +711,9 @@ static void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->ram_mw = (wb->setup_ram_mw >= 1 && wb->setup_ram_mw <= (int)IVORY_MERLIN_MAX_TOTAL_RAM_MW)
                     ? (uint32_t)wb->setup_ram_mw
                     : 8U;
+    c->io_boards = (wb->setup_io_boards >= 1 && wb->setup_io_boards <= (int)EMU_MACHINE_MAX_IO_BOARDS)
+                       ? (uint32_t)wb->setup_io_boards
+                       : 1U;
     c->realtime_clock = (wb->chk_realtime_clock != 0);
     c->clock_pref = c->realtime_clock ? EMU_CLOCK_REALTIME : EMU_CLOCK_DETERMINISTIC;
     c->idle_yield = (wb->chk_idle_yield != 0);
@@ -784,6 +792,8 @@ static void wb_sync_net_serial_from_cfg(UiWorkbench *wb) {
                  wb->host.cfg->serial_a[0] ? wb->host.cfg->serial_a : "none");
         snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "%s",
                  wb->host.cfg->serial_b[0] ? wb->host.cfg->serial_b : "none");
+        snprintf(wb->buf_serial_console, sizeof(wb->buf_serial_console), "%s",
+                 wb->host.cfg->serial_console[0] ? wb->host.cfg->serial_console : "none");
     }
     wb->net_serial_synced = true;
 }
@@ -3166,9 +3176,21 @@ static void ui_draw_machine_setup(UiWorkbench *wb) {
                 ivory_mem_compute_bank_split(sel_mw * UINT32_C(1048576), sel_bw);
                 char split_buf[160];
                 wb_format_bank_words(sel_bw, split_buf, sizeof(split_buf));
-                mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_lbl);
-                mu_label(ctx, "Memory Banks:");
-                mu_label(ctx, split_buf);
+                {
+                    int nb = (wb->setup_io_boards >= 1 &&
+                              wb->setup_io_boards <= (int)EMU_MACHINE_MAX_IO_BOARDS)
+                                 ? wb->setup_io_boards
+                                 : 1;
+                    char io_lbl[48];
+                    snprintf(io_lbl, sizeof(io_lbl), "I/O Boards: %d (%s)",
+                             nb, (nb == 1) ? "IO0" : (nb == 2) ? "IO0+IO1" : "IO0+IO1+IO2");
+                    mu_layout_row(ctx, 3, (int[]){ 156, -210, -1 }, rh_lbl);
+                    mu_label(ctx, "Memory Banks:");
+                    mu_label(ctx, split_buf);
+                    if (mu_button(ctx, io_lbl)) {
+                        wb->setup_io_boards = (nb % (int)EMU_MACHINE_MAX_IO_BOARDS) + 1;
+                    }
+                }
 
                 if (wb->host.mem && wb->host.dbg && !wb->host.dbg->powered_off) {
                     uint32_t live_bw[IVORY_MERLIN_NUM_MEM_BANKS] = { 0U, 0U, 0U, 0U };
@@ -3977,14 +3999,22 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
             }
         }
 
-        if (mu_header_ex(ctx, "Serial Ports (SCN68562 DUSCC Ch.A & Ch.B)", MU_OPT_EXPANDED)) {
-            for (uint8_t ch = 0U; ch < 2U; ch++) {
-                char *buf = (ch == 0U) ? wb->buf_serial_a : wb->buf_serial_b;
+        if (mu_header_ex(ctx, "Serial Ports (DUSCC Ch.A, Ch.B & Console SLB)", MU_OPT_EXPANDED)) {
+            static const char *const k_ser_labels[XL1200_SERIAL_NUM_CHANNELS] = {
+                "Ch.A (Diag):", "Ch.B (Bulk):", "Console (SLB):"
+            };
+            static const char *const k_ser_applied[XL1200_SERIAL_NUM_CHANNELS] = {
+                "Applied Serial Ch.A", "Applied Serial Ch.B", "Applied Console (SLB) Serial"
+            };
+            for (uint8_t ch = 0U; ch < XL1200_SERIAL_NUM_CHANNELS; ch++) {
+                char *buf = (ch == 0U) ? wb->buf_serial_a
+                            : (ch == 1U) ? wb->buf_serial_b
+                                         : wb->buf_serial_console;
                 size_t cap = sizeof(wb->buf_serial_a);
                 mu_push_id(ctx, &ch, (int)sizeof(ch));
 
                 mu_layout_row(ctx, 3, (int[]){ 118, -96, -1 }, rh_inp);
-                mu_label(ctx, (ch == 0U) ? "Ch.A (Diag):" : "Ch.B (Bulk):");
+                mu_label(ctx, k_ser_labels[ch]);
                 mu_textbox(ctx, buf, (int)cap);
                 if (mu_button(ctx, "Apply")) {
                     char err[256] = "";
@@ -3992,11 +4022,11 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                         if (serial_host_configure(wb->host.serial_host, ch, buf, err, sizeof(err))) {
                             if (wb->host.cfg) {
                                 char *dst = (ch == 0U) ? wb->host.cfg->serial_a
-                                                       : wb->host.cfg->serial_b;
+                                            : (ch == 1U) ? wb->host.cfg->serial_b
+                                                         : wb->host.cfg->serial_console;
                                 snprintf(dst, sizeof(wb->host.cfg->serial_a), "%s", buf);
                             }
-                            wb_set_status(wb, (ch == 0U) ? "Applied Serial Ch.A"
-                                                         : "Applied Serial Ch.B");
+                            wb_set_status(wb, k_ser_applied[ch]);
                         } else {
                             wb_set_status(wb, err[0] ? err : "Serial config failed");
                         }
@@ -5315,6 +5345,9 @@ static bool wb_serial_term_attach(void *ctx, uint8_t ch, char *err_buf, size_t e
         } else if (ch == 1U) {
             snprintf(wb->host.cfg->serial_b, sizeof(wb->host.cfg->serial_b), "terminal");
             snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "terminal");
+        } else if (ch == XL1200_SERIAL_CH_CONSOLE) {
+            snprintf(wb->host.cfg->serial_console, sizeof(wb->host.cfg->serial_console), "terminal");
+            snprintf(wb->buf_serial_console, sizeof(wb->buf_serial_console), "terminal");
         }
     }
     return ok;

@@ -585,18 +585,17 @@ static void test_unmapped_berr_and_slave_buffer_fault(void) {
     assert(!ivory_mem_peek_pma(mem, MERLIN_VME_DIRECT_BASE_PMA + 0x100U, &w));
     assert((io_read32(board, MERLIN_VME_VIC_BESR_PMA) & VIC_BESR_MASK_GENERA) == 0U);
 
-    /* 4. Merlin-II Slave Buffer (0x80000000..0x8003FFFF) returns IVORY_ERR_BUS_FAULT */
-    static const uint32_t k_slave_addrs[] = {
-        MERLIN_VME_SLAVE_BUF_BASE_PMA,
-        MERLIN_VME_SLAVE_BUF_BASE_PMA + 0x0003U,
-        MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS - 1U
+    /* 4. Out-of-range addresses past Merlin-II Slave Buffer (0x80040000+) bus-fault */
+    static const uint32_t k_oob_slave_addrs[] = {
+        MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS,
+        MERLIN_VME_SLAVE_BUF_BASE_PMA + MERLIN_VME_SLAVE_BUF_WORDS + 0x100U
     };
-    for (size_t i = 0U; i < sizeof(k_slave_addrs) / sizeof(k_slave_addrs[0]); i++) {
-        assert(merlin_io_read(board, k_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
-        assert(merlin_io_write(board, k_slave_addrs[i],
+    for (size_t i = 0U; i < sizeof(k_oob_slave_addrs) / sizeof(k_oob_slave_addrs[0]); i++) {
+        assert(merlin_io_read(board, k_oob_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
+        assert(merlin_io_write(board, k_oob_slave_addrs[i],
                                ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_ERR_BUS_FAULT);
-        assert(ivory_mem_raw_read_pma(mem, k_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
-        assert(ivory_mem_raw_write_pma(mem, k_slave_addrs[i],
+        assert(ivory_mem_raw_read_pma(mem, k_oob_slave_addrs[i], &w) == IVORY_ERR_BUS_FAULT);
+        assert(ivory_mem_raw_write_pma(mem, k_oob_slave_addrs[i],
                                        ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 1U)) == IVORY_ERR_BUS_FAULT);
     }
 
@@ -2177,10 +2176,76 @@ static void test_jit_wave2_fullcore_7tier_lockstep(void) {
     printf("PASS: test_jit_wave2_fullcore_7tier_lockstep\n");
 }
 
+static void test_vme_slave_buffer_and_irq5f(void) {
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    IvoryMem *mem = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
+    assert(board != NULL && mem != NULL);
+
+    merlin_init(board, true);
+    assert(ivory_mem_init(mem, 4096U, board) == IVORY_OK);
+
+    /* Write via Ivory PMA across first, mid, and last words of 1 MiB slave buffer */
+    static const uint32_t k_offs[] = { 0U, 0x1234U, MERLIN_VME_SLAVE_BUF_WORDS - 1U };
+    static const uint32_t k_vals[] = { UINT32_C(0x11223344), UINT32_C(0xCAFEBABE), UINT32_C(0xDEADBEEF) };
+    for (size_t i = 0U; i < 3U; i++) {
+        uint32_t pma = MERLIN_VME_SLAVE_BUF_BASE_PMA + k_offs[i];
+        assert(ivory_mem_raw_write_pma(mem, pma,
+                                       ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, k_vals[i])) == IVORY_OK);
+        IvoryWord out = {0};
+        assert(ivory_mem_raw_read_pma(mem, pma, &out) == IVORY_OK);
+        assert(out.q.pointer == k_vals[i]);
+
+        /* Cross-check via VME slave-side API */
+        uint32_t got = 0U;
+        assert(vme_bus_slave_read32(board->vme, k_offs[i], &got));
+        assert(got == k_vals[i]);
+    }
+
+    /* Write via VME slave-side API and read back via Ivory PMA (including byte-swap alias 0x90000000) */
+    assert(vme_bus_slave_write32(board->vme, 0x42U, UINT32_C(0x01020304)));
+    IvoryWord plain = {0}, bswap = {0};
+    assert(ivory_mem_raw_read_pma(mem, MERLIN_VME_SLAVE_BUF_BASE_PMA + 0x42U, &plain) == IVORY_OK);
+    assert(plain.q.pointer == UINT32_C(0x01020304));
+    assert(ivory_mem_raw_read_pma(mem, UINT32_C(0x90000042), &bswap) == IVORY_OK);
+    assert(bswap.q.pointer == ref_shuffle_bytes(UINT32_C(0x01020304)));
+
+    /* Out-of-bounds slave API check */
+    uint32_t oob = 0U;
+    assert(!vme_bus_slave_read32(board->vme, MERLIN_VME_SLAVE_BUF_WORDS, &oob));
+    assert(!vme_bus_slave_write32(board->vme, MERLIN_VME_SLAVE_BUF_WORDS, 1U));
+
+    /* Slave trigger register 0x88000000 (12-bit) */
+    io_write32(board, MERLIN_VME_SLAVE_TRIGGER_PMA, 0x5A5U);
+    assert(io_read32(board, MERLIN_VME_SLAVE_TRIGGER_PMA) == 0x5A5U);
+
+    /* Enable VIC068 VME IRQ1 (clear mask bit 7) and raise slave IRQ -> vector #x5F */
+    io_write32(board, MERLIN_VME_VIC_ICR1_PMA, 0x01U);
+    vme_bus_raise_slave_irq(board->vme);
+    merlin_refresh_irq_cache(board);
+    assert(vme_bus_pending_merlin_irqs(board->vme) != 0U);
+
+    /* Perform VIC068 IACK cycle (IA=0 -> polled_am bit 13 = 0) */
+    io_write32(board, MERLIN_VME_POLLED_AM_PMA, make_polled_am(1U, false, false));
+    io_write32(board, MERLIN_VME_POLLED_READ_PMA, 1U);
+    uint32_t vec = io_read32(board, MERLIN_VME_POLLED_DATA_PMA) & 0xFFU;
+    assert(vec == VME_RESERVED_SLAVE_VECTOR);
+
+    /* After IACK, slave IRQ is cleared */
+    merlin_refresh_irq_cache(board);
+    assert(vme_bus_pending_merlin_irqs(board->vme) == 0U);
+
+    ivory_mem_destroy(mem);
+    merlin_destroy(board);
+    free(mem);
+    free(board);
+    printf("PASS: test_vme_slave_buffer_and_irq5f\n");
+}
+
 int main(void) {
     test_direct_window_and_shuffle_modes();
     test_polled_rw_lanes_shuffle_and_amod();
     test_unmapped_berr_and_slave_buffer_fault();
+    test_vme_slave_buffer_and_irq5f();
     test_registry_overlaps_reserved_vector_and_lifecycle();
     test_vme_irq_aggregation_and_iack();
     test_phase_a_fullcore_lisp_fast_cons_lockstep();

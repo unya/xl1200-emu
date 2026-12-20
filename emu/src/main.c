@@ -127,6 +127,9 @@ typedef struct EmuCliConfig {
     bool             eth_list_ifs;
     const char      *serial_a;
     const char      *serial_b;
+    const char      *serial_console;
+    bool             has_io_boards;
+    uint32_t         io_boards;
     bool             eth_user;
     const char      *eth_net_cidr;
     EthSlirpHostFwd  eth_hostfwds[MAX_CLI_ETH_HOSTFWDS];
@@ -135,6 +138,12 @@ typedef struct EmuCliConfig {
     uint8_t          eth_mac[6];
     CliScsiSpec scsi_devs[MAX_CLI_SCSI_DEVS];
     size_t      num_scsi_devs;
+    CliScsiSpec esdi_devs[MAX_CLI_SCSI_DEVS];
+    size_t      num_esdi_devs;
+    CliScsiSpec io1_scsi_devs[MAX_CLI_SCSI_DEVS];
+    size_t      num_io1_scsi_devs;
+    CliScsiSpec io1_esdi_devs[MAX_CLI_SCSI_DEVS];
+    size_t      num_io1_esdi_devs;
     const char *dump_pbm_path;
     const char *dump_panel_ppm_path;
     const char *debug_sock_path;
@@ -249,6 +258,13 @@ static void print_usage(const char *prog) {
             "  --scsi-cdrom <id>:<path> Attach SCSI CD-ROM on target ID 0..6 (repeatable)\n"
             "  --scsi-tape <id>:<path>[:ro|:rw]\n"
             "                          Attach SIMH .tap SCSI tape on target ID 0..6 (repeatable; default :rw)\n"
+            "  --esdi-disk <id>:<path>[:ro|:rw|:overlay[=<ovl>]]\n"
+            "                          Attach DP8466 ESDI disk on IO0 drive ID 1..7 (repeatable; default :ro)\n"
+            "  --io-boards <1|2|3>     Number of Merlin I/O boards (1=IO0, 2=IO0+IO1, 3=IO0+IO1+IO2; default 1)\n"
+            "  --io1-scsi-disk <id>:<path>[:ro|:rw|:overlay[=<ovl>]]\n"
+            "                          Attach SCSI disk on IO1 target ID 0..6 (auto-enables IO1)\n"
+            "  --io1-esdi-disk <id>:<path>[:ro|:rw|:overlay[=<ovl>]]\n"
+            "                          Attach ESDI disk on IO1 drive ID 1..7 (auto-enables IO1)\n"
             "  --eth-tap <ifname>      Attach Intel 82586 Ethernet to Linux TAP or Windows TAP-Windows6\n"
             "  --eth-veth <ifname>     Attach Intel 82586 Ethernet via AF_PACKET raw socket\n"
             "  --eth-pcap <ifname>     Attach Intel 82586 Ethernet via dynamically-loaded libpcap/Npcap\n"
@@ -264,6 +280,7 @@ static void print_usage(const char *prog) {
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
             "  --serial-a <spec>       Attach Serial Ch.A (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
             "  --serial-b <spec>       Attach Serial Ch.B (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
+            "  --serial-console <spec> Attach Console SLB Serial Ch.2 (same specs as --serial-b)\n"
             "  --color <none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]>\n"
             "                          Attach VMEbus color board (optional hex A32 base / FT board count)\n"
             "  --framethrower-boards <auto|1|4>\n"
@@ -657,6 +674,68 @@ static bool parse_scsi_spec(const char *arg, ScsiDeviceKind kind, CliScsiSpec *o
     return true;
 }
 
+static bool parse_esdi_spec(const char *arg, CliScsiSpec *out) {
+    if (!arg || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = SCSI_DEV_DISK;
+
+    const char *first_colon = strchr(arg, ':');
+    if (!first_colon || first_colon == arg || first_colon[1] == '\0') {
+        return false;
+    }
+
+    char id_buf[16];
+    size_t id_len = (size_t)(first_colon - arg);
+    if (id_len >= sizeof(id_buf)) {
+        return false;
+    }
+    memcpy(id_buf, arg, id_len);
+    id_buf[id_len] = '\0';
+
+    uint64_t did = 0U;
+    if (!parse_u64(id_buf, 10, &did) || did < 1U || did > EMU_MACHINE_MAX_ESDI) {
+        return false;
+    }
+    out->target_id = (uint8_t)did;
+
+    const char *rest = first_colon + 1;
+    const char *path_end = rest + strlen(rest);
+    out->mode = CLI_SCSI_RO;
+
+    const char *last_colon = strrchr(rest, ':');
+    if (last_colon && last_colon > rest) {
+        const char *suf = last_colon + 1;
+        if (strcmp(suf, "ro") == 0) {
+            out->mode = CLI_SCSI_RO;
+            path_end = last_colon;
+        } else if (strcmp(suf, "rw") == 0) {
+            out->mode = CLI_SCSI_RW;
+            path_end = last_colon;
+        } else if (strcmp(suf, "overlay") == 0) {
+            out->mode = CLI_SCSI_OVERLAY;
+            path_end = last_colon;
+        } else if (strncmp(suf, "overlay=", 8U) == 0 && suf[8] != '\0') {
+            size_t ovl_len = strlen(suf + 8);
+            if (ovl_len >= sizeof(out->overlay_path)) {
+                return false;
+            }
+            out->mode = CLI_SCSI_OVERLAY;
+            memcpy(out->overlay_path, suf + 8, ovl_len + 1U);
+            path_end = last_colon;
+        }
+    }
+
+    size_t path_len = (size_t)(path_end - rest);
+    if (path_len == 0U || path_len >= sizeof(out->path)) {
+        return false;
+    }
+    memcpy(out->path, rest, path_len);
+    out->path[path_len] = '\0';
+    return true;
+}
+
 static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->record_fps = 15U;
@@ -799,6 +878,71 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->num_scsi_devs++;
+        } else if (strcmp(arg, "--esdi-disk") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --esdi-disk requires <1..7>:<path>[:ro|:rw|:overlay[=<ovl>]]\n");
+                return false;
+            }
+            if (cfg->num_esdi_devs >= MAX_CLI_SCSI_DEVS) {
+                fprintf(stderr, "error: too many --esdi-disk options (max %u)\n", MAX_CLI_SCSI_DEVS);
+                return false;
+            }
+            const char *spec = argv[++i];
+            if (!parse_esdi_spec(spec, &cfg->esdi_devs[cfg->num_esdi_devs])) {
+                fprintf(stderr, "error: invalid --esdi-disk spec '%s' (expected <1..7>:<path>)\n", spec);
+                return false;
+            }
+            cfg->num_esdi_devs++;
+        } else if (strcmp(arg, "--io-boards") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --io-boards requires 1, 2, or 3\n");
+                return false;
+            }
+            uint64_t nb = 0U;
+            if (!parse_u64(argv[++i], 10, &nb) || nb < 1U || nb > EMU_MACHINE_MAX_IO_BOARDS) {
+                fprintf(stderr, "error: invalid --io-boards '%s' (expected 1..3)\n", argv[i]);
+                return false;
+            }
+            cfg->has_io_boards = true;
+            cfg->io_boards = (uint32_t)nb;
+        } else if (strcmp(arg, "--io1-scsi-disk") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --io1-scsi-disk requires <0..6>:<path>[:ro|:rw|:overlay[=<ovl>]]\n");
+                return false;
+            }
+            if (cfg->num_io1_scsi_devs >= MAX_CLI_SCSI_DEVS) {
+                fprintf(stderr, "error: too many --io1-scsi-disk options (max %u)\n", MAX_CLI_SCSI_DEVS);
+                return false;
+            }
+            const char *spec = argv[++i];
+            if (!parse_scsi_spec(spec, SCSI_DEV_DISK, &cfg->io1_scsi_devs[cfg->num_io1_scsi_devs])) {
+                fprintf(stderr, "error: invalid --io1-scsi-disk spec '%s' (expected <0..6>:<path>)\n", spec);
+                return false;
+            }
+            cfg->num_io1_scsi_devs++;
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
+        } else if (strcmp(arg, "--io1-esdi-disk") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --io1-esdi-disk requires <1..7>:<path>[:ro|:rw|:overlay[=<ovl>]]\n");
+                return false;
+            }
+            if (cfg->num_io1_esdi_devs >= MAX_CLI_SCSI_DEVS) {
+                fprintf(stderr, "error: too many --io1-esdi-disk options (max %u)\n", MAX_CLI_SCSI_DEVS);
+                return false;
+            }
+            const char *spec = argv[++i];
+            if (!parse_esdi_spec(spec, &cfg->io1_esdi_devs[cfg->num_io1_esdi_devs])) {
+                fprintf(stderr, "error: invalid --io1-esdi-disk spec '%s' (expected <1..7>:<path>)\n", spec);
+                return false;
+            }
+            cfg->num_io1_esdi_devs++;
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
         } else if (strcmp(arg, "--eth-tap") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --eth-tap requires an interface name\n");
@@ -874,6 +1018,12 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->serial_b = argv[++i];
+        } else if (strcmp(arg, "--serial-console") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-console requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_console = argv[++i];
         } else if (strcmp(arg, "--color") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --color requires none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]\n");
@@ -3522,6 +3672,100 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
         if (mcfg->serial_b[0] != '\0') {
             (void)serial_host_configure(uctx->serial_host, 1U, mcfg->serial_b, NULL, 0U);
         }
+        if (mcfg->serial_console[0] != '\0') {
+            (void)serial_host_configure(uctx->serial_host, XL1200_SERIAL_CH_CONSOLE,
+                                        mcfg->serial_console, NULL, 0U);
+        }
+    }
+
+    /* Enable secondary I/O boards (IO1/IO2) and attach ESDI / IO1 disks */
+    {
+        uint32_t nb = (mcfg->io_boards >= 1U && mcfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS)
+                          ? mcfg->io_boards
+                          : 1U;
+        if (api->merlin_io_enable_slot) {
+            (void)api->merlin_io_enable_slot(uctx->board, 1U, nb >= 2U);
+            (void)api->merlin_io_enable_slot(uctx->board, 2U, nb >= 3U);
+        }
+        if (api->merlin_esdi_detach_disk) {
+            for (uint8_t did = 1U; did <= (uint8_t)EMU_MACHINE_MAX_ESDI; did++) {
+                api->merlin_esdi_detach_disk(uctx->board, 0U, did);
+                if (nb >= 2U) {
+                    api->merlin_esdi_detach_disk(uctx->board, 1U, did);
+                }
+            }
+        }
+        for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+            const EmuMachineScsiCfg *ec = &mcfg->esdi[i];
+            if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                continue;
+            }
+            IvoryStatus est = IVORY_ERR_INVALID_ARG;
+            if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                const char *ovl = (ec->overlay_path[0] != '\0') ? ec->overlay_path : NULL;
+                est = api->merlin_esdi_attach_disk_overlay(uctx->board, 0U, 0U,
+                                                           (uint8_t)(i + 1U), ec->path, ovl);
+            } else if (api->merlin_esdi_attach_disk) {
+                est = api->merlin_esdi_attach_disk(uctx->board, 0U, 0U,
+                                                   (uint8_t)(i + 1U), ec->path, ec->read_only);
+            }
+            if (est != IVORY_OK) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "ESDI ID %u '%.160s': %s",
+                             (unsigned)(i + 1U), ec->path, debug_ctl_status_name(est));
+                }
+                ui_cb_unlock_state(uctx);
+                return false;
+            }
+        }
+        if (nb >= 2U) {
+            for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+                const EmuMachineScsiCfg *sc = &mcfg->io1_scsi[tid];
+                if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+                    continue;
+                }
+                IvoryStatus sst = IVORY_ERR_INVALID_ARG;
+                if (sc->overlay_enabled && api->merlin_io_attach_scsi_disk_overlay) {
+                    const char *ovl = (sc->overlay_path[0] != '\0') ? sc->overlay_path : NULL;
+                    sst = api->merlin_io_attach_scsi_disk_overlay(uctx->board, 1U, tid,
+                                                                  sc->path, ovl);
+                } else if (api->merlin_io_attach_scsi_disk) {
+                    sst = api->merlin_io_attach_scsi_disk(uctx->board, 1U, tid,
+                                                          sc->path, sc->read_only);
+                }
+                if (sst != IVORY_OK) {
+                    if (err_buf && err_cap > 0U) {
+                        snprintf(err_buf, err_cap, "IO1 SCSI ID %u '%.160s': %s",
+                                 (unsigned)tid, sc->path, debug_ctl_status_name(sst));
+                    }
+                    ui_cb_unlock_state(uctx);
+                    return false;
+                }
+            }
+            for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+                const EmuMachineScsiCfg *ec = &mcfg->io1_esdi[i];
+                if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                    continue;
+                }
+                IvoryStatus est = IVORY_ERR_INVALID_ARG;
+                if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                    const char *ovl = (ec->overlay_path[0] != '\0') ? ec->overlay_path : NULL;
+                    est = api->merlin_esdi_attach_disk_overlay(uctx->board, 1U, 0U,
+                                                               (uint8_t)(i + 1U), ec->path, ovl);
+                } else if (api->merlin_esdi_attach_disk) {
+                    est = api->merlin_esdi_attach_disk(uctx->board, 1U, 0U,
+                                                       (uint8_t)(i + 1U), ec->path, ec->read_only);
+                }
+                if (est != IVORY_OK) {
+                    if (err_buf && err_cap > 0U) {
+                        snprintf(err_buf, err_cap, "IO1 ESDI ID %u '%.160s': %s",
+                                 (unsigned)(i + 1U), ec->path, debug_ctl_status_name(est));
+                    }
+                    ui_cb_unlock_state(uctx);
+                    return false;
+                }
+            }
+        }
     }
 
     bool use_rt = (mcfg->clock_pref == EMU_CLOCK_REALTIME) ||
@@ -3607,6 +3851,16 @@ static bool ui_cb_reload_core(void *ctx, char *err_buf, size_t err_cap) {
             IvpvHostCallbacks pvcb;
             pv_rpc_host_fill_ivpv_callbacks(*uctx->pv_rpc_host, &pvcb);
             uctx->core_loader->api->vme_ivpv_set_callbacks(uctx->board, &pvcb);
+        }
+        if (uctx->serial_host && uctx->board) {
+            if (uctx->core_loader->api && uctx->core_loader->api->console_hw_set_serial_callbacks) {
+                Xl1200SerialCallbacks scb;
+                serial_host_fill_callbacks(uctx->serial_host, &scb);
+                uctx->core_loader->api->console_hw_set_serial_callbacks(&uctx->board->console, &scb);
+            }
+            Xl1200SerialExtCallbacks ext_cb;
+            serial_host_fill_ext_callbacks(uctx->serial_host, &ext_cb);
+            merlin_set_serial_ext_callbacks(uctx->board, &ext_cb);
         }
         uctx->cpu->external_clock = uctx->dbg->realtime_clock;
         debug_ctl_clock_reset_anchor(uctx->dbg);
@@ -4135,6 +4389,12 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->serial_b) {
         snprintf(mcfg->serial_b, sizeof(mcfg->serial_b), "%s", cli->serial_b);
     }
+    if (cli->serial_console) {
+        snprintf(mcfg->serial_console, sizeof(mcfg->serial_console), "%s", cli->serial_console);
+    }
+    if (cli->has_io_boards) {
+        mcfg->io_boards = cli->io_boards;
+    }
 
     if (cli->disk_path) {
         EmuMachineScsiCfg *s = &mcfg->scsi[0];
@@ -4187,6 +4447,63 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
             s->read_only = (sp->mode == CLI_SCSI_RO);
         } else {
             s->read_only = true;
+        }
+    }
+
+    for (size_t i = 0U; i < cli->num_esdi_devs; i++) {
+        const CliScsiSpec *sp = &cli->esdi_devs[i];
+        if (sp->target_id < 1U || sp->target_id > EMU_MACHINE_MAX_ESDI) {
+            continue;
+        }
+        EmuMachineScsiCfg *s = &mcfg->esdi[sp->target_id - 1U];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        snprintf(s->path, sizeof(s->path), "%s", sp->path);
+        if (sp->mode == CLI_SCSI_OVERLAY) {
+            s->overlay_enabled = true;
+            snprintf(s->overlay_path, sizeof(s->overlay_path), "%s", sp->overlay_path);
+        } else {
+            s->read_only = (sp->mode == CLI_SCSI_RO);
+        }
+    }
+
+    for (size_t i = 0U; i < cli->num_io1_scsi_devs; i++) {
+        const CliScsiSpec *sp = &cli->io1_scsi_devs[i];
+        if (sp->target_id >= EMU_MACHINE_MAX_SCSI) {
+            continue;
+        }
+        EmuMachineScsiCfg *s = &mcfg->io1_scsi[sp->target_id];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        snprintf(s->path, sizeof(s->path), "%s", sp->path);
+        if (sp->mode == CLI_SCSI_OVERLAY) {
+            s->overlay_enabled = true;
+            snprintf(s->overlay_path, sizeof(s->overlay_path), "%s", sp->overlay_path);
+        } else {
+            s->read_only = (sp->mode == CLI_SCSI_RO);
+        }
+        if (mcfg->io_boards < 2U) {
+            mcfg->io_boards = 2U;
+        }
+    }
+
+    for (size_t i = 0U; i < cli->num_io1_esdi_devs; i++) {
+        const CliScsiSpec *sp = &cli->io1_esdi_devs[i];
+        if (sp->target_id < 1U || sp->target_id > EMU_MACHINE_MAX_ESDI) {
+            continue;
+        }
+        EmuMachineScsiCfg *s = &mcfg->io1_esdi[sp->target_id - 1U];
+        memset(s, 0, sizeof(*s));
+        s->kind = SCSI_DEV_DISK;
+        snprintf(s->path, sizeof(s->path), "%s", sp->path);
+        if (sp->mode == CLI_SCSI_OVERLAY) {
+            s->overlay_enabled = true;
+            snprintf(s->overlay_path, sizeof(s->overlay_path), "%s", sp->overlay_path);
+        } else {
+            s->read_only = (sp->mode == CLI_SCSI_RO);
+        }
+        if (mcfg->io_boards < 2U) {
+            mcfg->io_boards = 2U;
         }
     }
 
@@ -4645,10 +4962,25 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     }
+    if (mcfg.serial_console[0] != '\0') {
+        char serr[256] = {0};
+        if (!serial_host_configure(&serial_host, XL1200_SERIAL_CH_CONSOLE,
+                                   mcfg.serial_console, serr, sizeof(serr))) {
+            fprintf(stderr, "error: failed to configure console serial '%s': %s\n",
+                    mcfg.serial_console, serr[0] != '\0' ? serr : "unknown error");
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
     if (api->console_hw_set_serial_callbacks) {
         Xl1200SerialCallbacks scb;
         serial_host_fill_callbacks(&serial_host, &scb);
         api->console_hw_set_serial_callbacks(&board->console, &scb);
+    }
+    {
+        Xl1200SerialExtCallbacks ext_cb;
+        serial_host_fill_ext_callbacks(&serial_host, &ext_cb);
+        merlin_set_serial_ext_callbacks(board, &ext_cb);
     }
 
     main_apply_overscan_config(&board->console, mcfg.overscan_trim);
@@ -4706,6 +5038,96 @@ int main(int argc, char **argv) {
         }
         if (sc->kind == SCSI_DEV_CDROM || sc->kind == SCSI_DEV_TAPE) {
             sdl_console_set_media_label(&board->console, tid, sc->path);
+        }
+    }
+
+    /* Enable secondary Merlin I/O boards (Slots 1 & 2) and attach ESDI / IO1 disks */
+    {
+        uint32_t nb = (mcfg.io_boards >= 1U && mcfg.io_boards <= EMU_MACHINE_MAX_IO_BOARDS)
+                          ? mcfg.io_boards
+                          : 1U;
+        if (api->merlin_io_enable_slot) {
+            if (nb >= 2U) {
+                IvoryStatus ist = api->merlin_io_enable_slot(board, 1U, true);
+                if (ist != IVORY_OK) {
+                    fprintf(stderr, "error: failed to enable Merlin I/O Board #1 (status %d)\n",
+                            (int)ist);
+                    exit_code = 1;
+                    goto cleanup;
+                }
+            }
+            if (nb >= 3U) {
+                IvoryStatus ist = api->merlin_io_enable_slot(board, 2U, true);
+                if (ist != IVORY_OK) {
+                    fprintf(stderr, "error: failed to enable Merlin I/O Board #2 (status %d)\n",
+                            (int)ist);
+                    exit_code = 1;
+                    goto cleanup;
+                }
+            }
+        }
+        for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+            const EmuMachineScsiCfg *ec = &mcfg.esdi[i];
+            if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                continue;
+            }
+            IvoryStatus st = IVORY_ERR_INVALID_ARG;
+            if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                const char *ovl = (ec->overlay_path[0] != '\0') ? ec->overlay_path : NULL;
+                st = api->merlin_esdi_attach_disk_overlay(board, 0U, 0U,
+                                                          (uint8_t)(i + 1U), ec->path, ovl);
+            } else if (api->merlin_esdi_attach_disk) {
+                st = api->merlin_esdi_attach_disk(board, 0U, 0U,
+                                                  (uint8_t)(i + 1U), ec->path, ec->read_only);
+            }
+            if (st != IVORY_OK) {
+                fprintf(stderr, "error: failed to attach ESDI drive %u '%s' (status %d: %s)\n",
+                        (unsigned)(i + 1U), ec->path, (int)st, debug_ctl_status_name(st));
+                exit_code = 1;
+                goto cleanup;
+            }
+        }
+        if (nb >= 2U) {
+            for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
+                const EmuMachineScsiCfg *sc = &mcfg.io1_scsi[tid];
+                if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
+                    continue;
+                }
+                IvoryStatus st = IVORY_ERR_INVALID_ARG;
+                if (sc->overlay_enabled && api->merlin_io_attach_scsi_disk_overlay) {
+                    const char *ovl = (sc->overlay_path[0] != '\0') ? sc->overlay_path : NULL;
+                    st = api->merlin_io_attach_scsi_disk_overlay(board, 1U, tid, sc->path, ovl);
+                } else if (api->merlin_io_attach_scsi_disk) {
+                    st = api->merlin_io_attach_scsi_disk(board, 1U, tid, sc->path, sc->read_only);
+                }
+                if (st != IVORY_OK) {
+                    fprintf(stderr, "error: failed to attach IO1 SCSI target %u '%s' (status %d: %s)\n",
+                            (unsigned)tid, sc->path, (int)st, debug_ctl_status_name(st));
+                    exit_code = 1;
+                    goto cleanup;
+                }
+            }
+            for (uint8_t i = 0U; i < (uint8_t)EMU_MACHINE_MAX_ESDI; i++) {
+                const EmuMachineScsiCfg *ec = &mcfg.io1_esdi[i];
+                if (ec->kind == SCSI_DEV_NONE || ec->path[0] == '\0') {
+                    continue;
+                }
+                IvoryStatus st = IVORY_ERR_INVALID_ARG;
+                if (ec->overlay_enabled && api->merlin_esdi_attach_disk_overlay) {
+                    const char *ovl = (ec->overlay_path[0] != '\0') ? ec->overlay_path : NULL;
+                    st = api->merlin_esdi_attach_disk_overlay(board, 1U, 0U,
+                                                              (uint8_t)(i + 1U), ec->path, ovl);
+                } else if (api->merlin_esdi_attach_disk) {
+                    st = api->merlin_esdi_attach_disk(board, 1U, 0U,
+                                                      (uint8_t)(i + 1U), ec->path, ec->read_only);
+                }
+                if (st != IVORY_OK) {
+                    fprintf(stderr, "error: failed to attach IO1 ESDI drive %u '%s' (status %d: %s)\n",
+                            (unsigned)(i + 1U), ec->path, (int)st, debug_ctl_status_name(st));
+                    exit_code = 1;
+                    goto cleanup;
+                }
+            }
         }
     }
 

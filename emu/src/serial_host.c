@@ -1,12 +1,14 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * serial_host.c — Portable 2-Channel Serial Host Backend Adapter
- *                 (Console/Diagnostic Ch.A = 0, Bulkhead RS-232 Ch.B = 1)
+ * serial_host.c — Portable 3-Channel Serial Host Backend Adapter
+ *                 (Console/Diagnostic Ch.A = 0, Bulkhead RS-232 Ch.B = 1,
+ *                  Console SLB Multiplexed Serial = 2)
  *
  * From-scratch C11 implementation bridging console_hw.c's Xl1200SerialCallbacks
- * to non-blocking host TCP, Named Pipe / AF_UNIX, and file capture transports
- * via lock-free 4096-byte SPSC rings.
+ * and Xl1200SerialExtCallbacks to non-blocking host TCP, Named Pipe / AF_UNIX,
+ * file capture, and 2-byte BE length-prefixed HDLC (TCP/UDP) transports via
+ * lock-free SPSC rings.
  */
 
 #include "emu_os.h"
@@ -14,9 +16,57 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
-#define SERIAL_TCP_RECONNECT_NS UINT64_C(500000000) /* 500 ms */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET SerialUdpSock;
+#define SERIAL_UDP_INVALID INVALID_SOCKET
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+typedef int SerialUdpSock;
+#define SERIAL_UDP_INVALID (-1)
+#endif
+
+#define SERIAL_TCP_RECONNECT_NS      UINT64_C(500000000) /* 500 ms */
+#define XL1200_SERIAL_FRAME_SLOTS    8U
+#define XL1200_SERIAL_FRAME_MASK     (XL1200_SERIAL_FRAME_SLOTS - 1U)
+
+typedef struct Xl1200SerialFrameSlot {
+    uint16_t len;
+    uint8_t  data[XL1200_SERIAL_HDLC_MAX_FRAME];
+} Xl1200SerialFrameSlot;
+
+typedef struct Xl1200SerialFrameRing {
+    Xl1200SerialFrameSlot slots[XL1200_SERIAL_FRAME_SLOTS];
+    atomic_uint_fast32_t  head;
+    atomic_uint_fast32_t  tail;
+} Xl1200SerialFrameRing;
+
+struct Xl1200SerialHdlcState {
+    Xl1200SerialFrameRing   tx_frames; /* producer: emu_thread; consumer: Main Thread */
+    Xl1200SerialFrameRing   rx_frames; /* producer: Main Thread; consumer: emu_thread */
+    uint8_t                 wire_tx[2U + XL1200_SERIAL_HDLC_MAX_FRAME];
+    size_t                  wire_tx_len;
+    size_t                  wire_tx_pos;
+    uint8_t                 wire_rx[2U + XL1200_SERIAL_HDLC_MAX_FRAME];
+    size_t                  wire_rx_pos;
+    size_t                  wire_rx_expected;
+    intptr_t                udp_sock;
+    struct sockaddr_storage udp_remote;
+    int                     udp_remote_len;
+    bool                    udp_has_remote;
+};
 
 static void set_err(char *buf, size_t cap, const char *fmt, ...) {
     if (!buf || cap == 0U) {
@@ -45,7 +95,7 @@ static void copy_str(char *dst, size_t cap, const char *src) {
 }
 
 /* -------------------------------------------------------------------------- *
- * Lock-Free Single-Producer / Single-Consumer 4096-Byte Ring                 *
+ * Lock-Free Single-Producer / Single-Consumer Byte & Frame Rings             *
  * -------------------------------------------------------------------------- */
 
 static void ring_reset(Xl1200SerialRing *r) {
@@ -82,9 +132,301 @@ static uint32_t ring_free_space(const Xl1200SerialRing *r) {
     return (tail - head - 1U) & XL1200_SERIAL_RING_MASK;
 }
 
+static void frame_ring_reset(Xl1200SerialFrameRing *r) {
+    atomic_store_explicit(&r->head, 0U, memory_order_relaxed);
+    atomic_store_explicit(&r->tail, 0U, memory_order_relaxed);
+}
+
+static bool frame_ring_push(Xl1200SerialFrameRing *r, const uint8_t *data, size_t len) {
+    if (!r || !data || len == 0U || len > XL1200_SERIAL_HDLC_MAX_FRAME) {
+        return false;
+    }
+    uint32_t head = (uint32_t)atomic_load_explicit(&r->head, memory_order_relaxed);
+    uint32_t next = (head + 1U) & XL1200_SERIAL_FRAME_MASK;
+    uint32_t tail = (uint32_t)atomic_load_explicit(&r->tail, memory_order_acquire);
+    if (next == tail) {
+        return false;
+    }
+    r->slots[head].len = (uint16_t)len;
+    memcpy(r->slots[head].data, data, len);
+    atomic_store_explicit(&r->head, next, memory_order_release);
+    return true;
+}
+
+static bool frame_ring_pop(Xl1200SerialFrameRing *r, uint8_t *dst, size_t cap, size_t *out_len) {
+    if (!r || !dst || !out_len) {
+        return false;
+    }
+    uint32_t tail = (uint32_t)atomic_load_explicit(&r->tail, memory_order_relaxed);
+    uint32_t head = (uint32_t)atomic_load_explicit(&r->head, memory_order_acquire);
+    if (tail == head) {
+        return false;
+    }
+    size_t len = (size_t)r->slots[tail].len;
+    size_t take = (len <= cap) ? len : cap;
+    if (take > 0U) {
+        memcpy(dst, r->slots[tail].data, take);
+    }
+    *out_len = take;
+    atomic_store_explicit(&r->tail, (tail + 1U) & XL1200_SERIAL_FRAME_MASK, memory_order_release);
+    return true;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Portable Non-Blocking UDP Helpers (HDLC-UDP Backend)                       *
+ * -------------------------------------------------------------------------- */
+
+static void serial_udp_ensure_init(void) {
+#ifdef _WIN32
+    static bool wsa_done = false;
+    if (!wsa_done) {
+        WSADATA wsa;
+        (void)WSAStartup(MAKEWORD(2, 2), &wsa);
+        wsa_done = true;
+    }
+#endif
+}
+
+static void serial_udp_close(intptr_t *sock_slot) {
+    if (!sock_slot || *sock_slot == EMU_IPC_HANDLE_INVALID) {
+        return;
+    }
+#ifdef _WIN32
+    (void)closesocket((SOCKET)(*sock_slot));
+#else
+    (void)close((int)(*sock_slot));
+#endif
+    *sock_slot = EMU_IPC_HANDLE_INVALID;
+}
+
+static bool serial_udp_set_nonblock(SerialUdpSock s) {
+#ifdef _WIN32
+    u_long nb = 1UL;
+    return ioctlsocket(s, FIONBIO, &nb) == 0;
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0) {
+        return false;
+    }
+    return fcntl(s, F_SETFL, fl | O_NONBLOCK) == 0;
+#endif
+}
+
+static bool parse_host_port_str(const char *spec, char *host_out, size_t host_cap,
+                                char *port_out, size_t port_cap) {
+    if (!spec || spec[0] == '\0') {
+        return false;
+    }
+    if (spec[0] == '[') {
+        const char *rb = strchr(spec + 1, ']');
+        if (!rb || rb[1] != ':' || rb[2] == '\0') {
+            return false;
+        }
+        size_t hlen = (size_t)(rb - (spec + 1));
+        if (hlen >= host_cap) {
+            return false;
+        }
+        memcpy(host_out, spec + 1, hlen);
+        host_out[hlen] = '\0';
+        copy_str(port_out, port_cap, rb + 2);
+        return true;
+    }
+    const char *colon = strrchr(spec, ':');
+    if (!colon) {
+        /* Bare port number -> wildcard bind */
+        copy_str(host_out, host_cap, "0.0.0.0");
+        copy_str(port_out, port_cap, spec);
+        return true;
+    }
+    if (colon[1] == '\0') {
+        return false;
+    }
+    size_t hlen = (size_t)(colon - spec);
+    if (hlen == 0U) {
+        copy_str(host_out, host_cap, "0.0.0.0");
+    } else {
+        if (hlen >= host_cap) {
+            return false;
+        }
+        memcpy(host_out, spec, hlen);
+        host_out[hlen] = '\0';
+    }
+    copy_str(port_out, port_cap, colon + 1);
+    return true;
+}
+
+/*
+ * Parse hdlc-udp spec "<local>:<remote>" or "<local>,<remote>":
+ *   - "5501:127.0.0.1:5502"
+ *   - "0:127.0.0.1:5502"
+ *   - "127.0.0.1:5501:127.0.0.1:5502"
+ *   - "127.0.0.1:5501,127.0.0.1:5502"
+ */
+static bool split_udp_local_remote(const char *arg,
+                                   char *local_out, size_t local_cap,
+                                   char *remote_out, size_t remote_cap) {
+    if (!arg || arg[0] == '\0') {
+        return false;
+    }
+    const char *comma = strchr(arg, ',');
+    if (comma) {
+        size_t llen = (size_t)(comma - arg);
+        if (llen == 0U || llen >= local_cap || comma[1] == '\0') {
+            return false;
+        }
+        memcpy(local_out, arg, llen);
+        local_out[llen] = '\0';
+        copy_str(remote_out, remote_cap, comma + 1);
+        return true;
+    }
+
+    /* Count colons outside brackets */
+    int bracket = 0;
+    const char *colons[4] = { NULL, NULL, NULL, NULL };
+    int n_colons = 0;
+    for (const char *p = arg; *p != '\0'; p++) {
+        if (*p == '[') {
+            bracket++;
+        } else if (*p == ']' && bracket > 0) {
+            bracket--;
+        } else if (*p == ':' && bracket == 0 && n_colons < 4) {
+            colons[n_colons++] = p;
+        }
+    }
+
+    const char *split = NULL;
+    if (n_colons == 2) {
+        /* <local_port>:<remote_host>:<remote_port> */
+        split = colons[0];
+    } else if (n_colons == 3) {
+        /* <local_host>:<local_port>:<remote_host>:<remote_port> */
+        split = colons[1];
+    } else {
+        return false;
+    }
+
+    size_t llen = (size_t)(split - arg);
+    if (llen == 0U || llen >= local_cap || split[1] == '\0') {
+        return false;
+    }
+    memcpy(local_out, arg, llen);
+    local_out[llen] = '\0';
+    copy_str(remote_out, remote_cap, split + 1);
+    return true;
+}
+
+static bool serial_udp_open(Xl1200SerialHdlcState *h, const char *spec_arg,
+                            uint16_t *out_bound_port, char *err_buf, size_t err_cap) {
+    char local_str[128], remote_str[128];
+    if (!split_udp_local_remote(spec_arg, local_str, sizeof(local_str),
+                                remote_str, sizeof(remote_str))) {
+        set_err(err_buf, err_cap, "hdlc-udp requires <local_port:remote_host:remote_port>");
+        return false;
+    }
+
+    char lhost[96], lport[32], rhost[96], rport[32];
+    if (!parse_host_port_str(local_str, lhost, sizeof(lhost), lport, sizeof(lport)) ||
+        !parse_host_port_str(remote_str, rhost, sizeof(rhost), rport, sizeof(rport))) {
+        set_err(err_buf, err_cap, "invalid hdlc-udp address syntax");
+        return false;
+    }
+
+    serial_udp_ensure_init();
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    struct addrinfo *rai = NULL;
+    if (getaddrinfo(rhost, rport, &hints, &rai) != 0 || !rai) {
+        set_err(err_buf, err_cap, "cannot resolve hdlc-udp remote '%s'", remote_str);
+        return false;
+    }
+
+    hints.ai_family = rai->ai_family;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *lai = NULL;
+    if (getaddrinfo(lhost, lport, &hints, &lai) != 0 || !lai) {
+        freeaddrinfo(rai);
+        set_err(err_buf, err_cap, "cannot resolve hdlc-udp local '%s'", local_str);
+        return false;
+    }
+
+    SerialUdpSock s = socket(lai->ai_family, lai->ai_socktype, lai->ai_protocol);
+    if (s == SERIAL_UDP_INVALID) {
+        freeaddrinfo(lai);
+        freeaddrinfo(rai);
+        set_err(err_buf, err_cap, "cannot create hdlc-udp socket");
+        return false;
+    }
+
+    int reuse = 1;
+    (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, (socklen_t)sizeof(reuse));
+    if (bind(s, lai->ai_addr, (socklen_t)lai->ai_addrlen) != 0) {
+        freeaddrinfo(lai);
+        freeaddrinfo(rai);
+#ifdef _WIN32
+        (void)closesocket(s);
+#else
+        (void)close(s);
+#endif
+        set_err(err_buf, err_cap, "cannot bind hdlc-udp local '%s'", local_str);
+        return false;
+    }
+
+    (void)serial_udp_set_nonblock(s);
+
+    uint16_t bound_port = 0U;
+    struct sockaddr_storage bound_sa;
+    socklen_t bound_len = (socklen_t)sizeof(bound_sa);
+    if (getsockname(s, (struct sockaddr *)&bound_sa, &bound_len) == 0) {
+        if (bound_sa.ss_family == AF_INET) {
+            bound_port = ntohs(((const struct sockaddr_in *)&bound_sa)->sin_port);
+        } else if (bound_sa.ss_family == AF_INET6) {
+            bound_port = ntohs(((const struct sockaddr_in6 *)&bound_sa)->sin6_port);
+        }
+    }
+
+    h->udp_sock = (intptr_t)s;
+    memset(&h->udp_remote, 0, sizeof(h->udp_remote));
+    if (rai->ai_addrlen <= sizeof(h->udp_remote)) {
+        memcpy(&h->udp_remote, rai->ai_addr, rai->ai_addrlen);
+        h->udp_remote_len = (int)rai->ai_addrlen;
+        h->udp_has_remote = true;
+    } else {
+        h->udp_has_remote = false;
+    }
+    if (out_bound_port) {
+        *out_bound_port = bound_port;
+    }
+
+    freeaddrinfo(lai);
+    freeaddrinfo(rai);
+    return true;
+}
+
 /* -------------------------------------------------------------------------- *
  * Channel Lifecycle & Transport Helpers (Main Thread Only)                   *
  * -------------------------------------------------------------------------- */
+
+static bool channel_ensure_hdlc(Xl1200SerialChannel *c) {
+    if (c->hdlc == NULL) {
+        c->hdlc = (Xl1200SerialHdlcState *)calloc(1U, sizeof(Xl1200SerialHdlcState));
+        if (c->hdlc == NULL) {
+            return false;
+        }
+        c->hdlc->udp_sock = EMU_IPC_HANDLE_INVALID;
+    }
+    frame_ring_reset(&c->hdlc->tx_frames);
+    frame_ring_reset(&c->hdlc->rx_frames);
+    c->hdlc->wire_tx_len = 0U;
+    c->hdlc->wire_tx_pos = 0U;
+    c->hdlc->wire_rx_pos = 0U;
+    c->hdlc->wire_rx_expected = 0U;
+    return true;
+}
 
 static void channel_init_defaults(Xl1200SerialChannel *c) {
     memset(c, 0, sizeof(*c));
@@ -94,9 +436,11 @@ static void channel_init_defaults(Xl1200SerialChannel *c) {
     emu_ipc_local_server_init(&c->local_server);
     emu_ipc_endpoint_init(&c->peer);
     atomic_store_explicit(&c->modem_bits, 0U, memory_order_relaxed);
+    atomic_store_explicit(&c->dtr_rts, 0U, memory_order_relaxed);
     atomic_store_explicit(&c->active, false, memory_order_relaxed);
     ring_reset(&c->tx_ring);
     ring_reset(&c->rx_ring);
+    c->hdlc = NULL;
 }
 
 static void channel_close_transports(Xl1200SerialChannel *c) {
@@ -116,6 +460,16 @@ static void channel_close_transports(Xl1200SerialChannel *c) {
         (void)fflush(c->capture_fp);
         (void)fclose(c->capture_fp);
         c->capture_fp = NULL;
+    }
+    if (c->hdlc != NULL) {
+        serial_udp_close(&c->hdlc->udp_sock);
+        c->hdlc->udp_has_remote = false;
+        c->hdlc->wire_tx_len = 0U;
+        c->hdlc->wire_tx_pos = 0U;
+        c->hdlc->wire_rx_pos = 0U;
+        c->hdlc->wire_rx_expected = 0U;
+        frame_ring_reset(&c->hdlc->tx_frames);
+        frame_ring_reset(&c->hdlc->rx_frames);
     }
 
     c->mode = SERIAL_MODE_NONE;
@@ -235,6 +589,152 @@ static void channel_fill_rx_from_peer(Xl1200SerialHost *sh, uint8_t ch, Xl1200Se
     }
 }
 
+/* -------------------------------------------------------------------------- *
+ * HDLC 2-Byte BE Length-Prefixed Framing Over TCP / UDP                      *
+ * -------------------------------------------------------------------------- */
+
+static void channel_hdlc_tcp_disconnect(Xl1200SerialChannel *c) {
+    emu_ipc_endpoint_close(&c->peer);
+    c->connected = false;
+    atomic_store_explicit(&c->modem_bits, 0U, memory_order_release);
+    if (c->hdlc != NULL) {
+        c->hdlc->wire_tx_len = 0U;
+        c->hdlc->wire_tx_pos = 0U;
+        c->hdlc->wire_rx_pos = 0U;
+        c->hdlc->wire_rx_expected = 0U;
+    }
+}
+
+static void channel_hdlc_drain_tx_tcp(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
+    Xl1200SerialHdlcState *h = c->hdlc;
+    if (!h) {
+        return;
+    }
+    for (uint32_t iter = 0U; iter < XL1200_SERIAL_FRAME_SLOTS && c->connected; iter++) {
+        if (h->wire_tx_pos >= h->wire_tx_len) {
+            size_t flen = 0U;
+            if (!frame_ring_pop(&h->tx_frames, h->wire_tx + 2U, XL1200_SERIAL_HDLC_MAX_FRAME, &flen)) {
+                break;
+            }
+            if (flen == 0U || flen > XL1200_SERIAL_HDLC_MAX_FRAME) {
+                continue;
+            }
+            h->wire_tx[0] = (uint8_t)((flen >> 8) & 0xFFU);
+            h->wire_tx[1] = (uint8_t)(flen & 0xFFU);
+            h->wire_tx_len = 2U + flen;
+            h->wire_tx_pos = 0U;
+            serial_host_emit_tap(sh, ch, true, h->wire_tx + 2U, flen);
+            c->tx_frames++;
+            c->tx_bytes += (uint64_t)flen;
+        }
+
+        size_t rem = h->wire_tx_len - h->wire_tx_pos;
+        int64_t nw = emu_ipc_write_nonblock(&c->peer, h->wire_tx + h->wire_tx_pos, rem);
+        if (nw > 0) {
+            h->wire_tx_pos += (size_t)nw;
+            if (h->wire_tx_pos < h->wire_tx_len) {
+                break;
+            }
+        } else if (nw == 0) {
+            break;
+        } else {
+            channel_hdlc_tcp_disconnect(c);
+            break;
+        }
+    }
+}
+
+static void channel_hdlc_fill_rx_tcp(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
+    Xl1200SerialHdlcState *h = c->hdlc;
+    if (!h) {
+        return;
+    }
+    for (uint32_t iter = 0U; iter < 16U && c->connected; iter++) {
+        size_t need = (h->wire_rx_expected == 0U)
+                          ? (2U - h->wire_rx_pos)
+                          : ((2U + h->wire_rx_expected) - h->wire_rx_pos);
+        if (need == 0U) {
+            break;
+        }
+        int64_t nr = emu_ipc_read_nonblock(&c->peer, h->wire_rx + h->wire_rx_pos, need);
+        if (nr > 0) {
+            h->wire_rx_pos += (size_t)nr;
+            if (h->wire_rx_expected == 0U && h->wire_rx_pos >= 2U) {
+                size_t flen = ((size_t)h->wire_rx[0] << 8) | (size_t)h->wire_rx[1];
+                if (flen == 0U || flen > XL1200_SERIAL_HDLC_MAX_FRAME) {
+                    set_err(c->last_error, sizeof(c->last_error), "invalid HDLC frame length");
+                    channel_hdlc_tcp_disconnect(c);
+                    break;
+                }
+                h->wire_rx_expected = flen;
+            }
+            if (h->wire_rx_expected > 0U && h->wire_rx_pos >= (2U + h->wire_rx_expected)) {
+                size_t flen = h->wire_rx_expected;
+                (void)frame_ring_push(&h->rx_frames, h->wire_rx + 2U, flen);
+                serial_host_emit_tap(sh, ch, false, h->wire_rx + 2U, flen);
+                c->rx_frames++;
+                c->rx_bytes += (uint64_t)flen;
+                h->wire_rx_pos = 0U;
+                h->wire_rx_expected = 0U;
+            }
+        } else if (nr == 0) {
+            break;
+        } else {
+            channel_hdlc_tcp_disconnect(c);
+            break;
+        }
+    }
+}
+
+static void channel_hdlc_poll_udp(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
+    Xl1200SerialHdlcState *h = c->hdlc;
+    if (!h || h->udp_sock == EMU_IPC_HANDLE_INVALID) {
+        return;
+    }
+    SerialUdpSock s = (SerialUdpSock)h->udp_sock;
+
+    /* Drain TX frames as 2-byte BE length-prefixed datagrams */
+    if (h->udp_has_remote) {
+        for (uint32_t iter = 0U; iter < XL1200_SERIAL_FRAME_SLOTS; iter++) {
+            size_t flen = 0U;
+            if (!frame_ring_pop(&h->tx_frames, h->wire_tx + 2U, XL1200_SERIAL_HDLC_MAX_FRAME, &flen)) {
+                break;
+            }
+            if (flen == 0U || flen > XL1200_SERIAL_HDLC_MAX_FRAME) {
+                continue;
+            }
+            h->wire_tx[0] = (uint8_t)((flen >> 8) & 0xFFU);
+            h->wire_tx[1] = (uint8_t)(flen & 0xFFU);
+            (void)sendto(s, (const char *)h->wire_tx, (int)(2U + flen), 0,
+                         (const struct sockaddr *)&h->udp_remote, (socklen_t)h->udp_remote_len);
+            serial_host_emit_tap(sh, ch, true, h->wire_tx + 2U, flen);
+            c->tx_frames++;
+            c->tx_bytes += (uint64_t)flen;
+        }
+    }
+
+    /* Drain incoming UDP datagrams into RX frame ring */
+    for (uint32_t iter = 0U; iter < XL1200_SERIAL_FRAME_SLOTS; iter++) {
+        struct sockaddr_storage from;
+        socklen_t from_len = (socklen_t)sizeof(from);
+        int nr = (int)recvfrom(s, (char *)h->wire_rx, (int)sizeof(h->wire_rx), 0,
+                               (struct sockaddr *)&from, &from_len);
+        if (nr <= 0) {
+            break;
+        }
+        if (nr >= 3) {
+            size_t flen = ((size_t)h->wire_rx[0] << 8) | (size_t)h->wire_rx[1];
+            if (flen >= 1U && flen <= XL1200_SERIAL_HDLC_MAX_FRAME &&
+                (size_t)nr >= (2U + flen)) {
+                (void)frame_ring_push(&h->rx_frames, h->wire_rx + 2U, flen);
+                serial_host_emit_tap(sh, ch, false, h->wire_rx + 2U, flen);
+                c->rx_frames++;
+                c->rx_bytes += (uint64_t)flen;
+            }
+        }
+    }
+}
+
 static void channel_poll(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *c) {
     switch (c->mode) {
     case SERIAL_MODE_NONE:
@@ -324,6 +824,72 @@ static void channel_poll(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *
             }
         }
         return;
+
+    case SERIAL_MODE_HDLC_TCP_LISTEN:
+        if (!c->connected && c->tcp_listener.active) {
+            EmuEndpoint accepted;
+            emu_ipc_endpoint_init(&accepted);
+            int rc = emu_ipc_tcp_listener_accept(&c->tcp_listener, &accepted);
+            if (rc == 1) {
+                c->peer = accepted;
+                c->connected = true;
+                c->last_error[0] = '\0';
+                if (c->hdlc != NULL) {
+                    c->hdlc->wire_tx_len = 0U;
+                    c->hdlc->wire_tx_pos = 0U;
+                    c->hdlc->wire_rx_pos = 0U;
+                    c->hdlc->wire_rx_expected = 0U;
+                }
+                atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE,
+                                      memory_order_release);
+            }
+        }
+        if (c->connected) {
+            channel_hdlc_drain_tx_tcp(sh, ch, c);
+            if (c->connected) {
+                channel_hdlc_fill_rx_tcp(sh, ch, c);
+            }
+        }
+        return;
+
+    case SERIAL_MODE_HDLC_TCP_CONNECT:
+        if (!c->connected && c->target[0] != '\0') {
+            uint64_t now = emu_mono_ns();
+            if (c->last_reconnect_ns == 0U ||
+                (now >= c->last_reconnect_ns &&
+                 (now - c->last_reconnect_ns) >= SERIAL_TCP_RECONNECT_NS)) {
+                c->last_reconnect_ns = now;
+                char err[128] = {0};
+                EmuEndpoint ep;
+                emu_ipc_endpoint_init(&ep);
+                if (emu_ipc_tcp_connect(c->target, &ep, err, sizeof(err))) {
+                    c->peer = ep;
+                    c->connected = true;
+                    c->last_error[0] = '\0';
+                    if (c->hdlc != NULL) {
+                        c->hdlc->wire_tx_len = 0U;
+                        c->hdlc->wire_tx_pos = 0U;
+                        c->hdlc->wire_rx_pos = 0U;
+                        c->hdlc->wire_rx_expected = 0U;
+                    }
+                    atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE,
+                                          memory_order_release);
+                } else {
+                    copy_str(c->last_error, sizeof(c->last_error), err);
+                }
+            }
+        }
+        if (c->connected) {
+            channel_hdlc_drain_tx_tcp(sh, ch, c);
+            if (c->connected) {
+                channel_hdlc_fill_rx_tcp(sh, ch, c);
+            }
+        }
+        return;
+
+    case SERIAL_MODE_HDLC_UDP:
+        channel_hdlc_poll_udp(sh, ch, c);
+        return;
     }
 }
 
@@ -369,6 +935,39 @@ static uint8_t serial_cb_modem_status(void *ctx, uint8_t ch) {
     return (uint8_t)atomic_load_explicit(&c->modem_bits, memory_order_acquire);
 }
 
+static void serial_cb_set_modem_ctrl(void *ctx, uint8_t ch, bool dtr, bool rts) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)ctx;
+    if (!sh || ch >= XL1200_SERIAL_NUM_CHANNELS) {
+        return;
+    }
+    uint8_t bits = (uint8_t)((dtr ? 0x01U : 0x00U) | (rts ? 0x02U : 0x00U));
+    atomic_store_explicit(&sh->ch[ch].dtr_rts, bits, memory_order_release);
+}
+
+static void serial_cb_tx_frame(void *ctx, uint8_t ch, const uint8_t *frame, size_t len) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)ctx;
+    if (!sh || ch >= XL1200_SERIAL_NUM_CHANNELS || !frame || len == 0U) {
+        return;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (!atomic_load_explicit(&c->active, memory_order_acquire) || c->hdlc == NULL) {
+        return;
+    }
+    (void)frame_ring_push(&c->hdlc->tx_frames, frame, len);
+}
+
+static bool serial_cb_rx_frame(void *ctx, uint8_t ch, uint8_t *dst, size_t cap, size_t *out_len) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)ctx;
+    if (!sh || ch >= XL1200_SERIAL_NUM_CHANNELS || !dst || !out_len) {
+        return false;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (!atomic_load_explicit(&c->active, memory_order_acquire) || c->hdlc == NULL) {
+        return false;
+    }
+    return frame_ring_pop(&c->hdlc->rx_frames, dst, cap, out_len);
+}
+
 /* -------------------------------------------------------------------------- *
  * Public API                                                                 *
  * -------------------------------------------------------------------------- */
@@ -395,6 +994,8 @@ void serial_host_destroy(Xl1200SerialHost *sh) {
             channel_drain_tx_to_file(sh, i, &sh->ch[i]);
         }
         channel_close_transports(&sh->ch[i]);
+        free(sh->ch[i].hdlc);
+        sh->ch[i].hdlc = NULL;
     }
     sh->tap_fn = NULL;
     sh->tap_ctx = NULL;
@@ -431,6 +1032,8 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
     c->last_error[0] = '\0';
     c->tx_bytes = 0U;
     c->rx_bytes = 0U;
+    c->tx_frames = 0U;
+    c->rx_frames = 0U;
 
     if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0 || strcmp(spec, "off") == 0) {
         copy_str(c->spec, sizeof(c->spec), "none");
@@ -489,6 +1092,94 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
         return true;
     }
 
+    if (strncmp(spec, "hdlc-tcp-listen:", 16U) == 0) {
+        const char *addr = spec + 16U;
+        if (addr[0] == '\0') {
+            set_err(err_buf, err_cap, "hdlc-tcp-listen requires <[addr]:port>");
+            copy_str(c->last_error, sizeof(c->last_error), err_buf);
+            return false;
+        }
+        if (!channel_ensure_hdlc(c)) {
+            set_err(err_buf, err_cap, "out of memory for HDLC channel");
+            copy_str(c->last_error, sizeof(c->last_error), "out of memory");
+            return false;
+        }
+        char ipc_err[128] = {0};
+        if (!emu_ipc_tcp_listener_open(&c->tcp_listener, addr, ipc_err, sizeof(ipc_err))) {
+            set_err(err_buf, err_cap, "serial hdlc-tcp-listen '%s': %s", addr,
+                    ipc_err[0] ? ipc_err : "open failed");
+            copy_str(c->last_error, sizeof(c->last_error),
+                     ipc_err[0] ? ipc_err : "open failed");
+            return false;
+        }
+        c->mode = SERIAL_MODE_HDLC_TCP_LISTEN;
+        c->bound_port = emu_ipc_bound_port(&c->tcp_listener);
+        copy_str(c->spec, sizeof(c->spec), spec);
+        copy_str(c->target, sizeof(c->target), addr);
+        atomic_store_explicit(&c->modem_bits, 0U, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
+    if (strncmp(spec, "hdlc-tcp:", 9U) == 0) {
+        const char *addr = spec + 9U;
+        if (!validate_tcp_connect_spec(addr)) {
+            set_err(err_buf, err_cap, "hdlc-tcp requires <host:port> or <[ipv6]:port>");
+            copy_str(c->last_error, sizeof(c->last_error), err_buf);
+            return false;
+        }
+        if (!channel_ensure_hdlc(c)) {
+            set_err(err_buf, err_cap, "out of memory for HDLC channel");
+            copy_str(c->last_error, sizeof(c->last_error), "out of memory");
+            return false;
+        }
+        c->mode = SERIAL_MODE_HDLC_TCP_CONNECT;
+        copy_str(c->spec, sizeof(c->spec), spec);
+        copy_str(c->target, sizeof(c->target), addr);
+        c->last_reconnect_ns = emu_mono_ns();
+
+        char ipc_err[128] = {0};
+        EmuEndpoint ep;
+        emu_ipc_endpoint_init(&ep);
+        if (emu_ipc_tcp_connect(addr, &ep, ipc_err, sizeof(ipc_err))) {
+            c->peer = ep;
+            c->connected = true;
+            atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE,
+                                  memory_order_release);
+        } else {
+            copy_str(c->last_error, sizeof(c->last_error), ipc_err);
+            atomic_store_explicit(&c->modem_bits, 0U, memory_order_release);
+        }
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
+    if (strncmp(spec, "hdlc-udp:", 9U) == 0) {
+        const char *arg = spec + 9U;
+        if (!channel_ensure_hdlc(c)) {
+            set_err(err_buf, err_cap, "out of memory for HDLC channel");
+            copy_str(c->last_error, sizeof(c->last_error), "out of memory");
+            return false;
+        }
+        uint16_t bound_port = 0U;
+        char udp_err[128] = {0};
+        if (!serial_udp_open(c->hdlc, arg, &bound_port, udp_err, sizeof(udp_err))) {
+            set_err(err_buf, err_cap, "serial hdlc-udp '%s': %s", arg,
+                    udp_err[0] ? udp_err : "open failed");
+            copy_str(c->last_error, sizeof(c->last_error),
+                     udp_err[0] ? udp_err : "open failed");
+            return false;
+        }
+        c->mode = SERIAL_MODE_HDLC_UDP;
+        c->bound_port = bound_port;
+        c->connected = true;
+        copy_str(c->spec, sizeof(c->spec), spec);
+        copy_str(c->target, sizeof(c->target), arg);
+        atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
     if (strncmp(spec, "pipe:", 5U) == 0) {
         const char *pipe_path = spec + 5U;
         if (pipe_path[0] == '\0') {
@@ -536,6 +1227,7 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
     }
 
     if (strcmp(spec, "script") == 0 || strcmp(spec, "buffer") == 0) {
+        (void)channel_ensure_hdlc(c);
         c->mode = SERIAL_MODE_SCRIPT;
         c->connected = true;
         copy_str(c->spec, sizeof(c->spec), "script");
@@ -556,7 +1248,8 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
     }
 
     set_err(err_buf, err_cap,
-            "unknown serial backend '%s' (expected none, terminal, script, tcp-listen:, tcp:, pipe:, or file:)",
+            "unknown serial backend '%s' (expected none, terminal, script, tcp-listen:, tcp:, "
+            "hdlc-tcp-listen:, hdlc-tcp:, hdlc-udp:, pipe:, or file:)",
             spec);
     copy_str(c->last_error, sizeof(c->last_error), "unknown serial backend");
     return false;
@@ -592,6 +1285,27 @@ void serial_host_fill_callbacks(Xl1200SerialHost *sh, Xl1200SerialCallbacks *out
     out_cb->on_tx_byte   = serial_cb_on_tx_byte;
     out_cb->poll_rx_byte = serial_cb_poll_rx_byte;
     out_cb->modem_status = serial_cb_modem_status;
+}
+
+void serial_host_fill_ext_callbacks(Xl1200SerialHost *sh, Xl1200SerialExtCallbacks *out_cb) {
+    if (!out_cb) {
+        return;
+    }
+    memset(out_cb, 0, sizeof(*out_cb));
+    if (!sh) {
+        return;
+    }
+    out_cb->ctx            = sh;
+    out_cb->set_modem_ctrl = serial_cb_set_modem_ctrl;
+    out_cb->tx_frame       = serial_cb_tx_frame;
+    out_cb->rx_frame       = serial_cb_rx_frame;
+}
+
+void serial_host_set_modem_bits(Xl1200SerialHost *sh, uint8_t ch, uint8_t bits) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS) {
+        return;
+    }
+    atomic_store_explicit(&sh->ch[ch].modem_bits, (uint8_t)(bits & 0x0FU), memory_order_release);
 }
 
 size_t serial_host_script_read(Xl1200SerialHost *sh, uint8_t ch, uint8_t *dst, size_t cap) {
@@ -639,6 +1353,42 @@ size_t serial_host_script_write(Xl1200SerialHost *sh, uint8_t ch, const uint8_t 
     return wrote;
 }
 
+size_t serial_host_script_read_frame(Xl1200SerialHost *sh, uint8_t ch, uint8_t *dst, size_t cap) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !dst || cap == 0U) {
+        return 0U;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (c->mode != SERIAL_MODE_SCRIPT || c->hdlc == NULL) {
+        return 0U;
+    }
+    size_t flen = 0U;
+    if (!frame_ring_pop(&c->hdlc->tx_frames, dst, cap, &flen)) {
+        return 0U;
+    }
+    c->tx_frames++;
+    c->tx_bytes += (uint64_t)flen;
+    serial_host_emit_tap(sh, ch, true, dst, flen);
+    return flen;
+}
+
+bool serial_host_script_write_frame(Xl1200SerialHost *sh, uint8_t ch,
+                                    const uint8_t *src, size_t len) {
+    if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !src || len == 0U) {
+        return false;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    if (c->mode != SERIAL_MODE_SCRIPT || c->hdlc == NULL) {
+        return false;
+    }
+    if (!frame_ring_push(&c->hdlc->rx_frames, src, len)) {
+        return false;
+    }
+    c->rx_frames++;
+    c->rx_bytes += (uint64_t)len;
+    serial_host_emit_tap(sh, ch, false, src, len);
+    return true;
+}
+
 size_t serial_host_terminal_write(Xl1200SerialHost *sh, uint8_t ch,
                                   const uint8_t *data, size_t len) {
     if (!sh || !sh->initialized || ch >= XL1200_SERIAL_NUM_CHANNELS || !data || len == 0U) {
@@ -670,12 +1420,17 @@ void serial_host_get_status(const Xl1200SerialHost *sh, uint8_t ch,
         return;
     }
     const Xl1200SerialChannel *c = &sh->ch[ch];
+    uint8_t dtr_rts = (uint8_t)atomic_load_explicit(&c->dtr_rts, memory_order_acquire);
     out->mode        = c->mode;
     copy_str(out->spec, sizeof(out->spec), c->spec);
     out->connected   = c->connected;
     out->bound_port  = c->bound_port;
     out->dcd_cts_dsr = (uint8_t)atomic_load_explicit(&c->modem_bits, memory_order_acquire);
+    out->dtr         = (dtr_rts & 0x01U) != 0U;
+    out->rts         = (dtr_rts & 0x02U) != 0U;
     out->tx_bytes    = c->tx_bytes;
     out->rx_bytes    = c->rx_bytes;
+    out->tx_frames   = c->tx_frames;
+    out->rx_frames   = c->rx_frames;
     copy_str(out->last_error, sizeof(out->last_error), c->last_error);
 }

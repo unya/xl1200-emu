@@ -105,6 +105,8 @@ typedef struct Mk48t02Nvram  Mk48t02Nvram;
 typedef struct Eth82586             Eth82586;
 typedef struct Pit8254              Pit8254;
 typedef struct VmeBus               VmeBus;
+typedef struct MerlinEsdi           MerlinEsdi;
+typedef struct MerlinIoBoard        MerlinIoBoard;
 typedef struct IfepImage            IfepImage;
 typedef struct IvoryCoreApi         IvoryCoreApi;
 typedef struct IvoryCoreLoader      IvoryCoreLoader;
@@ -374,6 +376,7 @@ void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint
 #define XL1200_SLB_SWITCHPACK_BW           0x06U /* 80 MHz B&W monitor attached (<0>=0) */
 #define XL1200_SLB_SWITCHPACK_CCU_SONY     0x17U /* CCU attached (<0>=1) + Sony FrameThrower (<4>=1) */
 #define XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI  0x01U /* VIDEO_CTRL<4> high pitch (1320 Hz) */
+#define XL1200_CONSOLE_FLAG_SERIAL_EXT_CB  0x40U /* MerlinBoard.serial_ext_cb is bound */
 #define XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB 0x80U /* MerlinBoard.audio_cb is bound      */
 
 typedef struct Xl1200SerialCallbacks {
@@ -382,6 +385,17 @@ typedef struct Xl1200SerialCallbacks {
     bool (*poll_rx_byte)(void *ctx, uint8_t channel, uint8_t *out_byte);
     uint8_t (*modem_status)(void *ctx, uint8_t channel);
 } Xl1200SerialCallbacks;
+
+typedef struct Xl1200SerialExtCallbacks {
+    void     *ctx;
+    void    (*set_modem_ctrl)(void *ctx, uint8_t channel, bool dtr, bool rts);
+    void    (*tx_frame)(void *ctx, uint8_t channel, const uint8_t *frame, size_t len);
+    bool    (*rx_frame)(void *ctx, uint8_t channel, uint8_t *dst, size_t cap, size_t *out_len);
+    uintptr_t board_cookie; /* Internal: guards against stale snapshot pointers */
+} Xl1200SerialExtCallbacks;
+
+_Static_assert(sizeof(Xl1200SerialExtCallbacks) == 40U,
+               "Xl1200SerialExtCallbacks must be exactly 40 bytes (5 uint64_t slots)");
 
 typedef struct Xl1200InputSink {
     void *ctx;
@@ -897,6 +911,11 @@ bool        vme_bus_is_nosync_vram(const VmeBus *bus, uint32_t vme_addr);
 bool        vme_bus_direct_pma_is_nosync_vram(const VmeBus *bus, uint32_t pma);
 IvoryStatus vme_bus_polled_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
 IvoryStatus vme_bus_polled_write(VmeBus *bus, uint32_t pma, IvoryWord val);
+IvoryStatus vme_bus_slave_buf_read(VmeBus *bus, uint32_t pma, IvoryWord *out);
+IvoryStatus vme_bus_slave_buf_write(VmeBus *bus, uint32_t pma, IvoryWord val);
+bool        vme_bus_slave_read32(const VmeBus *bus, uint32_t word_offset, uint32_t *out);
+bool        vme_bus_slave_write32(VmeBus *bus, uint32_t word_offset, uint32_t val);
+void        vme_bus_raise_slave_irq(VmeBus *bus);
 uint32_t    vme_bus_pending_merlin_irqs(const VmeBus *bus);
 void        vme_bus_refresh_irqs(MerlinBoard *board);
 void        vme_bus_rebind_ops(VmeBus *bus);
@@ -960,7 +979,11 @@ struct MerlinBoard {
     uint32_t                  pv_idle_yield_us; /* Inline hot-path IVPV idle yield hint */
     uint32_t                  _vme_pad;
     Xl1200AudioCallback       audio_cb;         /* Host console audio transition hook (4 slots) */
-    uint64_t                  _reserved[1047];
+    MerlinEsdi               *esdi;             /* Heap-allocated IO0 DP8466 ESDI ctrl (1 slot) */
+    MerlinIoBoard            *extra_io[2];      /* Heap-allocated IO1 & IO2 boards (2 slots) */
+    Xl1200SerialExtCallbacks  serial_ext_cb;    /* Optional modem/HDLC serial hooks (5 slots) */
+    void                     *serial_ext;       /* Optional heap-allocated HDLC/SLB ext state (1 slot) */
+    uint64_t                  _reserved[1038];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
@@ -982,6 +1005,29 @@ static inline void merlin_set_audio_callback(MerlinBoard *board,
         board->audio_cb.get_guest_us = NULL;
         board->audio_cb.board_cookie = 0U;
         board->console.audio_flags &= (uint8_t)~XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB;
+    }
+}
+
+static inline void merlin_set_serial_ext_callbacks(MerlinBoard *board,
+                                                   const Xl1200SerialExtCallbacks *cb) {
+    if (board == NULL) {
+        return;
+    }
+    if (cb != NULL &&
+        (cb->set_modem_ctrl != NULL || cb->tx_frame != NULL || cb->rx_frame != NULL)) {
+        board->serial_ext_cb = *cb;
+        uintptr_t fn_bits = (uintptr_t)cb->set_modem_ctrl ^
+                            (uintptr_t)cb->tx_frame ^
+                            (uintptr_t)cb->rx_frame;
+        board->serial_ext_cb.board_cookie = (uintptr_t)board ^ fn_bits;
+        board->console.audio_flags |= XL1200_CONSOLE_FLAG_SERIAL_EXT_CB;
+    } else {
+        board->serial_ext_cb.ctx = NULL;
+        board->serial_ext_cb.set_modem_ctrl = NULL;
+        board->serial_ext_cb.tx_frame = NULL;
+        board->serial_ext_cb.rx_frame = NULL;
+        board->serial_ext_cb.board_cookie = 0U;
+        board->console.audio_flags &= (uint8_t)~XL1200_CONSOLE_FLAG_SERIAL_EXT_CB;
     }
 }
 
@@ -1012,6 +1058,64 @@ typedef struct MerlinIdentityConfig {
 #define MERLIN_ID_FLAG_EXP_MEM0    UINT16_C(0x0004) /* Expansion Memory Board #0 populated */
 #define MERLIN_ID_FLAG_EXP_MEM1    UINT16_C(0x0008) /* Expansion Memory Board #1 populated */
 #define MERLIN_ID_FLAG_EXP_MEM2    UINT16_C(0x0010) /* Expansion Memory Board #2 populated */
+#define MERLIN_ID_FLAG_IO1         UINT16_C(0x0020) /* Secondary I/O Board #1 populated */
+
+/* National DP8466 ESDI Disk Controller (esdi_dp8466.c) */
+#define MERLIN_ESDI_MAX_DRIVES     7U    /* ESDI drive IDs 1..7 */
+#define MERLIN_ESDI_MAX_PORTS      4U    /* Radial data ports 0..1 internal, 2..3 external */
+#define MERLIN_ESDI_SECTOR_BYTES   1280U /* 256 x 40-bit Ivory words = 320 x 32-bit words */
+
+MerlinEsdi *esdi_dp8466_create(void);
+void        esdi_dp8466_destroy(MerlinEsdi *esdi);
+void        esdi_dp8466_reset(MerlinEsdi *esdi);
+IvoryStatus esdi_dp8466_attach_disk(MerlinEsdi *esdi, uint8_t port, uint8_t drive_id,
+                                    const char *image_path, bool read_only);
+IvoryStatus esdi_dp8466_attach_disk_overlay(MerlinEsdi *esdi, uint8_t port, uint8_t drive_id,
+                                            const char *base_path, const char *overlay_path);
+void        esdi_dp8466_detach_disk(MerlinEsdi *esdi, uint8_t drive_id);
+void        esdi_dp8466_detach_all(MerlinEsdi *esdi);
+bool        esdi_dp8466_is_mmio_offset(uint32_t board_off);
+uint32_t    esdi_dp8466_read(MerlinEsdi *esdi, uint32_t board_off, bool twiddle_ids);
+void        esdi_dp8466_write(MerlinEsdi *esdi, uint32_t board_off, uint32_t value,
+                              bool twiddle_ids, IvoryWord *io_sram, uint32_t io_sram_words);
+uint32_t    esdi_dp8466_pending_irqs(const MerlinEsdi *esdi);
+bool        esdi_dp8466_get_drive_geometry(const MerlinEsdi *esdi, uint8_t drive_id,
+                                           uint16_t *out_cyls, uint16_t *out_heads,
+                                           uint16_t *out_spt, uint8_t *out_port);
+
+/* Multiple Merlin I/O Boards Slots 1 & 2 (merlin_io_board.c) */
+IvoryStatus merlin_io_enable_slot(MerlinBoard *board, uint8_t slot, bool enable);
+bool        merlin_io_slot_enabled(const MerlinBoard *board, uint8_t slot);
+void        merlin_io_set_mac(MerlinBoard *board, uint8_t slot, const uint8_t mac[6]);
+void        merlin_io_set_eth_callbacks(MerlinBoard *board, uint8_t slot,
+                                        const EthHostCallbacks *cb, const char *label);
+IvoryStatus merlin_io_attach_scsi_disk(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                       const char *image_path, bool read_only);
+IvoryStatus merlin_io_attach_scsi_disk_overlay(MerlinBoard *board, uint8_t slot,
+                                               uint8_t target_id,
+                                               const char *base_path,
+                                               const char *overlay_path);
+IvoryStatus merlin_io_attach_scsi_cdrom(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                        const char *image_path);
+IvoryStatus merlin_io_attach_scsi_tape(MerlinBoard *board, uint8_t slot, uint8_t target_id,
+                                       const char *image_path, bool read_only);
+IvoryStatus merlin_esdi_attach_disk(MerlinBoard *board, uint8_t io_slot,
+                                    uint8_t port, uint8_t drive_id,
+                                    const char *image_path, bool read_only);
+IvoryStatus merlin_esdi_attach_disk_overlay(MerlinBoard *board, uint8_t io_slot,
+                                            uint8_t port, uint8_t drive_id,
+                                            const char *base_path, const char *overlay_path);
+void        merlin_esdi_detach_disk(MerlinBoard *board, uint8_t io_slot, uint8_t drive_id);
+
+void        merlin_io_board_destroy(MerlinIoBoard *io);
+void        merlin_io_board_reset(MerlinIoBoard *io);
+void        merlin_io_board_tick(MerlinIoBoard *io, uint64_t delta_us);
+void        merlin_io_board_service_dma(MerlinIoBoard *io);
+uint32_t    merlin_io_board_pending_irqs(const MerlinIoBoard *io, uint32_t mask);
+IvoryStatus merlin_io_board_read(MerlinIoBoard *io, uint32_t pma, bool twiddle_ids,
+                                 IvoryWord *out);
+IvoryStatus merlin_io_board_write(MerlinIoBoard *io, uint32_t pma, bool twiddle_ids,
+                                  IvoryWord val);
 
 void        merlin_init(MerlinBoard *board, bool headless);
 void        merlin_destroy(MerlinBoard *board);
@@ -1509,6 +1613,10 @@ static inline uint32_t merlin_compute_eco_from_flags(uint16_t id_flags) {
     if ((id_flags & MERLIN_ID_FLAG_EXP_MEM2) != 0U) {
         eco = (eco & ~(UINT32_C(0xF) << MERLIN_ECO_MEM2_SHIFT)) |
               (MERLIN_ECO_NIBBLE_PRESENT << MERLIN_ECO_MEM2_SHIFT);
+    }
+    if ((id_flags & MERLIN_ID_FLAG_IO1) != 0U) {
+        eco = (eco & ~(UINT32_C(0xF) << MERLIN_ECO_IO1_SHIFT)) |
+              (MERLIN_ECO_IO_NIBBLE_PRESENT << MERLIN_ECO_IO1_SHIFT);
     }
     return eco;
 }

@@ -163,6 +163,7 @@ typedef struct SdlConsoleState {
     uint32_t           height;
     uint32_t           vram_h;
     bool               has_presented;
+    uint8_t            prev_slb_brightness;
     uint64_t           prev_panel_sig;
     uint8_t            captured_buttons;
     uint8_t            swallow_buttons;
@@ -407,6 +408,27 @@ static bool crt_apply_pass(Xl1200CrtMode mode, uint32_t *argb, uint8_t *phosphor
 
 int32_t sdl_console_last_right_badge_left_x(void) {
     return g_last_right_badge_left_x;
+}
+
+/*
+ * Map authentic Symbolics SLB 8-bit inverted CRT brightness (1=brightest,
+ * 255=darkest/off, default 70) to SDL_SetTextureColorMod luminance (0..255).
+ * Values 1..254 map linearly across 255..38 (~15% floor); 255 blanks to 0.
+ */
+static uint8_t slb_brightness_to_color_mod(uint8_t slb_brightness) {
+    if (slb_brightness <= 1U) {
+        return 255U;
+    }
+    if (slb_brightness >= 255U) {
+        return 0U;
+    }
+    uint32_t delta = (uint32_t)(slb_brightness - 1U);
+    uint32_t mod = 255U - ((delta * (255U - 38U) + 126U) / 253U);
+    return (uint8_t)mod;
+}
+
+uint8_t sdl_console_test_brightness_mod(uint8_t slb_brightness) {
+    return slb_brightness_to_color_mod(slb_brightness);
 }
 
 bool sdl_console_test_apply_crt(Xl1200CrtMode mode, uint32_t *argb, uint8_t *phosphor,
@@ -2362,6 +2384,7 @@ IvoryStatus sdl_console_open(Xl1200Console *con, const char *title) {
     state->width = vw;
     state->height = total_h;
     state->vram_h = vh;
+    state->prev_slb_brightness = con->slb_brightness;
     state->scale_mode = g_scale_mode;
     state->crt_mode = g_crt_mode;
     state->release_hotkey = g_release_hotkey;
@@ -2578,6 +2601,8 @@ bool sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem) {
     bool hold_active = (con->scsi_led_hold > 0U || con->eth_rx_hold > 0U ||
                         con->eth_tx_hold > 0U || con->eth_cd_hold > 0U);
     bool crt_active = (state->crt_mode != XL1200_CRT_OFF && state->crt_decay_active);
+    uint8_t cur_brightness = __atomic_load_n(&con->slb_brightness, __ATOMIC_ACQUIRE);
+    bool brightness_changed = (cur_brightness != state->prev_slb_brightness);
 
     if (!state->has_presented || vram_was_dirty || hold_active || crt_active ||
         panel_sig != state->prev_panel_sig) {
@@ -2590,7 +2615,12 @@ bool sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem) {
             state->crt_decay_active = false;
         }
         state->prev_panel_sig = compute_panel_sig(con, mem);
+        state->prev_slb_brightness = cur_brightness;
         state->has_presented = true;
+        return true;
+    }
+    if (brightness_changed) {
+        state->prev_slb_brightness = cur_brightness;
         return true;
     }
     return false;
@@ -2648,10 +2678,36 @@ void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
         state->last_dst_rect = log_dst;
         state->last_vram_rect = log_vram;
 
+        uint8_t cur_brightness = __atomic_load_n(&con->slb_brightness, __ATOMIC_ACQUIRE);
+        state->prev_slb_brightness = cur_brightness;
+        uint8_t mod = slb_brightness_to_color_mod(cur_brightness);
+
         (void)SDL_SetRenderScale(state->renderer, 1.0f, 1.0f);
         SDL_SetRenderDrawColor(state->renderer, 0, 0, 0, 255);
         SDL_RenderClear(state->renderer);
-        SDL_RenderTexture(state->renderer, state->texture, NULL, &phys_dst);
+
+        if (state->height > state->vram_h && state->vram_h > 0U) {
+            float vram_frac = (float)state->vram_h / (float)state->height;
+            float phys_vram_h = phys_dst.h * vram_frac;
+            SDL_FRect src_vram = { 0.0f, 0.0f, (float)state->width, (float)state->vram_h };
+            SDL_FRect dst_vram = { phys_dst.x, phys_dst.y, phys_dst.w, phys_vram_h };
+            SDL_FRect src_bar = {
+                0.0f, (float)state->vram_h,
+                (float)state->width, (float)(state->height - state->vram_h)
+            };
+            SDL_FRect dst_bar = {
+                phys_dst.x, phys_dst.y + phys_vram_h,
+                phys_dst.w, phys_dst.h - phys_vram_h
+            };
+            (void)SDL_SetTextureColorMod(state->texture, mod, mod, mod);
+            SDL_RenderTexture(state->renderer, state->texture, &src_vram, &dst_vram);
+            (void)SDL_SetTextureColorMod(state->texture, 255U, 255U, 255U);
+            SDL_RenderTexture(state->renderer, state->texture, &src_bar, &dst_bar);
+        } else {
+            (void)SDL_SetTextureColorMod(state->texture, mod, mod, mod);
+            SDL_RenderTexture(state->renderer, state->texture, NULL, &phys_dst);
+            (void)SDL_SetTextureColorMod(state->texture, 255U, 255U, 255U);
+        }
 
         if (!state->color_primary) {
             bool want_text_input = false;
