@@ -585,6 +585,12 @@ static uint32_t fepfs_size_mb_from_idx(int idx) {
     switch (idx) {
     case 0:  return 256U;
     case 2:  return 1200U;
+    case 3:  return 338U;  /* CDC Wren V 94186-383 (ESDI) */
+    case 4:  return 677U;  /* Maxtor XT-8760E (ESDI) */
+    case 5:  return 1050U; /* CDC/Seagate Wren VII ST41200N (SCSI) */
+    case 6:  return 1202U; /* Maxtor Panther 4000S (SCSI) */
+    case 7:  return 2148U; /* Seagate Hawk 2 ST12400N (SCSI) */
+    case 8:  return 4294U; /* Seagate Barracuda 4 ST15150N (SCSI) */
     case 1:
     default: return 512U;
     }
@@ -816,6 +822,21 @@ bool ui_wizard_draw(UiWizardState *st, mu_Context *ctx,
             if (wiz_preset_btn(ctx, "256 MiB", st->fepfs_size_idx == 0)) st->fepfs_size_idx = 0;
             if (wiz_preset_btn(ctx, "512 MiB", st->fepfs_size_idx == 1)) st->fepfs_size_idx = 1;
             if (wiz_preset_btn(ctx, "1200 MiB", st->fepfs_size_idx == 2)) st->fepfs_size_idx = 2;
+
+            int drv_w[4] = { 125, 180, 180, -1 };
+            mu_layout_row(ctx, 4, drv_w, 24);
+            mu_label(ctx, "ESDI Presets:");
+            if (wiz_preset_btn(ctx, "Wren V (338M)", st->fepfs_size_idx == 3)) st->fepfs_size_idx = 3;
+            if (wiz_preset_btn(ctx, "XT-8760E (677M)", st->fepfs_size_idx == 4)) st->fepfs_size_idx = 4;
+            mu_label(ctx, "Maxtor / CDC 5.25\" FH");
+
+            int scsi_w[5] = { 125, 138, 138, 138, -1 };
+            mu_layout_row(ctx, 5, scsi_w, 24);
+            mu_label(ctx, "SCSI Presets:");
+            if (wiz_preset_btn(ctx, "Wren VII (1050M)", st->fepfs_size_idx == 5)) st->fepfs_size_idx = 5;
+            if (wiz_preset_btn(ctx, "Maxtor 4000S", st->fepfs_size_idx == 6)) st->fepfs_size_idx = 6;
+            if (wiz_preset_btn(ctx, "Hawk 2 (2148M)", st->fepfs_size_idx == 7)) st->fepfs_size_idx = 7;
+            if (wiz_preset_btn(ctx, "Barracuda 4.3G", st->fepfs_size_idx == 8)) st->fepfs_size_idx = 8;
         } else if (st->disk_mode == 1) {
             mu_layout_row(ctx, 3, row3, 24);
             mu_label(ctx, "Existing Disk:");

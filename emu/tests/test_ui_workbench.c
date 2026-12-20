@@ -1188,8 +1188,8 @@ int main(void) {
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.menubar_open);
     assert(st.machine_wizard_open);
-    /* Close Machine Wizard via X (170 + 640 - 14 = 796, 52 + 14 = 66) */
-    ui_click_at(&board->console, mem, 796.0f, 66.0f);
+    /* Close Machine Wizard via X (170 + 720 - 14 = 876, 52 + 14 = 66) */
+    ui_click_at(&board->console, mem, 876.0f, 66.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_wizard_open);
 
@@ -1199,7 +1199,7 @@ int main(void) {
     sdl_console_present(&board->console, mem);
     ui_workbench_get_state_for_test(wb, &st);
     assert(st.machine_wizard_open);
-    ui_click_at(&board->console, mem, 796.0f, 66.0f);
+    ui_click_at(&board->console, mem, 876.0f, 66.0f);
     ui_workbench_get_state_for_test(wb, &st);
     assert(!st.machine_wizard_open);
 

@@ -3830,7 +3830,7 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(64, 48, wb->large_font ? 880 : 820, wb->large_font ? 680 : 620);
+    const mu_Rect def_rect = mu_rect(64, 48, wb->large_font ? 880 : 820, wb->large_font ? 760 : 700);
     ui_prepare_window_open(wb, &wb->reopen_media_manager, "Disk & Image Tools", def_rect);
 
     if (mu_begin_window(ctx, "Disk & Image Tools", def_rect)) {
@@ -4009,18 +4009,96 @@ static void ui_draw_media_manager(UiWorkbench *wb) {
         }
 
         if (mu_header_ex(ctx, "FEPFS & Disk Image Toolkit", MU_OPT_EXPANDED)) {
+            typedef struct {
+                const char *btn_label;
+                const char *model_desc;
+                const char *bus_tag;
+                uint32_t    size_mib;
+            } Xl1200DrivePreset;
+
+            static const Xl1200DrivePreset k_esdi_presets[5] = {
+                { "Wren V 338M",   "CDC/Imprimis Wren V 94186-383 (5.25\" FH, 1989)",   "ESDI", 338U },
+                { "XT-8380E 360M", "Maxtor XT-8380E (5.25\" FH, 380 MB class)",         "ESDI", 360U },
+                { "Wren VI 664M",  "CDC/Imprimis Wren VI 94196-766 (5.25\" FH, 1990)",  "ESDI", 664U },
+                { "XT-8760E 677M", "Maxtor XT-8760E (5.25\" FH, XL1200 760 MB class)",  "ESDI", 677U },
+                { "M2263E 687M",   "Fujitsu M2263E (5.25\" FH, 778 MB class)",          "ESDI", 687U }
+            };
+            static const Xl1200DrivePreset k_scsi_presets[5] = {
+                { "Wren VII 1050M", "CDC/Seagate Wren VII ST41200N (5.25\" FH, 1990)",       "SCSI", 1050U },
+                { "M2266S 1079M",   "Fujitsu M2266S (5.25\" FH, 1.08 GB, 1990)",             "SCSI", 1079U },
+                { "Maxtor 4000S",   "Maxtor Panther 4000S (5.25\" FH, 1.2 GB, Genera 8.3)",  "SCSI", 1202U },
+                { "Hawk 2 2148M",   "Seagate Hawk 2 ST12400N (3.5\" HH, 2.1 GB, 1992)",      "SCSI", 2148U },
+                { "Barracuda 4.3G", "Seagate Barracuda 4 ST15150N (3.5\" HH, 4.3 GB, 1993)", "SCSI", 4294U }
+            };
+
+            uint32_t cur_mb = 0U;
+            (void)parse_u32_auto(wb->buf_create_mb, &cur_mb);
+            const Xl1200DrivePreset *matched_preset = NULL;
+
             mu_layout_row(ctx, 5, (int[]){ 104, 76, 76, 80, -1 }, rh_inp);
             mu_label(ctx, "Size (MiB):");
             if (mu_button(ctx, "256")) {
                 snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
+                cur_mb = 256U;
             }
             if (mu_button(ctx, "512")) {
                 snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "512");
+                cur_mb = 512U;
             }
             if (mu_button(ctx, "1024")) {
                 snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "1024");
+                cur_mb = 1024U;
             }
             mu_textbox(ctx, wb->buf_create_mb, (int)sizeof(wb->buf_create_mb));
+
+            mu_layout_row(ctx, 6, (int[]){ 104, 132, 132, 132, 132, -1 }, rh_btn);
+            mu_label(ctx, "ESDI Drives:");
+            for (size_t pi = 0U; pi < 5U; pi++) {
+                char plbl[40];
+                bool sel = (cur_mb == k_esdi_presets[pi].size_mib);
+                if (sel) {
+                    matched_preset = &k_esdi_presets[pi];
+                }
+                snprintf(plbl, sizeof(plbl), sel ? "[%s]" : "%s", k_esdi_presets[pi].btn_label);
+                mu_push_id(ctx, &k_esdi_presets[pi], (int)sizeof(k_esdi_presets[pi]));
+                if (mu_button(ctx, plbl)) {
+                    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "%u",
+                             (unsigned)k_esdi_presets[pi].size_mib);
+                    cur_mb = k_esdi_presets[pi].size_mib;
+                    matched_preset = &k_esdi_presets[pi];
+                }
+                mu_pop_id(ctx);
+            }
+
+            mu_layout_row(ctx, 6, (int[]){ 104, 132, 132, 132, 132, -1 }, rh_btn);
+            mu_label(ctx, "SCSI Drives:");
+            for (size_t pi = 0U; pi < 5U; pi++) {
+                char plbl[40];
+                bool sel = (cur_mb == k_scsi_presets[pi].size_mib);
+                if (sel) {
+                    matched_preset = &k_scsi_presets[pi];
+                }
+                snprintf(plbl, sizeof(plbl), sel ? "[%s]" : "%s", k_scsi_presets[pi].btn_label);
+                mu_push_id(ctx, &k_scsi_presets[pi], (int)sizeof(k_scsi_presets[pi]));
+                if (mu_button(ctx, plbl)) {
+                    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "%u",
+                             (unsigned)k_scsi_presets[pi].size_mib);
+                    cur_mb = k_scsi_presets[pi].size_mib;
+                    matched_preset = &k_scsi_presets[pi];
+                }
+                mu_pop_id(ctx);
+            }
+
+            if (matched_preset != NULL) {
+                uint64_t sectors = ((uint64_t)matched_preset->size_mib * UINT64_C(1048576)) / UINT64_C(1280);
+                char info_line[192];
+                snprintf(info_line, sizeof(info_line),
+                         "Preset [%s]: %s -- %u MiB (%" PRIu64 " x 1280B sectors)",
+                         matched_preset->bus_tag, matched_preset->model_desc,
+                         (unsigned)matched_preset->size_mib, sectors);
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                mu_label(ctx, info_line);
+            }
 
             mu_layout_row(ctx, 2, (int[]){ 268, -1 }, rh_btn);
             mu_checkbox(ctx, "Attach Created FEPFS to ID 0", &wb->chk_attach_t0);
@@ -5914,7 +5992,7 @@ static void ui_draw_machine_wizard_window(UiWorkbench *wb) {
     if (!wb->wizard.open) {
         return;
     }
-    mu_Rect def_rect = mu_rect(170, 52, wb->large_font ? 700 : 640, wb->large_font ? 560 : 520);
+    mu_Rect def_rect = mu_rect(170, 52, wb->large_font ? 760 : 720, wb->large_font ? 640 : 600);
     ui_prepare_window_open(wb, &wb->wizard.reopen, UI_WIZARD_WINDOW_TITLE, def_rect);
 
     UiWizardCallbacks wcb;
