@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Thin launcher for tools/gns/ (portable Common Lisp Genera Network Server)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GNS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${GNS_DIR}/../.." && pwd)"
+VENDOR_LISP="${REPO_ROOT}/vendor/lisp"
+SBCL="${SBCL:-sbcl}"
+
+if [ ! -d "${VENDOR_LISP}/usocket" ] || [ ! -d "${VENDOR_LISP}/bordeaux-threads" ]; then
+  echo "gns: Lisp dependencies not found in ${VENDOR_LISP}. Run: make -C tools/gns deps" >&2
+  exit 1
+fi
+
+exec "${SBCL}" --noinform --non-interactive --disable-debugger \
+  --eval "(require :asdf)" \
+  --eval "(asdf:initialize-source-registry '(:source-registry (:tree \"${VENDOR_LISP}/\") (:tree \"${GNS_DIR}/\") :inherit-configuration))" \
+  --eval "(let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream))) (asdf:load-system :gns))" \
+  --eval "(gns:main)" \
+  -- "$@"

@@ -73,6 +73,7 @@ typedef struct EmuMachineConfig {
     EthBackendKind       net_mode;
     char                 net_ifname[64];
     char                 net_cidr[64];
+    char                 net_chaos_addr[128];
     char                 hostfwds[EMU_MACHINE_MAX_HOSTFWDS][128];
     size_t               num_hostfwds;
     char                 serial_a[256];

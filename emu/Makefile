@@ -59,7 +59,7 @@ CORE_LINK_LTO_FLAGS :=
 CORE_EXTRA_CFLAGS := -DIVORY_BUILDING_CORE_DLL=1
 OS_EXTRA_CFLAGS :=
 DL_LIBS :=
-BASE_LDFLAGS := -lm -lws2_32 -liphlpapi
+BASE_LDFLAGS := -lm -lws2_32 -liphlpapi -ladvapi32
 TEST_BASE_LIBS := -lm
 CONVERT_CFLAGS := -std=c11 -Wall -Wextra -Werror -O2 -g -Iinclude
 PKG_CONFIG_ENV := $(if $(WIN_PKG_CONFIG_PATH),PKG_CONFIG_PATH="$(WIN_PKG_CONFIG_PATH)",)
@@ -234,6 +234,10 @@ SHELL_SRCS := \
 	$(SRC_DIR)/core_loader.c \
 	$(SRC_DIR)/eth_slirp.c \
 	$(SRC_DIR)/eth_tap_linux.c \
+	$(SRC_DIR)/eth_chaos_udp.c \
+	$(SRC_DIR)/eth_mux.c \
+	$(SRC_DIR)/eth_pcap.c \
+	$(SRC_DIR)/eth_tap_win.c \
 	$(SRC_DIR)/ft_video_in.c
 
 FT_CORE_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(CORE_OBJ_DIR)/ft_asq_arm64.o,)
@@ -396,8 +400,8 @@ $(BUILD_DIR)/test_vme_framethrower$(EXE_EXT): $(TEST_DIR)/test_vme_framethrower.
 $(BUILD_DIR)/test_framethrower_asq$(EXE_EXT): $(TEST_DIR)/test_framethrower_asq.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_framethrower_asq.c $(TEST_OBJ_DIR)/vme_bus.o $(TEST_OBJ_DIR)/vme_univision.o $(TEST_OBJ_DIR)/vme_ivpv.o $(TEST_OBJ_DIR)/vme_ivfb.o $(FT_TEST_OBJS) $(TEST_OBJ_DIR)/merlin.o $(TEST_OBJ_DIR)/mem.o $(TEST_OBJ_DIR)/cpu.o $(TEST_OBJ_DIR)/cpu_decode.o $(TEST_OBJ_DIR)/cpu_v3_avx2.o $(TEST_OBJ_DIR)/cpu_arm64_neon.o $(TEST_OBJ_DIR)/cpu_jit_x64_stubs.o $(TEST_OBJ_DIR)/cpu_jit_x64.o $(TEST_ASM_OBJS) $(TEST_OBJ_DIR)/isa_stack.o $(TEST_OBJ_DIR)/isa_arith.o $(TEST_OBJ_DIR)/isa_lisp.o $(TEST_OBJ_DIR)/isa_call.o $(TEST_OBJ_DIR)/isa_sys.o $(TEST_OBJ_DIR)/fpa_w3x64.o $(TEST_OBJ_DIR)/nvram_mk48t02.o $(TEST_OBJ_DIR)/scsi_wd33c93.o $(TEST_OBJ_DIR)/eth_82586.o $(TEST_OBJ_DIR)/console_hw.o $(TEST_BASE_LIBS)
 
-$(BUILD_DIR)/test_eth$(EXE_EXT): $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(LDFLAGS)
+$(BUILD_DIR)/test_eth$(EXE_EXT): $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(OBJ_DIR)/eth_chaos_udp.o $(OBJ_DIR)/eth_mux.o $(OBJ_DIR)/eth_pcap.o $(OBJ_DIR)/eth_tap_win.o $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_eth.c $(TEST_OBJ_DIR)/eth_82586.o $(OBJ_DIR)/eth_slirp.o $(OBJ_DIR)/eth_tap_linux.o $(OBJ_DIR)/eth_chaos_udp.o $(OBJ_DIR)/eth_mux.o $(OBJ_DIR)/eth_pcap.o $(OBJ_DIR)/eth_tap_win.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_console$(EXE_EXT): $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(TEST_OBJ_DIR)/sdl_audio.o $(TEST_OBJ_DIR)/keymap.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_console.c $(TEST_OBJ_DIR)/console_hw.o $(TEST_OBJ_DIR)/sdl_console.o $(TEST_OBJ_DIR)/sdl_audio.o $(TEST_OBJ_DIR)/keymap.o $(LDFLAGS)
@@ -423,8 +427,8 @@ $(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(OBJ_DIR)/e
 $(BUILD_DIR)/test_serial_host$(EXE_EXT): $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/emu_ipc.o $(BASE_LDFLAGS)
 
-$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(OBJ_DIR)/ft_video_in.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(OBJ_DIR)/ft_video_in.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(OBJ_DIR)/ft_video_in.o $(OBJ_DIR)/eth_pcap.o $(OBJ_DIR)/eth_tap_win.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(OBJ_DIR)/emu_script.o $(OBJ_DIR)/ft_video_in.o $(OBJ_DIR)/eth_pcap.o $(OBJ_DIR)/eth_tap_win.o $(VENDOR_OBJ_DIR)/s7.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(TEST_OBJ_DIR)/console_hw.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_bug_report$(EXE_EXT): $(TEST_DIR)/test_bug_report.c $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(CORE_SO) $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_bug_report.c $(OBJ_DIR)/bug_report.o $(OBJ_DIR)/pv_rpc_host.o $(OBJ_DIR)/ivory_disasm.o $(OBJ_DIR)/ivory_sym_walk.o $(OBJ_DIR)/debug_ctl.o $(OBJ_DIR)/emu_ipc.o $(OBJ_DIR)/fep_convert_lib.o $(OBJ_DIR)/serial_host.o $(OBJ_DIR)/snapshot.o $(OBJ_DIR)/core_loader.o $(OBJ_DIR)/loader.o $(OBJ_DIR)/sdl_console.o $(OBJ_DIR)/sdl_audio.o $(OBJ_DIR)/keymap.o $(DL_LIBS) $(LDFLAGS)

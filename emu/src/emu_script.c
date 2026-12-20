@@ -288,6 +288,7 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
 
     cfg->net_mode = ETH_BACKEND_NONE;
     safe_copy(cfg->net_cidr, sizeof(cfg->net_cidr), "10.0.2.0/24");
+    cfg->net_chaos_addr[0] = '\0';
     safe_copy(cfg->serial_a, sizeof(cfg->serial_a), "none");
     safe_copy(cfg->serial_b, sizeof(cfg->serial_b), "none");
     cfg->debug_local = true;
@@ -1013,6 +1014,7 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
         } else if (kw_eq(sc, k, "net")) {
             if (!s7_boolean(sc, v)) {
                 tmp.net_mode = ETH_BACKEND_NONE;
+                tmp.net_chaos_addr[0] = '\0';
             } else if (s7_is_pair(v)) {
                 s7_pointer np = v;
                 while (s7_is_pair(np)) {
@@ -1032,9 +1034,13 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                             tmp.net_mode = ETH_BACKEND_TAP;
                         } else if (kw_eq(sc, nv, "packet") || kw_eq(sc, nv, "veth")) {
                             tmp.net_mode = ETH_BACKEND_PACKET;
+                        } else if (kw_eq(sc, nv, "pcap")) {
+                            tmp.net_mode = ETH_BACKEND_PCAP;
+                        } else if (kw_eq(sc, nv, "chaos")) {
+                            tmp.net_mode = ETH_BACKEND_CHAOS;
                         } else {
                             return s7_wrong_type_arg_error(sc, "define-machine :net :mode", 0, nv,
-                                                           ":none|:user|:tap|:veth");
+                                                           ":none|:user|:tap|:veth|:packet|:pcap|:chaos");
                         }
                     } else if (kw_eq(sc, nk, "ifname")) {
                         if (s7_is_string(nv)) {
@@ -1043,6 +1049,12 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                     } else if (kw_eq(sc, nk, "cidr")) {
                         if (s7_is_string(nv)) {
                             safe_copy(tmp.net_cidr, sizeof(tmp.net_cidr), s7_string(nv));
+                        }
+                    } else if (kw_eq(sc, nk, "chaos")) {
+                        if (s7_is_string(nv)) {
+                            safe_copy(tmp.net_chaos_addr, sizeof(tmp.net_chaos_addr), s7_string(nv));
+                        } else if (!s7_boolean(sc, nv)) {
+                            tmp.net_chaos_addr[0] = '\0';
                         }
                     } else if (kw_eq(sc, nk, "hostfwd")) {
                         if (s7_is_string(nv)) {
@@ -1324,6 +1336,10 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
     if (cfg->net_mode == ETH_BACKEND_USER) {
         fputs(":user :cidr ", fp);
         append_escaped_scm_str(fp, cfg->net_cidr[0] ? cfg->net_cidr : "10.0.2.0/24");
+        if (cfg->net_chaos_addr[0] != '\0') {
+            fputs(" :chaos ", fp);
+            append_escaped_scm_str(fp, cfg->net_chaos_addr);
+        }
         if (cfg->num_hostfwds > 0U) {
             fputs(" :hostfwd (", fp);
             for (size_t i = 0U; i < cfg->num_hostfwds; i++) {
@@ -1334,6 +1350,12 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
             }
             fputc(')', fp);
         }
+    } else if (cfg->net_mode == ETH_BACKEND_CHAOS) {
+        fputs(":chaos :chaos ", fp);
+        append_escaped_scm_str(fp, cfg->net_chaos_addr[0] ? cfg->net_chaos_addr : "127.0.0.1:42042");
+    } else if (cfg->net_mode == ETH_BACKEND_PCAP) {
+        fputs(":pcap :ifname ", fp);
+        append_escaped_scm_str(fp, cfg->net_ifname);
     } else if (cfg->net_mode == ETH_BACKEND_TAP) {
         fputs(":tap :ifname ", fp);
         append_escaped_scm_str(fp, cfg->net_ifname);

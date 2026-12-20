@@ -631,7 +631,9 @@ typedef enum EthBackendKind {
     ETH_BACKEND_NONE   = 0,
     ETH_BACKEND_TAP    = 1,
     ETH_BACKEND_PACKET = 2,
-    ETH_BACKEND_USER   = 3
+    ETH_BACKEND_USER   = 3,
+    ETH_BACKEND_PCAP   = 4,
+    ETH_BACKEND_CHAOS  = 5
 } EthBackendKind;
 
 #define ETH_82586_MAX_MC_ADDRS 64U
@@ -725,6 +727,58 @@ EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size
 void             eth_slirp_destroy(EthSlirpBackend *slirp);
 void             eth_slirp_fill_callbacks(EthSlirpBackend *slirp, EthHostCallbacks *out_cb);
 const char      *eth_slirp_summary(const EthSlirpBackend *slirp);
+
+/* Host network interface enumeration entry (eth_pcap.c / eth_tap_win.c) */
+typedef struct EthIfInfo {
+    char name[128];
+    char description[192];
+    bool is_loopback;
+} EthIfInfo;
+
+/* Shell Chaosnet-over-UDP (cbridge / CHUDP) networking (eth_chaos_udp.c) */
+typedef struct EthChaosUdp EthChaosUdp;
+
+EthChaosUdp *eth_chaos_udp_open(const char *host_port, const uint8_t guest_mac[6],
+                                char *err_buf, size_t err_cap);
+void         eth_chaos_udp_close(EthChaosUdp *c);
+void         eth_chaos_udp_callbacks(EthChaosUdp *c, EthHostCallbacks *out_cb);
+bool         eth_chaos_udp_has_rx(EthChaosUdp *c);
+uint16_t     eth_chaos_udp_local_port(const EthChaosUdp *c);
+const char  *eth_chaos_udp_summary(const EthChaosUdp *c);
+
+/* Shell EtherType multiplexer: IP (slirp) + Chaosnet (CHUDP) (eth_mux.c) */
+typedef struct EthMux EthMux;
+
+EthMux *eth_mux_create(const EthHostCallbacks *ip_cb,
+                       bool (*ip_has_rx)(void *ctx),
+                       const EthHostCallbacks *chaos_cb,
+                       bool (*chaos_has_rx)(void *ctx));
+void    eth_mux_destroy(EthMux *m);
+void    eth_mux_callbacks(EthMux *m, EthHostCallbacks *out_cb);
+bool    eth_mux_has_rx(EthMux *m);
+
+/* Shell dynamically-loaded libpcap / Npcap backend (eth_pcap.c) */
+typedef struct EthPcap EthPcap;
+
+EthPcap    *eth_pcap_open(const char *ifname, const uint8_t guest_mac[6],
+                          char *err_buf, size_t err_cap);
+void        eth_pcap_close(EthPcap *p);
+void        eth_pcap_callbacks(EthPcap *p, EthHostCallbacks *out_cb);
+bool        eth_pcap_has_rx(EthPcap *p);
+const char *eth_pcap_summary(const EthPcap *p);
+size_t      eth_pcap_list_interfaces(EthIfInfo *out, size_t cap,
+                                     char *err_buf, size_t err_cap);
+
+/* Shell Windows TAP-Windows6 L2 adapter backend (eth_tap_win.c) */
+typedef struct EthTapWin EthTapWin;
+
+EthTapWin  *eth_tap_win_open(const char *ifname, char *err_buf, size_t err_cap);
+void        eth_tap_win_close(EthTapWin *t);
+void        eth_tap_win_callbacks(EthTapWin *t, EthHostCallbacks *out_cb);
+bool        eth_tap_win_has_rx(EthTapWin *t);
+const char *eth_tap_win_summary(const EthTapWin *t);
+size_t      eth_tap_win_list_adapters(EthIfInfo *out, size_t cap,
+                                      char *err_buf, size_t err_cap);
 
 typedef struct Pit8254Channel {
     uint16_t count;

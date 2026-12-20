@@ -4,6 +4,16 @@
  * test_eth.c — Unit tests for Intel 82586 Ethernet Controller (eth_82586.c)
  */
 
+#include "emu_os.h"
+#ifdef _WIN32
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
+
 #include "ivory_emu.h"
 
 #include <assert.h>
@@ -1156,6 +1166,302 @@ static void test_decnet_ia_mc_and_backend_labels(IvoryWord *sram, uint32_t words
     printf("PASS: test_decnet_ia_mc_and_backend_labels\n");
 }
 
+static void test_eth_chaos_udp_loopback_and_arp(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET peer_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    assert(peer_sock != INVALID_SOCKET);
+#else
+    int peer_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(peer_sock >= 0);
+#endif
+
+    struct sockaddr_in bind_addr;
+    memset(&bind_addr, 0, sizeof(bind_addr));
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = 0;
+    assert(bind(peer_sock, (struct sockaddr *)&bind_addr, (socklen_t)sizeof(bind_addr)) == 0);
+
+    struct sockaddr_in bound_addr;
+    socklen_t bound_len = (socklen_t)sizeof(bound_addr);
+    assert(getsockname(peer_sock, (struct sockaddr *)&bound_addr, &bound_len) == 0);
+    uint16_t peer_port = ntohs(bound_addr.sin_port);
+    assert(peer_port != 0U);
+
+    char host_port[64];
+    snprintf(host_port, sizeof(host_port), "127.0.0.1:%u", (unsigned)peer_port);
+
+    static const uint8_t guest_mac[6]  = { 0x08U, 0x00U, 0x05U, 0x12U, 0x34U, 0x56U };
+    static const uint8_t bridge_mac[6] = { 0x08U, 0x00U, 0x05U, 0xCBU, 0x00U, 0x01U };
+    static const uint8_t bcast_mac[6]  = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+
+    char err[256] = "";
+    EthChaosUdp *ch = eth_chaos_udp_open(host_port, guest_mac, err, sizeof(err));
+    assert(ch != NULL);
+    uint16_t ch_local_port = eth_chaos_udp_local_port(ch);
+    assert(ch_local_port != 0U);
+
+    EthHostCallbacks cb;
+    eth_chaos_udp_callbacks(ch, &cb);
+    assert(cb.on_tx_frame != NULL && cb.poll_rx_frame != NULL);
+
+    /* 1. TX Chaosnet 0x0804 60-byte padded frame -> strips residual padding to 4 + 16 + 5 = 25 bytes */
+    uint8_t tx_frame[60];
+    memset(tx_frame, 0xEEU, sizeof(tx_frame)); /* non-zero residual padding */
+    memcpy(tx_frame + 0U, bridge_mac, 6U);
+    memcpy(tx_frame + 6U, guest_mac, 6U);
+    tx_frame[12] = 0x08U;
+    tx_frame[13] = 0x04U;
+    /* 16-byte LE Chaos header at offset 14 */
+    uint8_t *ch_hdr = tx_frame + 14U;
+    memset(ch_hdr, 0, 16U);
+    ch_hdr[0] = 0x00U; /* mbz */
+    ch_hdr[1] = 0x01U; /* opcode = RFC */
+    ch_hdr[2] = 0x05U; /* nbytes = 5 (low byte) */
+    ch_hdr[3] = 0x00U; /* fc=0, nbytes hi=0 */
+    ch_hdr[4] = 0x01U; ch_hdr[5] = 0x04U; /* dest = 0x0401 */
+    ch_hdr[8] = 0x02U; ch_hdr[9] = 0x04U; /* src  = 0x0402 */
+    memcpy(ch_hdr + 16U, "HELLO", 5U);
+
+    assert(cb.on_tx_frame(cb.ctx, tx_frame, sizeof(tx_frame)));
+
+    uint8_t udp_rx[128];
+    struct sockaddr_in from_addr;
+    socklen_t from_len = (socklen_t)sizeof(from_addr);
+    int n_udp = (int)recvfrom(peer_sock, (char *)udp_rx, (int)sizeof(udp_rx), 0,
+                              (struct sockaddr *)&from_addr, &from_len);
+    assert(n_udp == (int)(4U + 16U + 5U));
+    assert(udp_rx[0] == 1U && udp_rx[1] == 1U && udp_rx[2] == 0U && udp_rx[3] == 0U);
+    assert(memcmp(udp_rx + 4U, ch_hdr, 16U + 5U) == 0);
+
+    /* 2a. RX unicast CHUDP packet (dest != 0) -> 60-byte Ethernet 0x0804 frame with guest_mac dst */
+    struct sockaddr_in dst_addr;
+    memset(&dst_addr, 0, sizeof(dst_addr));
+    dst_addr.sin_family = AF_INET;
+    dst_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst_addr.sin_port = htons(ch_local_port);
+
+    uint8_t chudp_uni[4U + 16U + 4U];
+    memset(chudp_uni, 0, sizeof(chudp_uni));
+    chudp_uni[0] = 1U; chudp_uni[1] = 1U;
+    chudp_uni[4 + 1] = 0x05U; /* ANS */
+    chudp_uni[4 + 2] = 0x04U; /* nbytes = 4 */
+    chudp_uni[4 + 4] = 0x02U; chudp_uni[4 + 5] = 0x04U; /* dest = 0x0402 (unicast) */
+    chudp_uni[4 + 8] = 0x01U; chudp_uni[4 + 9] = 0x04U; /* src  = 0x0401 */
+    memcpy(chudp_uni + 4U + 16U, "TEST", 4U);
+
+    assert(sendto(peer_sock, (const char *)chudp_uni, (int)sizeof(chudp_uni), 0,
+                  (struct sockaddr *)&dst_addr, (socklen_t)sizeof(dst_addr)) == (int)sizeof(chudp_uni));
+
+    uint8_t rx_frame[256];
+    int n_rx = 0;
+    for (int tries = 0; tries < 50 && n_rx == 0; tries++) {
+        n_rx = cb.poll_rx_frame(cb.ctx, rx_frame, sizeof(rx_frame));
+        if (n_rx == 0) {
+            emu_sleep_us(2000U);
+        }
+    }
+    assert(n_rx == 60);
+    assert(memcmp(rx_frame + 0U, guest_mac, 6U) == 0);
+    assert(memcmp(rx_frame + 6U, bridge_mac, 6U) == 0);
+    assert(rx_frame[12] == 0x08U && rx_frame[13] == 0x04U);
+    assert(memcmp(rx_frame + 14U, chudp_uni + 4U, 16U + 4U) == 0);
+    for (size_t i = 14U + 16U + 4U; i < 60U; i++) {
+        assert(rx_frame[i] == 0U);
+    }
+
+    /* 2b. RX broadcast CHUDP packet (dest == 0) -> 60-byte Ethernet 0x0804 frame with broadcast dst */
+    uint8_t chudp_brd[4U + 16U + 4U];
+    memcpy(chudp_brd, chudp_uni, sizeof(chudp_brd));
+    chudp_brd[4 + 4] = 0x00U; chudp_brd[4 + 5] = 0x00U; /* dest = 0 (broadcast) */
+
+    assert(sendto(peer_sock, (const char *)chudp_brd, (int)sizeof(chudp_brd), 0,
+                  (struct sockaddr *)&dst_addr, (socklen_t)sizeof(dst_addr)) == (int)sizeof(chudp_brd));
+
+    n_rx = 0;
+    for (int tries = 0; tries < 50 && n_rx == 0; tries++) {
+        n_rx = cb.poll_rx_frame(cb.ctx, rx_frame, sizeof(rx_frame));
+        if (n_rx == 0) {
+            emu_sleep_us(2000U);
+        }
+    }
+    assert(n_rx == 60);
+    assert(memcmp(rx_frame + 0U, bcast_mac, 6U) == 0);
+    assert(memcmp(rx_frame + 6U, bridge_mac, 6U) == 0);
+    assert(rx_frame[12] == 0x08U && rx_frame[13] == 0x04U);
+
+    /* 3. TX Chaosnet ARP request (0x0806, ptype=0x0804, oper=1) -> immediate 60-byte ARP reply */
+    uint8_t arp_req[60];
+    memset(arp_req, 0, sizeof(arp_req));
+    memcpy(arp_req + 0U, bcast_mac, 6U);
+    memcpy(arp_req + 6U, guest_mac, 6U);
+    arp_req[12] = 0x08U; arp_req[13] = 0x06U; /* ARP */
+    arp_req[14] = 0x00U; arp_req[15] = 0x01U; /* htype = Ethernet */
+    arp_req[16] = 0x08U; arp_req[17] = 0x04U; /* ptype = Chaosnet */
+    arp_req[18] = 6U;    arp_req[19] = 2U;    /* hlen=6, plen=2 */
+    arp_req[20] = 0x00U; arp_req[21] = 0x01U; /* oper = REQUEST */
+    memcpy(arp_req + 22U, guest_mac, 6U);     /* sha */
+    arp_req[28] = 0x02U; arp_req[29] = 0x04U; /* spa = 0x0402 */
+    /* tha = 0 */
+    arp_req[36] = 0x01U; arp_req[37] = 0x04U; /* tpa = 0x0401 */
+
+    assert(cb.on_tx_frame(cb.ctx, arp_req, sizeof(arp_req)));
+    assert(eth_chaos_udp_has_rx(ch));
+
+    n_rx = cb.poll_rx_frame(cb.ctx, rx_frame, sizeof(rx_frame));
+    assert(n_rx == 60);
+    assert(memcmp(rx_frame + 0U, guest_mac, 6U) == 0);
+    assert(memcmp(rx_frame + 6U, bridge_mac, 6U) == 0);
+    assert(rx_frame[12] == 0x08U && rx_frame[13] == 0x06U);
+    assert(rx_frame[16] == 0x08U && rx_frame[17] == 0x04U);
+    assert(rx_frame[20] == 0x00U && rx_frame[21] == 0x02U); /* oper = REPLY */
+    assert(memcmp(rx_frame + 22U, bridge_mac, 6U) == 0);    /* sha = bridge_mac */
+    assert(rx_frame[28] == 0x01U && rx_frame[29] == 0x04U); /* spa = req.tpa */
+    assert(memcmp(rx_frame + 30U, guest_mac, 6U) == 0);     /* tha = req.sha */
+    assert(rx_frame[36] == 0x02U && rx_frame[37] == 0x04U); /* tpa = req.spa */
+
+    eth_chaos_udp_close(ch);
+#ifdef _WIN32
+    closesocket(peer_sock);
+#else
+    close(peer_sock);
+#endif
+    printf("PASS: test_eth_chaos_udp_loopback_and_arp\n");
+}
+
+typedef struct MuxMockQueue {
+    uint32_t tx_count;
+    uint16_t last_tx_ethertype;
+    uint8_t  rx_frames[4][64];
+    size_t   rx_lens[4];
+    uint32_t rx_head;
+    uint32_t rx_count;
+} MuxMockQueue;
+
+static bool mux_mock_tx(void *ctx, const uint8_t *frame, size_t len) {
+    MuxMockQueue *q = (MuxMockQueue *)ctx;
+    if (!q || !frame || len < 14U) {
+        return false;
+    }
+    q->tx_count++;
+    q->last_tx_ethertype = (uint16_t)(((uint16_t)frame[12] << 8) | (uint16_t)frame[13]);
+    return true;
+}
+
+static int mux_mock_poll_rx(void *ctx, uint8_t *dst, size_t cap) {
+    MuxMockQueue *q = (MuxMockQueue *)ctx;
+    if (!q || q->rx_count == 0U) {
+        return 0;
+    }
+    size_t len = q->rx_lens[q->rx_head];
+    if (len > cap) {
+        len = cap;
+    }
+    memcpy(dst, q->rx_frames[q->rx_head], len);
+    q->rx_head = (q->rx_head + 1U) % 4U;
+    q->rx_count--;
+    return (int)len;
+}
+
+static bool mux_mock_has_rx(void *ctx) {
+    const MuxMockQueue *q = (const MuxMockQueue *)ctx;
+    return q != NULL && q->rx_count > 0U;
+}
+
+static void mux_mock_push_rx(MuxMockQueue *q, uint8_t tag) {
+    uint32_t idx = (q->rx_head + q->rx_count) % 4U;
+    memset(q->rx_frames[idx], tag, 60U);
+    q->rx_lens[idx] = 60U;
+    q->rx_count++;
+}
+
+static void test_eth_mux_ethertype_split(void) {
+    MuxMockQueue ip_q;
+    MuxMockQueue chaos_q;
+    memset(&ip_q, 0, sizeof(ip_q));
+    memset(&chaos_q, 0, sizeof(chaos_q));
+
+    EthHostCallbacks ip_cb = { &ip_q, mux_mock_tx, mux_mock_poll_rx };
+    EthHostCallbacks ch_cb = { &chaos_q, mux_mock_tx, mux_mock_poll_rx };
+
+    EthMux *mux = eth_mux_create(&ip_cb, mux_mock_has_rx, &ch_cb, mux_mock_has_rx);
+    assert(mux != NULL);
+
+    EthHostCallbacks mcb;
+    eth_mux_callbacks(mux, &mcb);
+    assert(mcb.on_tx_frame != NULL && mcb.poll_rx_frame != NULL);
+
+    /* 1. Chaosnet 0x0804 -> chaos_cb */
+    uint8_t frame[60];
+    memset(frame, 0, sizeof(frame));
+    frame[12] = 0x08U; frame[13] = 0x04U;
+    assert(mcb.on_tx_frame(mcb.ctx, frame, sizeof(frame)));
+    assert(chaos_q.tx_count == 1U && ip_q.tx_count == 0U);
+
+    /* 2. Chaosnet ARP (0x0806, ptype=0x0804) -> chaos_cb */
+    frame[12] = 0x08U; frame[13] = 0x06U;
+    frame[16] = 0x08U; frame[17] = 0x04U;
+    assert(mcb.on_tx_frame(mcb.ctx, frame, sizeof(frame)));
+    assert(chaos_q.tx_count == 2U && ip_q.tx_count == 0U);
+
+    /* 3. IPv4 0x0800 -> ip_cb */
+    frame[12] = 0x08U; frame[13] = 0x00U;
+    assert(mcb.on_tx_frame(mcb.ctx, frame, sizeof(frame)));
+    assert(ip_q.tx_count == 1U && chaos_q.tx_count == 2U);
+
+    /* 4. IPv4 ARP (0x0806, ptype=0x0800) -> ip_cb */
+    frame[12] = 0x08U; frame[13] = 0x06U;
+    frame[16] = 0x08U; frame[17] = 0x00U;
+    assert(mcb.on_tx_frame(mcb.ctx, frame, sizeof(frame)));
+    assert(ip_q.tx_count == 2U && chaos_q.tx_count == 2U);
+
+    /* 5. Round-robin RX drain without starvation */
+    assert(!eth_mux_has_rx(mux));
+    mux_mock_push_rx(&ip_q, 0x11U);
+    mux_mock_push_rx(&ip_q, 0x12U);
+    mux_mock_push_rx(&chaos_q, 0x21U);
+    mux_mock_push_rx(&chaos_q, 0x22U);
+    assert(eth_mux_has_rx(mux));
+
+    uint8_t out[64];
+    uint8_t got[4];
+    for (int i = 0; i < 4; i++) {
+        assert(mcb.poll_rx_frame(mcb.ctx, out, sizeof(out)) == 60);
+        got[i] = out[0];
+    }
+    /* Alternating between IP (0x1x) and Chaos (0x2x) */
+    assert(((got[0] & 0xF0U) != (got[1] & 0xF0U)));
+    assert(((got[2] & 0xF0U) != (got[3] & 0xF0U)));
+    assert(!eth_mux_has_rx(mux));
+    assert(mcb.poll_rx_frame(mcb.ctx, out, sizeof(out)) == 0);
+
+    eth_mux_destroy(mux);
+    printf("PASS: test_eth_mux_ethertype_split\n");
+}
+
+static void test_eth_pcap_graceful_fallback(void) {
+    static const uint8_t guest_mac[6] = { 0x08U, 0x00U, 0x05U, 0xAAU, 0xBBU, 0xCCU };
+    char err[256];
+
+    memset(err, 0, sizeof(err));
+    assert(eth_pcap_open(NULL, guest_mac, err, sizeof(err)) == NULL);
+    assert(err[0] != '\0');
+
+    memset(err, 0, sizeof(err));
+    assert(eth_pcap_open("", guest_mac, err, sizeof(err)) == NULL);
+    assert(err[0] != '\0');
+
+    memset(err, 0, sizeof(err));
+    assert(eth_pcap_open("no_such_pcap_if_99999", guest_mac, err, sizeof(err)) == NULL);
+    assert(err[0] != '\0');
+
+    eth_pcap_close(NULL);
+    assert(!eth_pcap_has_rx(NULL));
+    printf("PASS: test_eth_pcap_graceful_fallback\n");
+}
+
 int main(void) {
     const uint32_t words = MERLIN_IO_SRAM_WORDS; /* 64 KW */
     IvoryWord *sram = (IvoryWord *)calloc(words, sizeof(IvoryWord));
@@ -1168,6 +1474,9 @@ int main(void) {
     test_user_slirp_arp_icmp_and_hostfwd(sram, words);
     test_rx_90_frame_wrap_and_resume(sram, words);
     test_decnet_ia_mc_and_backend_labels(sram, words);
+    test_eth_chaos_udp_loopback_and_arp();
+    test_eth_mux_ethertype_split();
+    test_eth_pcap_graceful_fallback();
 
     free(sram);
     printf("test_eth: ALL PASSED\n");

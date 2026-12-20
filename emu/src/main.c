@@ -122,6 +122,9 @@ typedef struct EmuCliConfig {
     const char      *cdrom_path;
     const char      *eth_tap_ifname;
     const char      *eth_veth_ifname;
+    const char      *eth_pcap_ifname;
+    const char      *eth_chaos_addr;
+    bool             eth_list_ifs;
     const char      *serial_a;
     const char      *serial_b;
     bool             eth_user;
@@ -246,9 +249,13 @@ static void print_usage(const char *prog) {
             "  --scsi-cdrom <id>:<path> Attach SCSI CD-ROM on target ID 0..6 (repeatable)\n"
             "  --scsi-tape <id>:<path>[:ro|:rw]\n"
             "                          Attach SIMH .tap SCSI tape on target ID 0..6 (repeatable; default :rw)\n"
-            "  --eth-tap <ifname>      Attach Intel 82586 Ethernet to Linux TAP interface\n"
+            "  --eth-tap <ifname>      Attach Intel 82586 Ethernet to Linux TAP or Windows TAP-Windows6\n"
             "  --eth-veth <ifname>     Attach Intel 82586 Ethernet via AF_PACKET raw socket\n"
+            "  --eth-pcap <ifname>     Attach Intel 82586 Ethernet via dynamically-loaded libpcap/Npcap\n"
             "  --eth-user              Attach unprivileged user-mode TCP/IP NAT via libslirp\n"
+            "  --eth-chaos <host:port> Attach Chaosnet-over-UDP (CHUDP, default port 42042);\n"
+            "                          combine with --eth-user to run IPv4 NAT + Chaosnet together\n"
+            "  --eth-list-ifs          List available PCAP and Windows TAP interfaces and exit\n"
             "  --eth-net <cidr>        Virtual subnet for --eth-user (default: 10.0.2.0/24)\n"
             "  --eth-hostfwd <spec>    Forward host port for --eth-user (repeatable;\n"
             "                          tcp|udp:[hostaddr]:<hport>-[guestaddr]:<gport>)\n"
@@ -804,6 +811,20 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
                 return false;
             }
             cfg->eth_veth_ifname = argv[++i];
+        } else if (strcmp(arg, "--eth-pcap") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-pcap requires an interface name\n");
+                return false;
+            }
+            cfg->eth_pcap_ifname = argv[++i];
+        } else if (strcmp(arg, "--eth-chaos") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth-chaos requires <host:port> (e.g. 127.0.0.1:42042)\n");
+                return false;
+            }
+            cfg->eth_chaos_addr = argv[++i];
+        } else if (strcmp(arg, "--eth-list-ifs") == 0) {
+            cfg->eth_list_ifs = true;
         } else if (strcmp(arg, "--eth-user") == 0) {
             cfg->eth_user = true;
         } else if (strcmp(arg, "--eth-net") == 0) {
@@ -1259,11 +1280,16 @@ static bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help
         fprintf(stderr, "error: --debug-sock and --no-debug-sock are mutually exclusive\n");
         return false;
     }
-    int eth_modes = (cfg->eth_tap_ifname ? 1 : 0) +
-                    (cfg->eth_veth_ifname ? 1 : 0) +
-                    (cfg->eth_user ? 1 : 0);
+    int eth_l2_modes = (cfg->eth_tap_ifname ? 1 : 0) +
+                       (cfg->eth_veth_ifname ? 1 : 0) +
+                       (cfg->eth_pcap_ifname ? 1 : 0);
+    int eth_modes = eth_l2_modes + (cfg->eth_user ? 1 : 0);
     if (eth_modes > 1) {
-        fprintf(stderr, "error: --eth-tap, --eth-veth, and --eth-user are mutually exclusive\n");
+        fprintf(stderr, "error: --eth-tap, --eth-veth, --eth-pcap, and --eth-user are mutually exclusive\n");
+        return false;
+    }
+    if (cfg->eth_chaos_addr && eth_l2_modes > 0) {
+        fprintf(stderr, "error: --eth-chaos cannot be combined with --eth-tap, --eth-veth, or --eth-pcap\n");
         return false;
     }
     if ((cfg->eth_net_cidr != NULL || cfg->num_eth_hostfwds > 0U) &&
@@ -1386,12 +1412,263 @@ typedef struct HostInputEvent {
     char          media_path[512];
 } HostInputEvent;
 
+typedef struct MainEthBackends {
+    EthSlirpBackend *slirp;
+    EthTapBackend   *tap;
+    EthTapWin       *tap_win;
+    EthChaosUdp     *chaos;
+    EthMux          *mux;
+    EthPcap         *pcap;
+} MainEthBackends;
+
+static void main_eth_close_all(MainEthBackends *eb) {
+    if (!eb) {
+        return;
+    }
+    if (eb->mux) {
+        eth_mux_destroy(eb->mux);
+        eb->mux = NULL;
+    }
+    if (eb->slirp) {
+        eth_slirp_destroy(eb->slirp);
+        eb->slirp = NULL;
+    }
+    if (eb->chaos) {
+        eth_chaos_udp_close(eb->chaos);
+        eb->chaos = NULL;
+    }
+    if (eb->tap) {
+        eth_tap_linux_close(eb->tap);
+        eb->tap = NULL;
+    }
+    if (eb->tap_win) {
+        eth_tap_win_close(eb->tap_win);
+        eb->tap_win = NULL;
+    }
+    if (eb->pcap) {
+        eth_pcap_close(eb->pcap);
+        eb->pcap = NULL;
+    }
+}
+
+static bool main_eth_has_rx(const MainEthBackends *eb) {
+    if (!eb) {
+        return false;
+    }
+    if (eb->mux && eth_mux_has_rx(eb->mux)) {
+        return true;
+    }
+    if (eb->chaos && eth_chaos_udp_has_rx(eb->chaos)) {
+        return true;
+    }
+    if (eb->pcap && eth_pcap_has_rx(eb->pcap)) {
+        return true;
+    }
+    if (eb->tap && eth_tap_linux_has_rx(eb->tap)) {
+        return true;
+    }
+    if (eb->tap_win && eth_tap_win_has_rx(eb->tap_win)) {
+        return true;
+    }
+    return false;
+}
+
+static bool main_eth_chaos_has_rx_cb(void *ctx) {
+    return eth_chaos_udp_has_rx((EthChaosUdp *)ctx);
+}
+
+static const uint8_t *main_eth_guest_mac(const Eth82586 *eth) {
+    if (!eth) {
+        return NULL;
+    }
+    for (size_t i = 0U; i < 6U; i++) {
+        if (eth->ia_addr[i] != 0U) {
+            return eth->ia_addr;
+        }
+    }
+    return eth->mac_addr;
+}
+
+static bool main_eth_open_from_cfg(const IvoryCoreApi *api,
+                                   MerlinBoard *board,
+                                   const EmuMachineConfig *mcfg,
+                                   const EthSlirpHostFwd *cli_fwds,
+                                   size_t num_cli_fwds,
+                                   MainEthBackends *eb,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    if (!api || !board || !mcfg || !eb) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "network runtime unavailable");
+        }
+        return false;
+    }
+
+    api->eth_82586_close(&board->eth);
+    main_eth_close_all(eb);
+
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+
+    const uint8_t *guest_mac = main_eth_guest_mac(&board->eth);
+
+    if (mcfg->net_mode == ETH_BACKEND_TAP && mcfg->net_ifname[0] != '\0') {
+#ifdef _WIN32
+        EthTapWin *tw = eth_tap_win_open(mcfg->net_ifname, err_buf, err_cap);
+        if (!tw) {
+            return false;
+        }
+        eb->tap_win = tw;
+        EthHostCallbacks cb;
+        eth_tap_win_callbacks(tw, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_win_summary(tw));
+#else
+        EthTapBackend *tap = eth_tap_linux_open_tap(mcfg->net_ifname, err_buf, err_cap);
+        if (!tap) {
+            return false;
+        }
+        eb->tap = tap;
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(tap, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(tap));
+#endif
+    } else if (mcfg->net_mode == ETH_BACKEND_PACKET && mcfg->net_ifname[0] != '\0') {
+        EthTapBackend *tap = eth_tap_linux_open_packet(mcfg->net_ifname, err_buf, err_cap);
+        if (!tap) {
+            return false;
+        }
+        eb->tap = tap;
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(tap, &cb);
+        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(tap));
+    } else if (mcfg->net_mode == ETH_BACKEND_PCAP && mcfg->net_ifname[0] != '\0') {
+        EthPcap *pc = eth_pcap_open(mcfg->net_ifname, guest_mac, err_buf, err_cap);
+        if (!pc) {
+            return false;
+        }
+        eb->pcap = pc;
+        EthHostCallbacks cb;
+        eth_pcap_callbacks(pc, &cb);
+        char label[64];
+        snprintf(label, sizeof(label), "pcap:%.54s", mcfg->net_ifname);
+        api->eth_82586_set_callbacks(&board->eth, &cb, label);
+    } else if (mcfg->net_mode == ETH_BACKEND_CHAOS) {
+        const char *addr = (mcfg->net_chaos_addr[0] != '\0') ? mcfg->net_chaos_addr : "127.0.0.1:42042";
+        EthChaosUdp *ch = eth_chaos_udp_open(addr, guest_mac, err_buf, err_cap);
+        if (!ch) {
+            return false;
+        }
+        eb->chaos = ch;
+        EthHostCallbacks cb;
+        eth_chaos_udp_callbacks(ch, &cb);
+        char label[64];
+        snprintf(label, sizeof(label), "chaos:%.54s", addr);
+        api->eth_82586_set_callbacks(&board->eth, &cb, label);
+    } else if (mcfg->net_mode == ETH_BACKEND_USER) {
+        EthSlirpHostFwd merged_fwds[EMU_MACHINE_MAX_HOSTFWDS + MAX_CLI_ETH_HOSTFWDS];
+        size_t num_merged_fwds = 0U;
+        for (size_t i = 0U; i < mcfg->num_hostfwds && i < EMU_MACHINE_MAX_HOSTFWDS; i++) {
+            if (!eth_slirp_parse_hostfwd(mcfg->hostfwds[i], &merged_fwds[num_merged_fwds])) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "invalid hostfwd '%.96s'", mcfg->hostfwds[i]);
+                }
+                return false;
+            }
+            num_merged_fwds++;
+        }
+        for (size_t i = 0U; i < num_cli_fwds && i < MAX_CLI_ETH_HOSTFWDS; i++) {
+            merged_fwds[num_merged_fwds++] = cli_fwds[i];
+        }
+
+        EthSlirpConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.net_cidr = (mcfg->net_cidr[0] != '\0') ? mcfg->net_cidr : NULL;
+        scfg.hostfwds = (num_merged_fwds > 0U) ? merged_fwds : NULL;
+        scfg.num_hostfwds = num_merged_fwds;
+
+        EthSlirpBackend *sl = eth_slirp_create(&scfg, err_buf, err_cap);
+        if (!sl) {
+            return false;
+        }
+        eb->slirp = sl;
+
+        if (mcfg->net_chaos_addr[0] != '\0') {
+            EthChaosUdp *ch = eth_chaos_udp_open(mcfg->net_chaos_addr, guest_mac, err_buf, err_cap);
+            if (!ch) {
+                main_eth_close_all(eb);
+                return false;
+            }
+            eb->chaos = ch;
+
+            EthHostCallbacks slirp_cb;
+            EthHostCallbacks chaos_cb;
+            eth_slirp_fill_callbacks(sl, &slirp_cb);
+            eth_chaos_udp_callbacks(ch, &chaos_cb);
+
+            EthMux *mux = eth_mux_create(&slirp_cb, NULL, &chaos_cb, main_eth_chaos_has_rx_cb);
+            if (!mux) {
+                main_eth_close_all(eb);
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "failed to allocate Ethernet multiplexer");
+                }
+                return false;
+            }
+            eb->mux = mux;
+
+            EthHostCallbacks mux_cb;
+            eth_mux_callbacks(mux, &mux_cb);
+            char label[64];
+            snprintf(label, sizeof(label), "user+chaos:%.48s", mcfg->net_chaos_addr);
+            api->eth_82586_set_callbacks(&board->eth, &mux_cb, label);
+        } else {
+            EthHostCallbacks cb;
+            eth_slirp_fill_callbacks(sl, &cb);
+            api->eth_82586_set_callbacks(&board->eth, &cb, eth_slirp_summary(sl));
+        }
+    }
+
+    return true;
+}
+
+static void print_eth_ifs_list(void) {
+    EthIfInfo ifs[64];
+    char err[256];
+
+    memset(err, 0, sizeof(err));
+    size_t n_pcap = eth_pcap_list_interfaces(ifs, 64U, err, sizeof(err));
+    printf("PCAP interfaces (%zu):\n", n_pcap);
+    if (n_pcap == 0U && err[0] != '\0') {
+        printf("  (unavailable: %s)\n", err);
+    }
+    for (size_t i = 0U; i < n_pcap; i++) {
+        printf("  %-24s %s%s\n",
+               ifs[i].name,
+               ifs[i].description[0] ? ifs[i].description : "",
+               ifs[i].is_loopback ? " [loopback]" : "");
+    }
+
+#ifdef _WIN32
+    memset(err, 0, sizeof(err));
+    size_t n_tap = eth_tap_win_list_adapters(ifs, 64U, err, sizeof(err));
+    printf("Windows TAP-Windows6 adapters (%zu):\n", n_tap);
+    if (n_tap == 0U && err[0] != '\0') {
+        printf("  (unavailable: %s)\n", err);
+    }
+    for (size_t i = 0U; i < n_tap; i++) {
+        printf("  %-24s %s\n",
+               ifs[i].name,
+               ifs[i].description[0] ? ifs[i].description : "");
+    }
+#endif
+}
+
 typedef struct EmuRuntime {
     EmuCliConfig         *cfg;
     EmuMachineConfig     *mcfg;
     EmuScriptCtx         *script_ctx;
     Xl1200SerialHost     *serial_host;
-    EthTapBackend       **eth_tap_ptr;
+    MainEthBackends      *eth_backends;
     IvoryCpu             *cpu;
     IvoryMem             *mem;
     MerlinBoard          *board;
@@ -2731,8 +3008,7 @@ static void *emu_thread_main(void *arg) {
         if (board->pv_idle_yield_us > 0U) {
             uint32_t req_us = board->pv_idle_yield_us;
             board->pv_idle_yield_us = 0U;
-            bool tap_rx_ready = (rt->eth_tap_ptr != NULL &&
-                                 eth_tap_linux_has_rx(*rt->eth_tap_ptr));
+            bool tap_rx_ready = main_eth_has_rx(rt->eth_backends);
             if (dbg->realtime_clock && dbg->idle_yield_enabled &&
                 !ft_lle_active &&
                 !cpu->halted && !dbg->paused &&
@@ -2799,7 +3075,7 @@ static void *emu_thread_main(void *arg) {
             board->run_light_seen_active &&
             cpu_in_tight_loop &&
             (board->irq_active_cached == 0U) &&
-            (rt->eth_tap_ptr == NULL || !eth_tap_linux_has_rx(*rt->eth_tap_ptr)) &&
+            !main_eth_has_rx(rt->eth_backends) &&
             (board->mmio_activity_count == prev_mmio) &&
             (board->scsi.activity_count == prev_scsi) &&
             (board->eth.tx_packets == prev_tx) &&
@@ -3005,8 +3281,7 @@ typedef struct MainUiCtx {
     MerlinBoard          *board;
     DebugCtlServer       *dbg;
     MainInputCtx         *input_ctx;
-    EthSlirpBackend     **eth_slirp;
-    EthTapBackend       **eth_tap;
+    MainEthBackends      *eth_backends;
     PvRpcHost           **pv_rpc_host;
     MainPvHostCtx        *pv_host_ctx;
     bool                 *sdl_opened_ptr;
@@ -3142,75 +3417,18 @@ static bool ui_cb_apply_identity_and_nvram(void *ctx, char *err_buf, size_t err_
 
 static bool ui_cb_reconfigure_net(void *ctx, char *err_buf, size_t err_cap) {
     MainUiCtx *uctx = (MainUiCtx *)ctx;
-    if (!uctx || !uctx->core_loader || !uctx->core_loader->api || !uctx->board || !uctx->mcfg) {
+    if (!uctx || !uctx->core_loader || !uctx->core_loader->api ||
+        !uctx->board || !uctx->mcfg || !uctx->eth_backends) {
         ui_set_err(err_buf, err_cap, "core or machine config unavailable");
         return false;
     }
     ui_cb_lock_state(uctx);
-    const IvoryCoreApi *api = uctx->core_loader->api;
-    const EmuMachineConfig *mcfg = uctx->mcfg;
-
-    api->eth_82586_close(&uctx->board->eth);
-    if (uctx->eth_slirp && *uctx->eth_slirp) {
-        eth_slirp_destroy(*uctx->eth_slirp);
-        *uctx->eth_slirp = NULL;
-    }
-    if (uctx->eth_tap && *uctx->eth_tap) {
-        eth_tap_linux_close(*uctx->eth_tap);
-        *uctx->eth_tap = NULL;
-    }
-
-    bool ok = true;
-    if (mcfg->net_mode == ETH_BACKEND_TAP && mcfg->net_ifname[0] != '\0') {
-        EthTapBackend *tap = eth_tap_linux_open_tap(mcfg->net_ifname, err_buf, err_cap);
-        if (!tap) {
-            ok = false;
-        } else {
-            if (uctx->eth_tap) {
-                *uctx->eth_tap = tap;
-            }
-            EthHostCallbacks cb;
-            eth_tap_linux_fill_callbacks(tap, &cb);
-            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_tap_linux_summary(tap));
-        }
-    } else if (mcfg->net_mode == ETH_BACKEND_PACKET && mcfg->net_ifname[0] != '\0') {
-        EthTapBackend *tap = eth_tap_linux_open_packet(mcfg->net_ifname, err_buf, err_cap);
-        if (!tap) {
-            ok = false;
-        } else {
-            if (uctx->eth_tap) {
-                *uctx->eth_tap = tap;
-            }
-            EthHostCallbacks cb;
-            eth_tap_linux_fill_callbacks(tap, &cb);
-            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_tap_linux_summary(tap));
-        }
-    } else if (mcfg->net_mode == ETH_BACKEND_USER) {
-        EthSlirpHostFwd fwds[EMU_MACHINE_MAX_HOSTFWDS];
-        size_t nfwds = 0U;
-        for (size_t i = 0U; i < mcfg->num_hostfwds && i < EMU_MACHINE_MAX_HOSTFWDS; i++) {
-            if (eth_slirp_parse_hostfwd(mcfg->hostfwds[i], &fwds[nfwds])) {
-                nfwds++;
-            }
-        }
-        EthSlirpConfig scfg;
-        memset(&scfg, 0, sizeof(scfg));
-        scfg.net_cidr = (mcfg->net_cidr[0] != '\0') ? mcfg->net_cidr : NULL;
-        scfg.hostfwds = (nfwds > 0U) ? fwds : NULL;
-        scfg.num_hostfwds = nfwds;
-
-        EthSlirpBackend *sl = eth_slirp_create(&scfg, err_buf, err_cap);
-        if (!sl) {
-            ok = false;
-        } else {
-            if (uctx->eth_slirp) {
-                *uctx->eth_slirp = sl;
-            }
-            EthHostCallbacks cb;
-            eth_slirp_fill_callbacks(sl, &cb);
-            api->eth_82586_set_callbacks(&uctx->board->eth, &cb, eth_slirp_summary(sl));
-        }
-    }
+    bool ok = main_eth_open_from_cfg(uctx->core_loader->api,
+                                     uctx->board,
+                                     uctx->mcfg,
+                                     NULL, 0U,
+                                     uctx->eth_backends,
+                                     err_buf, err_cap);
     ui_cb_unlock_state(uctx);
     return ok;
 }
@@ -3890,11 +4108,23 @@ static void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const Emu
     if (cli->eth_tap_ifname) {
         mcfg->net_mode = ETH_BACKEND_TAP;
         snprintf(mcfg->net_ifname, sizeof(mcfg->net_ifname), "%s", cli->eth_tap_ifname);
+        mcfg->net_chaos_addr[0] = '\0';
     } else if (cli->eth_veth_ifname) {
         mcfg->net_mode = ETH_BACKEND_PACKET;
         snprintf(mcfg->net_ifname, sizeof(mcfg->net_ifname), "%s", cli->eth_veth_ifname);
+        mcfg->net_chaos_addr[0] = '\0';
+    } else if (cli->eth_pcap_ifname) {
+        mcfg->net_mode = ETH_BACKEND_PCAP;
+        snprintf(mcfg->net_ifname, sizeof(mcfg->net_ifname), "%s", cli->eth_pcap_ifname);
+        mcfg->net_chaos_addr[0] = '\0';
     } else if (cli->eth_user) {
         mcfg->net_mode = ETH_BACKEND_USER;
+        if (cli->eth_chaos_addr) {
+            snprintf(mcfg->net_chaos_addr, sizeof(mcfg->net_chaos_addr), "%s", cli->eth_chaos_addr);
+        }
+    } else if (cli->eth_chaos_addr) {
+        mcfg->net_mode = ETH_BACKEND_CHAOS;
+        snprintf(mcfg->net_chaos_addr, sizeof(mcfg->net_chaos_addr), "%s", cli->eth_chaos_addr);
     }
     if (cli->eth_net_cidr) {
         snprintf(mcfg->net_cidr, sizeof(mcfg->net_cidr), "%s", cli->eth_net_cidr);
@@ -4096,6 +4326,10 @@ int main(int argc, char **argv) {
         print_keymaps_list();
         return 0;
     }
+    if (cfg.eth_list_ifs) {
+        print_eth_ifs_list();
+        return 0;
+    }
 
     EmuMachineConfig mcfg;
     emu_machine_config_init_defaults(&mcfg);
@@ -4121,8 +4355,8 @@ int main(int argc, char **argv) {
     bool cpu_mlocked = false;
     bool mem_mlocked = false;
     bool board_mlocked = false;
-    EthSlirpBackend *eth_slirp = NULL;
-    EthTapBackend *eth_tap = NULL;
+    MainEthBackends eth_backends;
+    memset(&eth_backends, 0, sizeof(eth_backends));
     PvRpcHost *pv_rpc_host = NULL;
     EmuScriptCtx *script_ctx = NULL;
     UiWorkbench *ui_wb = NULL;
@@ -4426,65 +4660,17 @@ int main(int argc, char **argv) {
         board->console.status_bar_enabled = false;
     }
 
-    if (mcfg.net_mode == ETH_BACKEND_TAP && mcfg.net_ifname[0] != '\0') {
-        char tap_err[256];
-        memset(tap_err, 0, sizeof(tap_err));
-        eth_tap = eth_tap_linux_open_tap(mcfg.net_ifname, tap_err, sizeof(tap_err));
-        if (!eth_tap) {
-            fprintf(stderr, "error: failed to open Ethernet TAP '%s' (%s)\n",
-                    mcfg.net_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
+    if (mcfg.net_mode != ETH_BACKEND_NONE) {
+        char net_err[256];
+        memset(net_err, 0, sizeof(net_err));
+        if (!main_eth_open_from_cfg(api, board, &mcfg,
+                                    cfg.eth_hostfwds, cfg.num_eth_hostfwds,
+                                    &eth_backends, net_err, sizeof(net_err))) {
+            fprintf(stderr, "error: failed to initialize Ethernet backend (%s)\n",
+                    net_err[0] != '\0' ? net_err : "unknown error");
             exit_code = 1;
             goto cleanup;
         }
-        EthHostCallbacks cb;
-        eth_tap_linux_fill_callbacks(eth_tap, &cb);
-        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
-    } else if (mcfg.net_mode == ETH_BACKEND_PACKET && mcfg.net_ifname[0] != '\0') {
-        char tap_err[256];
-        memset(tap_err, 0, sizeof(tap_err));
-        eth_tap = eth_tap_linux_open_packet(mcfg.net_ifname, tap_err, sizeof(tap_err));
-        if (!eth_tap) {
-            fprintf(stderr, "error: failed to open Ethernet AF_PACKET '%s' (%s)\n",
-                    mcfg.net_ifname, tap_err[0] != '\0' ? tap_err : "unknown error");
-            exit_code = 1;
-            goto cleanup;
-        }
-        EthHostCallbacks cb;
-        eth_tap_linux_fill_callbacks(eth_tap, &cb);
-        api->eth_82586_set_callbacks(&board->eth, &cb, eth_tap_linux_summary(eth_tap));
-    } else if (mcfg.net_mode == ETH_BACKEND_USER) {
-        EthSlirpHostFwd merged_fwds[EMU_MACHINE_MAX_HOSTFWDS + MAX_CLI_ETH_HOSTFWDS];
-        size_t num_merged_fwds = 0U;
-        for (size_t i = 0U; i < mcfg.num_hostfwds && i < EMU_MACHINE_MAX_HOSTFWDS; i++) {
-            if (!eth_slirp_parse_hostfwd(mcfg.hostfwds[i], &merged_fwds[num_merged_fwds])) {
-                fprintf(stderr, "error: invalid :hostfwd '%s' in machine config\n", mcfg.hostfwds[i]);
-                exit_code = 1;
-                goto cleanup;
-            }
-            num_merged_fwds++;
-        }
-        for (size_t i = 0U; i < cfg.num_eth_hostfwds && i < MAX_CLI_ETH_HOSTFWDS; i++) {
-            merged_fwds[num_merged_fwds++] = cfg.eth_hostfwds[i];
-        }
-
-        EthSlirpConfig scfg;
-        memset(&scfg, 0, sizeof(scfg));
-        scfg.net_cidr = (mcfg.net_cidr[0] != '\0') ? mcfg.net_cidr : NULL;
-        scfg.hostfwds = (num_merged_fwds > 0U) ? merged_fwds : NULL;
-        scfg.num_hostfwds = num_merged_fwds;
-
-        char slirp_err[256];
-        memset(slirp_err, 0, sizeof(slirp_err));
-        eth_slirp = eth_slirp_create(&scfg, slirp_err, sizeof(slirp_err));
-        if (!eth_slirp) {
-            fprintf(stderr, "error: failed to initialize --eth-user (%s)\n",
-                    slirp_err[0] != '\0' ? slirp_err : "unknown error");
-            exit_code = 1;
-            goto cleanup;
-        }
-        EthHostCallbacks cb;
-        eth_slirp_fill_callbacks(eth_slirp, &cb);
-        api->eth_82586_set_callbacks(&board->eth, &cb, eth_slirp_summary(eth_slirp));
     }
 
     for (uint8_t tid = 0U; tid < (uint8_t)EMU_MACHINE_MAX_SCSI; tid++) {
@@ -4660,8 +4846,7 @@ int main(int argc, char **argv) {
     ui_ctx.board = board;
     ui_ctx.dbg = &dbg;
     ui_ctx.input_ctx = &input_ctx;
-    ui_ctx.eth_slirp = &eth_slirp;
-    ui_ctx.eth_tap = &eth_tap;
+    ui_ctx.eth_backends = &eth_backends;
     ui_ctx.pv_rpc_host = &pv_rpc_host;
     ui_ctx.pv_host_ctx = &pv_host_ctx;
     ui_ctx.sdl_opened_ptr = &sdl_opened;
@@ -5027,7 +5212,7 @@ int main(int argc, char **argv) {
             rt.mcfg = &mcfg;
             rt.script_ctx = script_ctx;
             rt.serial_host = &serial_host;
-            rt.eth_tap_ptr = &eth_tap;
+            rt.eth_backends = &eth_backends;
             rt.cpu = cpu;
             rt.mem = mem;
             rt.board = board;
@@ -5278,7 +5463,7 @@ int main(int argc, char **argv) {
                             }
                         }
                         serial_host_poll(&serial_host);
-                        if (eth_tap && eth_tap_linux_has_rx(eth_tap)) {
+                        if (main_eth_has_rx(&eth_backends)) {
                             emu_cond_broadcast(&rt.wake_cv);
                         }
                         if (script_ctx && (hooks != 0U || has_tasks)) {
@@ -5426,14 +5611,7 @@ cleanup:
             core_loader.api->ivory_mem_destroy(mem);
         }
     }
-    if (eth_slirp) {
-        eth_slirp_destroy(eth_slirp);
-        eth_slirp = NULL;
-    }
-    if (eth_tap) {
-        eth_tap_linux_close(eth_tap);
-        eth_tap = NULL;
-    }
+    main_eth_close_all(&eth_backends);
     if (core_ready) {
         ivory_core_loader_close(&core_loader);
     }

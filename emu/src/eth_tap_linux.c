@@ -120,7 +120,18 @@ EthTapBackend *eth_tap_linux_open_tap(const char *ifname, char *err_buf, size_t 
     int fd = open("/dev/net/tun", O_RDWR | O_NONBLOCK);
     if (fd < 0) {
         if (err_buf && err_cap > 0U) {
-            snprintf(err_buf, err_cap, "open(/dev/net/tun) failed: %s", strerror(errno));
+            if (errno == ENOENT) {
+                snprintf(err_buf, err_cap,
+                         "open(/dev/net/tun) failed: %s (ensure the 'tun' kernel module is loaded)",
+                         strerror(errno));
+            } else if (errno == EPERM || errno == EACCES) {
+                snprintf(err_buf, err_cap,
+                         "open(/dev/net/tun) failed: %s (check /dev/net/tun permissions or pre-create a persistent TAP: "
+                         "ip tuntap add dev %s mode tap user $USER && ip link set %s up)",
+                         strerror(errno), ifname, ifname);
+            } else {
+                snprintf(err_buf, err_cap, "open(/dev/net/tun) failed: %s", strerror(errno));
+            }
         }
         return NULL;
     }
@@ -132,7 +143,24 @@ EthTapBackend *eth_tap_linux_open_tap(const char *ifname, char *err_buf, size_t 
 
     if (ioctl(fd, TUNSETIFF, &ifr) < 0) {
         if (err_buf && err_cap > 0U) {
-            snprintf(err_buf, err_cap, "ioctl(TUNSETIFF, %s) failed: %s", ifname, strerror(errno));
+            if (errno == EPERM || errno == EACCES) {
+                snprintf(err_buf, err_cap,
+                         "TAP interface '%s' permission denied (%s); pre-create a user-owned persistent TAP with: "
+                         "ip tuntap add dev %s mode tap user $USER && ip link set %s up",
+                         ifname, strerror(errno), ifname, ifname);
+            } else if (errno == EBUSY) {
+                snprintf(err_buf, err_cap,
+                         "TAP interface '%s' is already in use (%s); close the other owner or create a separate TAP with: "
+                         "ip tuntap add dev %s mode tap user $USER && ip link set %s up",
+                         ifname, strerror(errno), ifname, ifname);
+            } else if (errno == ENOENT || errno == ENODEV) {
+                snprintf(err_buf, err_cap,
+                         "TAP interface '%s' not found (%s); create it with: "
+                         "ip tuntap add dev %s mode tap user $USER && ip link set %s up",
+                         ifname, strerror(errno), ifname, ifname);
+            } else {
+                snprintf(err_buf, err_cap, "ioctl(TUNSETIFF, %s) failed: %s", ifname, strerror(errno));
+            }
         }
         close(fd);
         return NULL;

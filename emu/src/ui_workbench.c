@@ -335,9 +335,13 @@ struct UiWorkbench {
     /* Network & Serial staging buffers */
     char            buf_net_cidr[64];
     char            buf_net_ifname[64];
+    char            buf_net_chaos[128];
     char            buf_hostfwd_new[128];
     char            buf_serial_a[256];
     char            buf_serial_b[256];
+    EthIfInfo       net_ifs[32];
+    size_t          net_if_count;
+    char            net_if_err[128];
     bool            net_serial_synced;
 
     /* Debug & Checkpoints staging buffers */
@@ -774,6 +778,8 @@ static void wb_sync_net_serial_from_cfg(UiWorkbench *wb) {
                  wb->host.cfg->net_cidr[0] ? wb->host.cfg->net_cidr : "10.0.2.0/24");
         snprintf(wb->buf_net_ifname, sizeof(wb->buf_net_ifname), "%s",
                  wb->host.cfg->net_ifname);
+        snprintf(wb->buf_net_chaos, sizeof(wb->buf_net_chaos), "%s",
+                 wb->host.cfg->net_chaos_addr);
         snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "%s",
                  wb->host.cfg->serial_a[0] ? wb->host.cfg->serial_a : "none");
         snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "%s",
@@ -3811,28 +3817,65 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, stat_line);
 
-            mu_layout_row(ctx, 4, (int[]){ 178, 126, 84, -1 }, rh_btn);
-            if (mu_button(ctx, cur_be == ETH_BACKEND_USER ? "[User NAT (slirp)]" : "User NAT (slirp)")) {
-                if (wb->host.cfg) {
-                    wb->host.cfg->net_mode = ETH_BACKEND_USER;
-                }
-            }
-            if (mu_button(ctx, cur_be == ETH_BACKEND_TAP ? "[Linux TAP]" : "Linux TAP")) {
-                if (wb->host.cfg) {
-                    wb->host.cfg->net_mode = ETH_BACKEND_TAP;
-                }
-            }
+            bool is_nat_only = (cur_be == ETH_BACKEND_USER && wb->buf_net_chaos[0] == '\0');
+            bool is_nat_chaos = (cur_be == ETH_BACKEND_USER && wb->buf_net_chaos[0] != '\0');
+            bool is_pcap_or_pkt = (cur_be == ETH_BACKEND_PCAP || cur_be == ETH_BACKEND_PACKET);
+
+            mu_layout_row(ctx, 3, (int[]){ 196, 196, -1 }, rh_btn);
             if (mu_button(ctx, cur_be == ETH_BACKEND_NONE ? "[Off]" : "Off")) {
                 if (wb->host.cfg) {
                     wb->host.cfg->net_mode = ETH_BACKEND_NONE;
                 }
             }
+            if (mu_button(ctx, is_nat_only ? "[User NAT]" : "User NAT")) {
+                wb->buf_net_chaos[0] = '\0';
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_USER;
+                    wb->host.cfg->net_chaos_addr[0] = '\0';
+                }
+            }
+            if (mu_button(ctx, is_nat_chaos ? "[NAT + Chaos]" : "NAT + Chaos")) {
+                if (wb->buf_net_chaos[0] == '\0') {
+                    snprintf(wb->buf_net_chaos, sizeof(wb->buf_net_chaos), "127.0.0.1:42042");
+                }
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_USER;
+                    snprintf(wb->host.cfg->net_chaos_addr, sizeof(wb->host.cfg->net_chaos_addr),
+                             "%s", wb->buf_net_chaos);
+                }
+            }
+
+            mu_layout_row(ctx, 3, (int[]){ 196, 196, -1 }, rh_btn);
+            if (mu_button(ctx, cur_be == ETH_BACKEND_CHAOS ? "[Chaosnet]" : "Chaosnet")) {
+                if (wb->buf_net_chaos[0] == '\0') {
+                    snprintf(wb->buf_net_chaos, sizeof(wb->buf_net_chaos), "127.0.0.1:42042");
+                }
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_CHAOS;
+                    snprintf(wb->host.cfg->net_chaos_addr, sizeof(wb->host.cfg->net_chaos_addr),
+                             "%s", wb->buf_net_chaos);
+                }
+            }
+            if (mu_button(ctx, cur_be == ETH_BACKEND_TAP ? "[TAP]" : "TAP")) {
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_TAP;
+                }
+            }
+            if (mu_button(ctx, is_pcap_or_pkt ? "[PCAP / veth]" : "PCAP / veth")) {
+                if (wb->host.cfg) {
+                    wb->host.cfg->net_mode = ETH_BACKEND_PCAP;
+                }
+            }
+
+            mu_layout_row(ctx, 2, (int[]){ 180, -1 }, rh_btn);
             if (mu_button(ctx, "Apply Net")) {
                 if (wb->host.cfg) {
                     snprintf(wb->host.cfg->net_cidr, sizeof(wb->host.cfg->net_cidr),
                              "%s", wb->buf_net_cidr);
                     snprintf(wb->host.cfg->net_ifname, sizeof(wb->host.cfg->net_ifname),
                              "%s", wb->buf_net_ifname);
+                    snprintf(wb->host.cfg->net_chaos_addr, sizeof(wb->host.cfg->net_chaos_addr),
+                             "%s", wb->buf_net_chaos);
                 }
                 char err[256] = "";
                 if (wb->host.reconfigure_net) {
@@ -3843,12 +3886,63 @@ static void ui_draw_net_serial(UiWorkbench *wb) {
                     }
                 }
             }
+            if (mu_button(ctx, "Refresh Interfaces")) {
+                wb->net_if_count = 0U;
+                wb->net_if_err[0] = '\0';
+                size_t n = eth_pcap_list_interfaces(wb->net_ifs, 32U,
+                                                    wb->net_if_err, sizeof(wb->net_if_err));
+                wb->net_if_count = n;
+#ifdef _WIN32
+                if (wb->net_if_count < 32U) {
+                    char terr[128] = "";
+                    size_t nt = eth_tap_win_list_adapters(wb->net_ifs + wb->net_if_count,
+                                                          32U - wb->net_if_count,
+                                                          terr, sizeof(terr));
+                    wb->net_if_count += nt;
+                    if (wb->net_if_count == 0U && wb->net_if_err[0] == '\0' && terr[0] != '\0') {
+                        snprintf(wb->net_if_err, sizeof(wb->net_if_err), "%.120s", terr);
+                    }
+                }
+#endif
+                if (wb->net_if_count == 0U && wb->net_if_err[0] == '\0') {
+                    snprintf(wb->net_if_err, sizeof(wb->net_if_err), "No interfaces discovered");
+                }
+            }
 
             mu_layout_row(ctx, 4, (int[]){ 112, 180, 108, -1 }, rh_inp);
             mu_label(ctx, "Subnet CIDR:");
             mu_textbox(ctx, wb->buf_net_cidr, (int)sizeof(wb->buf_net_cidr));
-            mu_label(ctx, "TAP Ifname:");
+            mu_label(ctx, "Interface:");
             mu_textbox(ctx, wb->buf_net_ifname, (int)sizeof(wb->buf_net_ifname));
+
+            mu_layout_row(ctx, 2, (int[]){ 210, -1 }, rh_inp);
+            mu_label(ctx, "Chaosnet CHUDP (host:port):");
+            mu_textbox(ctx, wb->buf_net_chaos, (int)sizeof(wb->buf_net_chaos));
+
+            if (wb->net_if_count > 0U) {
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                mu_label(ctx, "Discovered Interfaces (click to select):");
+                size_t show_n = (wb->net_if_count < 8U) ? wb->net_if_count : 8U;
+                for (size_t i = 0U; i < show_n; i++) {
+                    char btn_lbl[128];
+                    if (wb->net_ifs[i].description[0] != '\0') {
+                        snprintf(btn_lbl, sizeof(btn_lbl), "%.40s — %.64s",
+                                 wb->net_ifs[i].name, wb->net_ifs[i].description);
+                    } else {
+                        snprintf(btn_lbl, sizeof(btn_lbl), "%.96s", wb->net_ifs[i].name);
+                    }
+                    mu_push_id(ctx, &i, (int)sizeof(i));
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_btn);
+                    if (mu_button(ctx, btn_lbl)) {
+                        snprintf(wb->buf_net_ifname, sizeof(wb->buf_net_ifname),
+                                 "%.63s", wb->net_ifs[i].name);
+                    }
+                    mu_pop_id(ctx);
+                }
+            } else if (wb->net_if_err[0] != '\0') {
+                mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                mu_label(ctx, wb->net_if_err);
+            }
 
             if (wb->host.cfg) {
                 mu_layout_row(ctx, 3, (int[]){ 112, -92, -1 }, rh_inp);
