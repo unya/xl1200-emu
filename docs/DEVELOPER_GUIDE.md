@@ -56,7 +56,7 @@ graph TD
 - **CDR Codes (`<39:38>`)**: `0` (`CDR-NEXT`), `1` (`CDR-NIL` — list end / non-executable function trailer), `2` (`CDR-NORMAL`), `3` (`CDR-JUMP` — indirect CDR; in instruction streams, single Even-only halfword).
 - **Key DTP Tags (`<37:32>`)**: `0o00` `DTP-NULL`, `0o10` `DTP-FIXNUM`, `0o24` `DTP-NIL`, `0o25` `DTP-LIST`, `0o30` `DTP-SYMBOL`, `0o34` `DTP-COMPILED-FUNCTION`, `0o40` `DTP-PHYSICAL-ADDRESS`, `0o46` `DTP-EVEN-PC`, `0o47` `DTP-ODD-PC`, `0o50..=0o57` Fullword Call Starters, `0o60..=0o77` Packed Halfword Pairs.
 
-### 2.2 Authentic `"IFEP prom"` Container & 5-Byte Word Packing (`emu/src/loader.c`)
+### 2.2 Authentic `"IFEP prom"` Container & 5-Byte Word Packing (`emu/src/shell/loader.c`)
 Physical XL1200 Boot PROMs consist of two 64 KiB EPROM chips concatenated in order — **`115988` (low half)** followed by **`115989` (high half)** (= 128 KiB `rom.dump`) — forming a single sectioned **`IFEP prom`** container (not a flat raw word dump and **never** bus byte-swapped):
 
 - **30-byte Header**: Bytes `[0..9)` = ASCII `"IFEP prom"` + bytes `[9..13)` = little-endian `uint32_t` version number (e.g., `330` = `0x0000014A` for FEP 3.30, whose LSB `0x4A` is ASCII `'J'`, giving the `"IFEP promJ"` prefix; `328` → `'H'` for `IFEP-Kernel`; `325` → `'E'` for `Device-PROM`; `318` → `'>'` for FEP 3.20) + 17 trailing metadata/pad bytes `[13..30)`.
@@ -87,7 +87,7 @@ Tag < 0o50:       INLINE LITERAL PUSH   (pushes full 40-bit word to TOS, advance
   - `0x0047` (`IVORY_REV4_USTATE_MEMORY_DATA_ERROR`) → `CLOS:SLOT-UNBOUND` / unbound variable
   - `0x04C9` (`IVORY_REV4_TRAP_ON_EXIT_MICROSTATE`) → debugger step/exit trap
   - `0x011E` (`I_STAGE_ERROR`), `0x0613` (`TOO_MANY_ARGUMENTS`), `0x00B5` (`FRAME_OVERFLOW`), `0x07CD`/`0x07D7` (binding stack underflow/overflow).
-- **Weitek W3164/W3364 FPA (`emu/src/fpa_w3x64.c`)**: Handles IEEE-754 double-float arithmetic (`DoubleFloatOp`), exposing status/control registers (`SR0`, `SR2`, `SR3`, `SR11`) via coprocessor read/write.
+- **Weitek W3164/W3364 FPA (`emu/src/cpu/fpa_w3x64.c`)**: Handles IEEE-754 double-float arithmetic (`DoubleFloatOp`), exposing status/control registers (`SR0`, `SR2`, `SR3`, `SR11`) via coprocessor read/write.
 
 ---
 
@@ -95,7 +95,7 @@ Tag < 0o50:       INLINE LITERAL PUSH   (pushes full 40-bit word to TOS, advance
 
 ### 3.1 256-Word Paging, Zone 31 & `DTP-PHYSICAL-ADDRESS`
 - **Page & Disk Sector Size**: **256 words per page** = **1,280 bytes** (`256 × 5` bytes). Each SCSI disk sector stores exactly one 40-bit memory page.
-- **Address Translation**: Virtual addresses in Zones 1..30 translate via the Page Hash Table (PHT) using inlined grouped bit-run `ivory_pht_hash()` and an inlined 4-lane scalar `pht_probe_bucket()`, backed by a split I/D map cache (`ic_map_cache` + `code_map_epoch`) and a coherent `512×4` (2,048-page) `IvoryDcache` with selective `0016`/`0017` oldspace invalidation (`emu/src/mem.c`, `emu/src/cpu_decode.c`).
+- **Address Translation**: Virtual addresses in Zones 1..30 translate via the Page Hash Table (PHT) using inlined grouped bit-run `ivory_pht_hash()` and an inlined 4-lane scalar `pht_probe_bucket()`, backed by a split I/D map cache (`ic_map_cache` + `code_map_epoch`) and a coherent `512×4` (2,048-page) `IvoryDcache` with selective `0016`/`0017` oldspace invalidation (`emu/src/cpu/mem.c`, `emu/src/cpu/cpu_decode.c`).
 - **Zone 31 (`0xF8000000`–`0xFFFFFFFF`, VMA=PMA)**: Strips bits `<31:27>` to form a 27-bit physical address (`VMA & 0x07FFFFFF`, 128 MW window).
 - **`DTP-PHYSICAL-ADDRESS` (`0o40`)**: Direct physical bus access used by FEP and Genera drivers to reach Merlin-II peripherals at `0x08000000`–`0x8FF80000` and VRAM at `0x48000000`.
 
@@ -131,11 +131,11 @@ For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/
 
 ## 5. GUI, `s7` Scripting & Host Backends
 
-- **SDL3 Console & `microui` Workbench** (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`):
+- **SDL3 Console & `microui` Workbench** (`emu/src/ui/sdl_console.c`, `emu/src/ui/ui_workbench.c`):
   - Pure hardware capture framebuffer (`1084×840` overscan-trimmed or `1152×908` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
   - Window-space 28px `microui` top menu bar (`Machine`, `Media`, `Net & Serial`, `Actions`, `Debug`, `View`, right-side task spinner, `Stop REC`, `Bug Dump`, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
   - 6 floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers, Disks & SCSI), **Disk & Image Tools** (overlay commit/reset, FEPFS creator/inspector, automatic multi-volume MacIvory raw/APM/HFS converter), **Network & Serial** (`libslirp` / Linux TAP / `hostfwd`, Ch.A/Ch.B TCP/pipe/file), **Debug & Snapshots** (4-tab `Overview & Controls` / `Registers & State` / `Disassembly & Stack` / `Memory`, `.snap`, BP/WP, hot-reload), **Video Recording** (`.y4m`), and **`s7` Lisp REPL**.
-- **9 Switchable Keymap Profiles** (`emu/src/keymap.c`): See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md).
+- **9 Switchable Keymap Profiles** (`emu/src/ui/keymap.c`): See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md).
 - **Historical Coprocessor Life-Support Protocol**: Described for reference in [`docs/hardware-reference/06-ux1200s-embedded-life-support.md`](hardware-reference/06-ux1200s-embedded-life-support.md) (`embCommunicationArea` and its 7 virtual channels); not used by standalone XL1200 `emu/`.
 
 ---
