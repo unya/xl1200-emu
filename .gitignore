@@ -2,6 +2,8 @@
 emu/build/
 emu/build-*/
 emu/disks/
+emu/*.nvram
+emu/test.scm
 prom/build/
 /dist/
 /_site/
