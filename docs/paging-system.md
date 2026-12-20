@@ -1,6 +1,6 @@
 # Ivory Virtual Memory & Page Hash Table (PHT) Architecture
 
-This document summarizes the Symbolics Ivory virtual memory architecture, 32-bit VMA space, hardware Page Hash Table (PHT) layout, grouped bit-run BAR hash box, Map Cache, and emulator cache coherence (`emu/src/mem.c`, `emu/src/cpu_decode.c`, `emu/src/cpu_zen4_avx512.c`, `emu/include/ivory_hw.h`).
+This document summarizes the Symbolics Ivory virtual memory architecture, 32-bit VMA space, hardware Page Hash Table (PHT) layout, grouped bit-run BAR hash box, Map Cache, and emulator cache coherence (`emu/src/cpu/mem.c`, `emu/src/cpu/cpu_decode.c`, `emu/src/cpu_zen4_avx512.c`, `emu/include/ivory_hw.h`).
 
 For the full hardware reference including the 13-cycle memory matrix, ephemeral/dynamic GC barriers, and Merlin-II physical address decoding, see [Volume 3: Virtual Memory, Paging & GC](hardware-reference/03-virtual-memory-paging-and-gc.md).
 
@@ -100,6 +100,6 @@ Ivory includes a hardware virtual-to-physical Map Cache managed via internal reg
 - **`%REGISTER-MAP-CACHE-CONTROL`** (`#o026`): Global flush / enable control.
 - **`%REGISTER-COUNT-MAP-RELOADS`** (`#o1011`): Diagnostic reload counter incremented on Map Cache fills.
 
-### Emulator Coherence Invariants (`emu/src/mem.c`, `emu/src/cpu_decode.c`)
+### Emulator Coherence Invariants (`emu/src/cpu/mem.c`, `emu/src/cpu/cpu_decode.c`)
 1. **Translation Epoch (`mem->map_epoch`)**: Any Map Cache flush, entry invalidation, or entry load increments `mem->map_epoch`, immediately invalidating the CPU's 64-entry L0 decoded instruction-page cache.
 2. **Self-Modifying / Dynamically Loaded Code (`IvoryDcache`)**: The 256-page decoded instruction cache (`IvoryDcache`) is physically tagged by 24-bit PPN using a 1 KiB L1d-resident 2-way tag directory (`uint64_t ppn_pair[128]`). Every RAM write calls `ivory_mem_note_ram_write_pma()`, which updates the dirty-page bitmap and calls `ivory_dcache_invalidate_ppn()` in O(1) time so JIT/Lisp-compiled functions, world loads, and FEP overlays are always coherent without stale decoded slots.

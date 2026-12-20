@@ -25,7 +25,7 @@ Concatenating `115988` followed by `115989` yields the contiguous 128 KiB contai
 
 ## 2. Proven `IFEP prom` Sectioned Container Format
 
-As verified by [`emu/src/loader.c`](../emu/src/loader.c) and [`emu/tests/test_loader.c`](../emu/tests/test_loader.c), physical Boot PROM dumps are **not** flat memory images mapped directly at `0o777400100`. Instead, the concatenated EPROM bytes store a checksummed, sectioned **`IFEP prom`** container that the Stage-0 boot sequence unpacks into Zone 31 RAM (`VMA = PMA`, stripping bits `<31:27>`).
+As verified by [`emu/src/shell/loader.c`](../emu/src/shell/loader.c) and [`emu/tests/test_loader.c`](../emu/tests/test_loader.c), physical Boot PROM dumps are **not** flat memory images mapped directly at `0o777400100`. Instead, the concatenated EPROM bytes store a checksummed, sectioned **`IFEP prom`** container that the Stage-0 boot sequence unpacks into Zone 31 RAM (`VMA = PMA`, stripping bits `<31:27>`).
 
 ### 2.1 Binary Layout
 
@@ -69,7 +69,7 @@ Every 40-bit Ivory word inside an `IFEP prom` section is stored as 5 bytes in li
 
 ## 3. Verified `IFEP prom` Image Inventories
 
-All images below pass full section-checksum verification in [`emu/src/loader.c`](../emu/src/loader.c):
+All images below pass full section-checksum verification in [`emu/src/shell/loader.c`](../emu/src/shell/loader.c):
 
 | Image | Header (`"IFEP prom"` + `u32@9`) | Sections | Total Words | Load VMA Ranges (Zone 31) | Entry VMA |
 | :--- | :---: | :---: | :---: | :--- | :---: |
@@ -81,7 +81,7 @@ Because Zone 31 strips bits `<31:27>` (`pma = vma & 0x07FFFFFF`), FEP 3.30 unpac
 
 ---
 
-## 4. Emulator Boot PROM Loading (`emu/src/loader.c`)
+## 4. Emulator Boot PROM Loading (`emu/src/shell/loader.c`)
 
 `ifep_load_rom_files(lo_path, hi_path, &img)` supports both raw 2-chip EPROM dumps and pre-concatenated images:
 
@@ -103,7 +103,7 @@ Because Zone 31 strips bits `<31:27>` (`pma = vma & 0x07FFFFFF`), FEP 3.30 unpac
 
 ## 5. Wired Boot Communication Area & `*BOOT-SPY-PC*`
 
-Before transferring control to `0xF8007162`, Stage-0 initialization (`ivory_boot_comm_init_xl1200()` in [`emu/src/mem.c`](../emu/src/mem.c)) populates the 64-word wired Boot Communication Area at **VMA `0xFFFE0000..0xFFFE003F`** (PMA `0x07FE0000..0x07FE003F`):
+Before transferring control to `0xF8007162`, Stage-0 initialization (`ivory_boot_comm_init_xl1200()` in [`emu/src/cpu/mem.c`](../emu/src/cpu/mem.c)) populates the 64-word wired Boot Communication Area at **VMA `0xFFFE0000..0xFFFE003F`** (PMA `0x07FE0000..0x07FE003F`):
 
 | VMA | Offset | Symbol / Purpose | Value on Standalone XL1200 |
 | :---: | :---: | :--- | :--- |

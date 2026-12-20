@@ -45,7 +45,7 @@ Because Ivory words are 40 bits (5 bytes) wide, byte-oriented media (EPROMs, FEP
 ### 2.1 `"IFEP prom"` Sectioned Device PROM Container (XL1200 FEP 3.30)
 Physical XL1200 workstations use a **two-stage boot PROM**:
 1. **Stage-1 Boot ROM** (Cypress `CY7C291` PROMs mapped at `PMA 0x07FE0000`, reset entry `0x07FE0040`): owns the read-only `BOOT-COMMUNICATION-AREA`, copies Stage-2 Device PROM sections into wired Zone 31 RAM, saves the Device PROM version into `BOOT-DEVICE-PROM-VERSION`, initializes the boot stack, and jumps to the Device PROM entry point.
-2. **Stage-2 Device PROM** (**two 64 KiB EPROM chips**: **`115988` (low 64 KiB) ‖ `115989` (high 64 KiB)** = 128 KiB `rom.dump`): carries a structured **`"IFEP prom"` sectioned container** parsed by `emu/src/loader.c` and verified against `cp/fep-file-commands.lisp:1937-1945`:
+2. **Stage-2 Device PROM** (**two 64 KiB EPROM chips**: **`115988` (low 64 KiB) ‖ `115989` (high 64 KiB)** = 128 KiB `rom.dump`): carries a structured **`"IFEP prom"` sectioned container** parsed by `emu/src/shell/loader.c` and verified against `cp/fep-file-commands.lisp:1937-1945`:
    - **30-byte header**: 9-byte ASCII magic `"IFEP prom"` followed at byte offset `9` by a little-endian `uint32_t` version (`0x0000014A` = `330` for FEP 3.30, whose low byte `0x4A` is ASCII `'J'`), followed by four aligned metadata `uint32_t` words and 1 pad byte.
    - **Repeated load sections**:
      - `uint32_t vma_base` (little-endian destination VMA in Zone 31; FEP 3.30 loads **25,068 words** across `0xF8001088..0xF80071F2` and `0xF8001000..0xF8001082`)
@@ -181,7 +181,7 @@ For the full `#o000..#o652` external register and `#o1000..#o1077` scratchpad ca
 
 ## 5. Weitek W3164/W3364 Floating-Point Accelerator (FPA) Registers
 
-XL1200 attaches a **Weitek W3164 / W3364** IEEE-754 single/double floating-point coprocessor (advertised via `%REGISTER-FP-COPROCESSOR-PRESENT` `#o21 = 1` and implemented in `emu/src/fpa_w3x64.c`). Software accesses it via `COPROCESSOR-READ` (`#o156`) and `COPROCESSOR-WRITE` (`#o157`):
+XL1200 attaches a **Weitek W3164 / W3364** IEEE-754 single/double floating-point coprocessor (advertised via `%REGISTER-FP-COPROCESSOR-PRESENT` `#o21 = 1` and implemented in `emu/src/cpu/fpa_w3x64.c`). Software accesses it via `COPROCESSOR-READ` (`#o156`) and `COPROCESSOR-WRITE` (`#o157`):
 
 ### 5.1 Operand, Result & Reset Ports
 | Octal Reg | Direction | Semantics |

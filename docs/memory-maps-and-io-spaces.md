@@ -88,7 +88,7 @@ In coprocessor systems (MacIvory and Sun UX1200S), the host CPU is Big-Endian (M
 
 1. **Magic Identifier**: Host C code (`embed.h`) writes `EMB_IDENTIFIER = 'DBME'` (`[0x44, 0x42, 0x4D, 0x45]` in Big-Endian host RAM). Little-Endian Ivory reads this 32-bit word as `"EMBD"` (`0x44424D45`).
 2. **Bitfield Allocation Duality**: 68k MPW C / Sun Big-Endian C bitfields pack MSB-first, whereas Ivory's `ldb` byte specifiers address bits LSB-first (`<7:0>`). Portable host code on 64-bit (`LP64`) machines must use fixed-width `int32_t` / `uint32_t` fields and explicit masks/shifts.
-3. **32-Bit Word Byte Swapping**: Raw ASCII console buffers, network frames, and MacIvory FEPFS disk blocks transferred across a Big-Endian/Little-Endian boundary require 32-bit word byte swapping (`bswap32`, as implemented in [`emu/src/fep_convert.c`](../emu/src/fep_convert.c) for MacIvory→XL1200 FEPFS conversion).
+3. **32-Bit Word Byte Swapping**: Raw ASCII console buffers, network frames, and MacIvory FEPFS disk blocks transferred across a Big-Endian/Little-Endian boundary require 32-bit word byte swapping (`bswap32`, as implemented in [`emu/src/shell/fep_convert.c`](../emu/src/shell/fep_convert.c) for MacIvory→XL1200 FEPFS conversion).
 
 ---
 

@@ -1,6 +1,6 @@
 # Color Graphics Implementation Plan: VMEbus, Univision UDC-3400 & Symbolics FrameThrower
 
-> **Status: `[DONE]` (Milestones 3a–3b & 4a–4c) / Milestone 4d ASQ LLE `[PROPOSED]`** — Univision UDC-3400 (Milestones 3a & 3b), Symbolics FrameThrower (Milestones 4a–4c + `--color-primary` CCU Console), Dual/Multi-Head SDL3, and Static Disassembly (`07-vme-color-graphics.md`) are `[DONE]` on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`). Follow-on **Milestone 4d** (strict 4-board 56-bit ASQ LLE, Core ABI v6, `VFT0` v3, `IvoryCheckpoint` COW rewind, and Phase 2 opt-in TI `TMS34082` FPU) is proposed in [`docs/designs/framethrower-lle-design.md`](../designs/framethrower-lle-design.md). Live implementation: [`emu/include/ivory_framethrower.h`](../../emu/include/ivory_framethrower.h), [`emu/src/vme_univision.c`](../../emu/src/vme_univision.c), [`emu/src/vme_framethrower.c`](../../emu/src/vme_framethrower.c), [`emu/tests/test_vme_color.c`](../../emu/tests/test_vme_color.c), and [`emu/tests/test_vme_framethrower.c`](../../emu/tests/test_vme_framethrower.c). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing and [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md) for the complete FrameThrower hardware/protocol specification.
+> **Status: `[DONE]` (Milestones 3a–3b & 4a–4c) / Milestone 4d ASQ LLE `[PROPOSED]`** — Univision UDC-3400 (Milestones 3a & 3b), Symbolics FrameThrower (Milestones 4a–4c + `--color-primary` CCU Console), Dual/Multi-Head SDL3, and Static Disassembly (`07-vme-color-graphics.md`) are `[DONE]` on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`). Follow-on **Milestone 4d** (strict 4-board 56-bit ASQ LLE, Core ABI v6, `VFT0` v3, `IvoryCheckpoint` COW rewind, and Phase 2 opt-in TI `TMS34082` FPU) is proposed in [`docs/designs/framethrower-lle-design.md`](../designs/framethrower-lle-design.md). Live implementation: [`emu/include/ivory_framethrower.h`](../../emu/include/ivory_framethrower.h), [`emu/src/vme/vme_univision.c`](../../emu/src/vme/vme_univision.c), [`emu/src/ft/vme_framethrower.c`](../../emu/src/ft/vme_framethrower.c), [`emu/tests/test_vme_color.c`](../../emu/tests/test_vme_color.c), and [`emu/tests/test_vme_framethrower.c`](../../emu/tests/test_vme_framethrower.c). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing and [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md) for the complete FrameThrower hardware/protocol specification.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Reference Sources (local-only developer assets):** `genera-original/sys.sct/{i-sys,sys,l-sys,window,color,ifep,cp}/`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](../hardware-reference/04-merlin-ii-core-and-vmebus.md), [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](../hardware-reference/05-xl1200-workstation-peripherals.md), [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md)
@@ -15,10 +15,10 @@ Symbolics XL400 / XL1200 (Merlin-I / Merlin-II) workstations support two VMEbus 
 2. **Symbolics FrameThrower (Photon + AVP)** (Symbolics VMEbus boardset): Uses custom Symbolics graphics ASICs (**Photon** framebuffer/DP-ALU/ASQ/VDP + **AVP** video processor) driven by compiled Ivory binaries (`color/framethrower/*.ibin`) and a 1.87 MB proprietary microcode blob (`microload-74.ibin`), plus an IFEP boot-time sync profile (`ifep/i328-framethrower.sync.~1~`). On stock Genera 8.3 it is the **sole active primary Color Console** (`framethrower-ccu-console`) as well as a dual-head secondary display.
 
 ### Recommended Order of Implementation
-1. **`[DONE]` Prerequisite — Shared Merlin-II VMEbus & VIC068 Bridge**: Implemented via [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md) (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, `IVORY_CORE_ABI_VERSION = 5U`), shared cleanly with [`docs/genera-pv.md`](../genera-pv.md) using disjoint VME A32 slots.
+1. **`[DONE]` Prerequisite — Shared Merlin-II VMEbus & VIC068 Bridge**: Implemented via [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md) (`emu/src/vme/vme_bus.c`, `VmeDeviceOps` registry, `IVORY_CORE_ABI_VERSION = 5U`), shared cleanly with [`docs/genera-pv.md`](../genera-pv.md) using disjoint VME A32 slots.
 2. **`[DONE]` Phase 2 — Host SDL3 Secondary Display, `microui` UI, Snapshot & Debug Infrastructure**: Dual-head SDL3 color display, single-SLB mouse/keyboard routing, `color-dump`, and UI toggles.
-3. **`[DONE]` Phase 3 — Univision UDC-3400 (Milestones 3a & 3b)**: Complete 8-bit/24-bit/32-bit direct framebuffer, 3× Bt458 RAMDACs, overlays, full Intel 82786 GP command-list interpreter, and DP pan/zoom/wraparound in `emu/src/vme_univision.c`.
-4. **`[DONE]` Phase 4a–4c — FrameThrower (Photon + AVP) Bring-Up & 41-Opcode HLE**: Static disassembly of all 16 `.ibin` drivers + `i328-framethrower.sync.~1~` (`docs/hardware-reference/07-vme-color-graphics.md`) and C11 `emu/src/vme_framethrower.c` milestones 4a (`framethrower-ccu-console` + `--color-primary`), 4b (`remote-drawing-enabled = nil` + 5-opcode ASQ handshake + 10-word BIT scanout), and 4c (`*MAIN-QUEUE*` 41-opcode Command-Queue HLE) are implemented and verified against live Genera 8.3.
+3. **`[DONE]` Phase 3 — Univision UDC-3400 (Milestones 3a & 3b)**: Complete 8-bit/24-bit/32-bit direct framebuffer, 3× Bt458 RAMDACs, overlays, full Intel 82786 GP command-list interpreter, and DP pan/zoom/wraparound in `emu/src/vme/vme_univision.c`.
+4. **`[DONE]` Phase 4a–4c — FrameThrower (Photon + AVP) Bring-Up & 41-Opcode HLE**: Static disassembly of all 16 `.ibin` drivers + `i328-framethrower.sync.~1~` (`docs/hardware-reference/07-vme-color-graphics.md`) and C11 `emu/src/ft/vme_framethrower.c` milestones 4a (`framethrower-ccu-console` + `--color-primary`), 4b (`remote-drawing-enabled = nil` + 5-opcode ASQ handshake + 10-word BIT scanout), and 4c (`*MAIN-QUEUE*` 41-opcode Command-Queue HLE) are implemented and verified against live Genera 8.3.
 5. **`[PROPOSED]` Phase 4d — FrameThrower Strict 4-Board ASQ LLE & Optional TI `TMS34082` FPU**: Specified in [`docs/designs/framethrower-lle-design.md`](../designs/framethrower-lle-design.md) (Core ABI v6), preserving the 41-opcode HLE as `--framethrower-mode auto` default on unmodified stock microcode while adding full 56-bit per-board ASQ LLE (`--framethrower-mode lle`, all 289 opcodes + 248 diagnostics + custom microcode), `VFT0` v3 snapshots, `IvoryCheckpoint` COW rewind, and Phase 2 opt-in TI `TMS34082` FPU execution.
 
 ---
@@ -40,13 +40,13 @@ All changes must preserve the invariants in [`emu/AGENTS.md`](../../emu/AGENTS.m
 
 ## 3. Phase 1: Merlin-II VMEbus & VIC068 Bridge (Shared Foundation)
 
-> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000000..0x880002FF` + shuffled `0x98/0xA8/0xB8_000080` access with big-endian VME lane placement, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` at `0x8800022E`, and VME IRQ1–7 / `val == 8` IACK routing) is specified in [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower (`0x2000_0000` secondary / `0x0000_0000` CCU primary) register directly onto that shared bus alongside `IVPV` (`0xFE00_0000`) and `IVFB` (`0xF800_0000`).
+> **Extracted Specification**: The shared Merlin-II VMEbus & VIC068 bridge (`emu/src/vme/vme_bus.c`, `VmeDeviceOps` registry, polled `0x88000000..0x880002FF` + shuffled `0x98/0xA8/0xB8_000080` access with big-endian VME lane placement, direct `PMA >= 0xC0000000` window with all 4 shuffle modes, VIC068 `BESR.VME-BERR` `#x20` at `0x8800022E`, and VME IRQ1–7 / `val == 8` IACK routing) is specified in [`docs/plans/vme-bus-plan.md`](vme-bus-plan.md). Univision (`0x9000_0000`) and FrameThrower (`0x2000_0000` secondary / `0x0000_0000` CCU primary) register directly onto that shared bus alongside `IVPV` (`0xFE00_0000`) and `IVFB` (`0xF800_0000`).
 
 ---
 
 ## 4. Phase 2: Host SDL3 Multi-Screen, `microui` UI, CLI, Snapshot & Debug Support
 
-### 4.1 Display Architecture (`emu/src/sdl_console.c`, `emu/src/ui_workbench.c`, `emu/src/main.c`)
+### 4.1 Display Architecture (`emu/src/ui/sdl_console.c`, `emu/src/ui/ui_workbench.c`, `emu/src/shell/main.c`)
 - **Dual-head by default** when a color board is attached:
   - Window 1: Existing XL1200 monochrome B&W console (`1152×880` full or `1084×812` trimmed + `28 px` LED bezel + `28 px` `microui` top menu bar).
   - Window 2: **Color Monitor window** (dynamically resized from `VmeDisplayInfo`, e.g. `1280×1024` for Univision / FrameThrower Sony CADBuffer, `640×480` / `768×576` for NTSC/PAL), rendered via an `SDL_PIXELFORMAT_ARGB8888` streaming texture updated at 60 Hz when `dirty_seq` changes.
@@ -129,7 +129,7 @@ Opaque VME/color hooks exposed in [`emu/include/ivory_core_api.h`](../../emu/inc
 - `genera-original/sys.sct/color/genex/zoom.lisp.~166~`
 - `genera-original/sys.sct/i-sys/console.lisp` (lines 444–560, commented-out `univision-ccu-console` — dual-head only on stock Genera 8.3)
 
-### 5.1 New Module: `emu/src/vme_univision.c`
+### 5.1 New Module: `emu/src/vme/vme_univision.c`
 
 #### A. Memory Map & Per-Buffer Shuffle Modes (16 MB VME A32 Window, Default Base `0x90000000`)
 
@@ -167,7 +167,7 @@ Opaque VME/color hooks exposed in [`emu/include/ivory_core_api.h`](../../emu/inc
 #### C. Milestone 3b: Intel 82786 Graphics Processor (GP) Engine & Display Processor (DP) `[DONE]`
 Genera's `82786-mixin` (`univision-82786.lisp`) builds command lists in `+0x180000` (mapped at 82786 internal address `0x280000`, with main FB at `0x000000`, overlay 0 at `0x200000`, overlay 1 at `0x240000`) and kicks execution by writing `GOTO` (`%82786-opcode = 0x02`) + `LINK_L/H`.
 
-Implemented in `emu/src/vme_univision.c` (verified by `12/12` unit tests in `emu/tests/test_vme_color.c` on Linux and Windows/Wine):
+Implemented in `emu/src/vme/vme_univision.c` (verified by `12/12` unit tests in `emu/tests/test_vme_color.c` on Linux and Windows/Wine):
 - **BIU / GP / DP Register Space (`+0x200..+0x27F`)**: 128 B big-endian 16-bit register block covering BIU Control (`+0x204`, clearing unmasked non-`GPOLL` status bits after `GSTAT`), Refresh (`+0x206`), VRAM Control (`+0x208`), GP `GR0`/`LINK_L/H`/`GSTAT`/`PC_L/H`, and DP `LD RG`/`LD ALL` (42 words)/`DMP RG`/`DMP ALL` + Strip 0 Descriptor.
 - **Control & Registers** (guarded by a `262,144`-step cap): `NOOP` (`0x03`), `GOTO` (`0x02`), `CALL` (`0x0F`), `RETURN` (`0x17`), `GENERATE_INTERRUPT` (`0x0E`, raising `GINT` + `UNIVISION_STATUS_INT` + VME IRQ4/IACK when unmasked in `GIMR` and `INT_ENB` is set), `LOAD_REGISTER` (`0x34`), `DUMP_REGISTER` (`0x29`, C-step & D-step IDs), `ENTER_PICK`/`EXIT_PICK` (`0x44`/`0x45`), and `GECL=1` HALT (`GPOLL` `#o200`). Hardware cursor remains disabled (Genera sets cursor off in `*82786-sync-program*` `#x007f` and draws its software `TV:BLINKER` via XOR).
 - **State Setup**: `DEFINE_BITMAP` (`0x1A` — 1/2/4/8 bpp, `GIBMD` on invalid params), `DEFINE_CLIP_RECTANGLE` (`0x46` + `GBMOV`), `DEFINE_COLORS` (`0x3D`), `DEFINE_MASK_AND_BOOLEAN` (`0x41`, all 16 ROPs + pixel bitmask), `DEFINE_TEXTURE_OPAQUE`/`TRANSPARENT` (`0x06`/`0x07`), `DEFINE_CHAR_SET_WORD`/`BYTE_MODE` (`0x0A`/`0x0B`), `DEFINE_CHAR_ORIENTATION` (`0x4E`), `DEFINE_CHARACTER_SPACE` (`0x4D`), `MOVE` (`0x4F`), `RELATIVE_MOVE` (`0x52`).
@@ -196,7 +196,7 @@ FrameThrower shipped in **three initial milestones (4a–4c)** using native-C Co
 
 ### 6.2 Milestone 4a: Static Disassembly `[DONE]` & Direct Console Bring-Up (`framethrower-ccu-console`) `[DONE]`
 1. **`[DONE]` Reverse-engineer register map from Genera `.ibin`s**: Completed via `tools/ivasm/` `unbin` (`17/17` lossless round-trip verified across all 16 `.ibin` drivers + `ifep/i328-framethrower.sync.~1~`) and documented in [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md).
-2. **`[DONE]` Implement `emu/src/vme_framethrower.c`**:
+2. **`[DONE]` Implement `emu/src/ft/vme_framethrower.c`**:
    - Photon `ID-PROM` (`+0x00840000`, PN `0x00029B69`, checkwords `0xAA`/`0x55`/`0x00`/`0xFF`) + VME slot probe response.
    - `DISPLAY-MEMORY-MODE-0` (`+0x00840200` / `#o41001000`, `0x10B` = 1-bit `PLANE` mode, as used by `set-framethrower-parameters` in `i-sys/console.lisp:645-691`) and Segment-0 bitplane-0 VRAM, including `sys:bus-write` run-light visibility (`tv:who-line-run-light-loc`) during pre-Color `tv:single-bit-vme-direct-main-screen` boot.
    - `RAMDAC-CONTROL-0..3` (`+0x00840360..363` / `#o41001540..1543`, `PIXEL-READ-MASK = 1`, `CR5 = 0`, 2-entry BOW/brightness palette).
@@ -210,7 +210,7 @@ FrameThrower shipped in **three initial milestones (4a–4c)** using native-C Co
   - **10-word BIT `VIDEO-BLOCK` scanout** walking `*BIT-QUEUE*` (`0x1000..0x17FF`, headed by `*BIT-FRAME-POINTER*` at `0x403F`) to decode height, width, `ENCODE-MAP-MODE` (32/16/8/1-bit + alt/overlay maps), scanout base, and overlay offsets.
 
 ### 6.4 Milestone 4c: Command-Queue HLE Acceleration `[DONE]` & Milestone 4d: Strict 4-Board ASQ LLE `[PROPOSED]`
-- **Milestone 4c — Shipped 41-Opcode Command-Queue HLE (`[DONE]`)**: Verified against decoded ASQ microcode (`ivasm disasm-asq`, [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md) §8.4), `emu/src/vme_framethrower.c` accelerates the hot desktop subset at native C speed:
+- **Milestone 4c — Shipped 41-Opcode Command-Queue HLE (`[DONE]`)**: Verified against decoded ASQ microcode (`ivasm disasm-asq`, [`docs/hardware-reference/07-vme-color-graphics.md`](../hardware-reference/07-vme-color-graphics.md) §8.4), `emu/src/ft/vme_framethrower.c` accelerates the hot desktop subset at native C speed:
   - Accepts per-board microcode downloads into `MICROCODE-BANK-0/1` without faulting.
   - When Genera atomically (`SYS:WITHOUT-ABORTS`) overwrites `[QFP+0]` (locally or via global broadcast `+0x00700000`) with a 32-bit opcode followed by args and a trailing `*EXECUTE-WAIT` (`1`), executes the command natively in C on Photon VRAM and advances `*FRAME-POINTER*` (`0x403D`).
   - **41 hot opcodes implemented** (`1..20`, `251..267`, `275..278`, including authentic P3 `INTERBOARD-TEST*` opcodes `4..6` and 11-word `INTERBOARD-MOVE` opcode `14`), covering `photon-fb-mixin` accelerated drawing (`remote-drawing-enabled = t`) across both 1-board and 4-board systems. Retained as the default path for unmodified stock microcode under `--framethrower-mode auto`.
@@ -256,12 +256,12 @@ readelf -WS emu/build/obj/core/*.o | awk '$2==".data" || $2==".bss" { if ($6 != 
 | `emu/include/ivory_hw.h` | Done | Merlin-II VME/VIC068 register offsets, Univision & FrameThrower hardware constants |
 | `emu/include/ivory_emu.h` | Done | `VmeBus *vme` in `MerlinBoard` (using 1 `_reserved` slot), `VmeDisplayInfo` |
 | `emu/include/ivory_core_api.h` | Done | Bump `IVORY_CORE_ABI_VERSION` to `5U`, add VME attach & color scanout API |
-| `emu/src/vme_bus.c` | Done | Merlin-II VMEbus bridge (direct window, polled access, shuffle, VIC068 BERR/IRQ) |
-| `emu/src/vme_univision.c` | Done | Univision UDC-3400 (registers, 3× Bt458 RAMDACs, overlays, Intel 82786 GP + DP engine) |
-| `emu/src/vme_framethrower.c` | Done | Symbolics FrameThrower (1-board 8 MiB / 4-board 32 MiB Photon Rev 2, per-board RAMDACs/scratchpads/microcode, global broadcast, BIT scanout, 41-opcode HLE incl. P3 interboard ops, v2 snapshots) |
-| `emu/src/merlin.c`, `mem.c`, `console_hw.c`, `nvram_mk48t02.c` | Done | Route VIC068 polled registers and `PMA >= 0xC0000000` direct VME window to `vme_bus.c`; CCU SLB switchpack (`0x17`/`0x06`) & MK48T02 Bank 0 FEP options checksum (`0xFF`/`0xED`) |
-| `emu/src/sdl_console.c`, `ui_workbench.c`, `main.c`, `emu_script.c` | Done | Multi-head SDL3 color display window, `microui` color selector & `FT: Auto (4B/1B)` / `4 Boards` / `1 Board` toggle, `--color univision\|framethrower[:base][:1b\|:4b]`, `--framethrower-boards`, `--color-primary` CCU mode |
+| `emu/src/vme/vme_bus.c` | Done | Merlin-II VMEbus bridge (direct window, polled access, shuffle, VIC068 BERR/IRQ) |
+| `emu/src/vme/vme_univision.c` | Done | Univision UDC-3400 (registers, 3× Bt458 RAMDACs, overlays, Intel 82786 GP + DP engine) |
+| `emu/src/ft/vme_framethrower.c` | Done | Symbolics FrameThrower (1-board 8 MiB / 4-board 32 MiB Photon Rev 2, per-board RAMDACs/scratchpads/microcode, global broadcast, BIT scanout, 41-opcode HLE incl. P3 interboard ops, v2 snapshots) |
+| `emu/src/merlin/merlin.c`, `mem.c`, `console_hw.c`, `nvram_mk48t02.c` | Done | Route VIC068 polled registers and `PMA >= 0xC0000000` direct VME window to `vme_bus.c`; CCU SLB switchpack (`0x17`/`0x06`) & MK48T02 Bank 0 FEP options checksum (`0xFF`/`0xED`) |
+| `emu/src/ui/sdl_console.c`, `ui_workbench.c`, `main.c`, `emu_script.c` | Done | Multi-head SDL3 color display window, `microui` color selector & `FT: Auto (4B/1B)` / `4 Boards` / `1 Board` toggle, `--color univision\|framethrower[:base][:1b\|:4b]`, `--framethrower-boards`, `--color-primary` CCU mode |
 | `prom/src/fepfs-boot.lisp` | Done | Copy disk label word 55 (`labl-color-startup-dpn`) into `VMA-BOOT-COLOR-STARTUP-DPN` (`0xF8000F37`) with `(unit << 27)` for direct FrameThrower CCU boot |
-| `emu/src/debug_ctl.c`, `bug_report.c`, `snapshot.c` | Done | `color-dump`, live `hw`/`status`/`vme-list` color telemetry, `color-screen.ppm` in Bug Dumps, `VME0` snapshot chunks |
+| `emu/src/shell/debug_ctl.c`, `bug_report.c`, `snapshot.c` | Done | `color-dump`, live `hw`/`status`/`vme-list` color telemetry, `color-screen.ppm` in Bug Dumps, `VME0` snapshot chunks |
 | `emu/tests/test_vme_color.c`, `test_vme_framethrower.c` | Done | Unit tests for Univision 3a + 3b and FrameThrower 4a–4c |
 | `docs/hardware-reference/07-vme-color-graphics.md` | Done | Register & protocol reference for VMEbus, UDC-3400, and all 16 disassembled FrameThrower `.ibin`s + `.sync` |

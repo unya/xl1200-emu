@@ -1,6 +1,6 @@
 # Broader CPU/OS Portability, Acceleration Tiers & Release CI Plan
 
-> **Status: `[PARTIAL]` (Tier 2, Priority #2)** — **Completed baseline**: Linux x86-64 + self-contained Linux bundle (`nix build .#default .#linux-bundle`), Windows MinGW-w64 cross-builds on `nixos-26.11` (`pkgsCross.mingw-msvcrt-x86_64`, `nix build .#windows`) + Wine 11 (`22/22` unit suites including `test_diff_lockstep`), GitHub Actions **macOS CI** (`.github/workflows/macos-ci.yml`: Apple Silicon `arm64` + Intel `x86_64`, Clang, Mach-O `otool -L`/`nm -gU` hygiene checks, `SO_NOSIGPIPE` guard), and tag-triggered multi-platform **Release CI** (`.github/workflows/release.yml` + `.#boot-prom` + `scripts/stage-release-extras.sh` + `scripts/bundle-macos-dylibs.sh` producing unpack-and-run Linux `.tar.gz`/`.run`, Windows `.zip`, and macOS `arm64`/`x86_64` `.tar.gz` bundles). **Remaining planned work**: generic x86-64 fast assembly tier (`x64_asm`), ARM64 (`aarch64`) Linux CI & optional NEON/ASM loop, and Mach-O x86-64 assembly on Intel macOS. Builds on [`docs/plans/cpu-acceleration-plan.md`](cpu-acceleration-plan.md) and [`docs/emulator/core-and-acceleration.md`](../emulator/core-and-acceleration.md); see [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing.
+> **Status: `[PARTIAL]` (Tier 1, Priority #1)** — **Completed**: Linux x86-64/ARM64 builds + self-contained Linux bundle (`nix build .#default .#linux-bundle`), **ARMv8.0-A + NEON assembly** for both Ivory CPU (`cpu_arm64_neon.c`, `cpu_arm64_loop.S`) and FrameThrower (`ft_asq_arm64.S`, NEON DP kernels), Windows MinGW-w64 cross-builds on `nixos-26.11` (`nix build .#windows`) + Wine 11 (`27/27` unit suites), GitHub Actions **macOS CI** (`.github/workflows/macos-ci.yml`: Apple Silicon `arm64` + Intel `x86_64`), and tag-triggered multi-platform **Release CI** (`.github/workflows/release.yml`). **Remaining optional work**: pre-v3 baseline x86-64 assembly (`x64_asm`) and Intel `x86_64-darwin` Mach-O assembly. Builds on [`docs/plans/cpu-acceleration-plan.md`](cpu-acceleration-plan.md) and [`docs/emulator/core-and-acceleration.md`](../emulator/core-and-acceleration.md); see [`docs/ROADMAP.md`](../ROADMAP.md).
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Priority Ordering Inside This Plan:**
@@ -14,7 +14,7 @@
 
 Currently, `ISA_MODE=runtime` selects between:
 - **Tier 0 (`portable`)**: Pure C11/GNU C computed-goto engine (~65–73 MIPS on Zen 4; runs on every 64-bit little-endian CPU).
-- **Tier 1 / Tier 2 (`avx512_c` / `avx512`)**: Zen 4 AVX-512 page decoder/PHT + OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu_zen4_loop.S`, ~150 MIPS on AMD Zen 4).
+- **Tier 1 / Tier 2 (`avx512_c` / `avx512`)**: Zen 4 AVX-512 page decoder/PHT + OS-independent SysV/Win64 hot assembly loop (`emu/src/cpu/cpu_zen4_loop.S`, ~150 MIPS on AMD Zen 4).
 
 However, **most beta testers on Intel 12th–14th Gen (Alder/Raptor/Arrow Lake), AMD Zen 1–3, or laptops without AVX-512 fall straight back to Tier 0 (~65 MIPS)** even though `cpu_zen4_loop.S` itself uses **zero `ZMM` registers** inside its hot threaded loop (only baseline x86-64 GPRs + `BMI1/2` `rorx`/`bzhi`)!
 
@@ -39,7 +39,7 @@ flowchart LR
 ## 2. Phase 1 (Primary): Generic x86-64 Fast Assembly Tier & Linux/Windows Release CI
 
 ### 2.1 Generic x86-64 Threaded Assembly Tier (`TIER_X64_ASM`)
-- **Key Insight**: [`emu/src/cpu_zen4_loop.S`](../../emu/src/cpu_zen4_loop.S) already pins all hot Ivory CPU state in universal SysV + Win64 callee-saved GPRs (`%rbx`, `%rbp`, `%r12..%r15`) and uses zero `XMM`/`ZMM` registers! The *only* AVX-512/Zen-4-specific dependency is:
+- **Key Insight**: [`emu/src/cpu/cpu_zen4_loop.S`](../../emu/src/cpu/cpu_zen4_loop.S) already pins all hot Ivory CPU state in universal SysV + Win64 callee-saved GPRs (`%rbx`, `%rbp`, `%r12..%r15`) and uses zero `XMM`/`ZMM` registers! The *only* AVX-512/Zen-4-specific dependency is:
   1. `BMI2` instructions (`rorx`, `bzhi`, `shrx`) — easily gated or replaced with standard `shr`/`and` shifts in a baseline `x86-64-v2` / `x86-64` build variant (or shared `.S` macro `#ifdef IVORY_ASM_BMI2`), and
   2. Calling the scalar `ivory_decode_page_scalar()` / 15-op `ivory_pht_hash()` instead of `cpu_zen4_avx512.c` when `AVX512_VBMI` is absent.
 - **Expected Result**: **~120–140+ MIPS (~2× speedup over Tier 0)** on Intel Core 12th–14th gen, AMD Zen 1–3, and Intel macOS machines with ~30 lines of macro gating in `cpu_zen4_loop.S` (renamed/aliased cleanly or compiled twice with `-DIVORY_ASM_GENERIC_X64` into `cpu_x64_loop.o`), zero ABI changes, and zero new `.data`/`.bss`.
@@ -80,14 +80,14 @@ Apple Silicon (`arm64`) and Intel (`x86_64`) macOS builds, CI, and self-containe
 - **Shared-Library Hot Reload (`libivory_core.so`, `[DONE]`)**:
   - `emu/Makefile` builds a Mach-O shared library named **`libivory_core.so`** on Darwin (keeping `core_loader.c` uniform across Linux and macOS without renaming to `.dylib`), enforcing sole export `_ivory_core_get_api` and verifying via `otool -L` (zero SDL3/libslirp/glib linkage) and `nm -gU` in [`.github/workflows/macos-ci.yml`](../../.github/workflows/macos-ci.yml) and [`.github/workflows/release.yml`](../../.github/workflows/release.yml).
 - **Host Portability & CI (`[DONE]`)**:
-  - `emu_os.h` / `emu_io.h` / `emu_ipc.h`: native `clock_gettime(CLOCK_MONOTONIC)`, POSIX `pread`/`pwrite`/`AF_UNIX`, `SO_NOSIGPIPE` guard in `emu/src/emu_ipc.c` for Darwin sockets, and `#ifdef __linux__` stubs in `eth_tap_linux.c`.
+  - `emu_os.h` / `emu_io.h` / `emu_ipc.h`: native `clock_gettime(CLOCK_MONOTONIC)`, POSIX `pread`/`pwrite`/`AF_UNIX`, `SO_NOSIGPIPE` guard in `emu/src/shell/emu_ipc.c` for Darwin sockets, and `#ifdef __linux__` stubs in `eth_tap_linux.c`.
   - GitHub Actions runs on both `macos-15` (`arm64`) and `macos-15-intel` (`x86_64`) with Homebrew `sdl3` + `libslirp`, running all 22 unit test suites under `SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy`.
 - **Self-Contained Release Archives (`[DONE]`)**:
   - [`scripts/bundle-macos-dylibs.sh`](../../scripts/bundle-macos-dylibs.sh) copies all non-system dylibs (`SDL3`, `libslirp`, `glib`, etc.) into `lib/`, rewrites install names to `@rpath/<name>` with `@executable_path/lib` / `@loader_path` RPATHs, verifies zero `/opt/homebrew` or `/usr/local` references remain via `otool -L`, and ad-hoc signs every Mach-O binary (`codesign --force --sign -`).
   - [`scripts/stage-release-extras.sh`](../../scripts/stage-release-extras.sh) packages the clean-room Boot PROM, ready-to-run `xl1200.scm` (with `genera-autoinstall.scm` in the GUI Actions menu), scripts, `lisp/xl1200-emu/`, and `skills/xl1200-live-debug/SKILL.md` into `ivory-xl1200-<ver>-macos-{arm64,x86_64}.tar.gz`.
-  - Keymap note: macOS Command (`⌘`) / Option (`⌥`) ergonomics already have a dedicated `mac-ext` (`[MAC]`) profile in [`emu/src/keymap.c`](../../emu/src/keymap.c).
+  - Keymap note: macOS Command (`⌘`) / Option (`⌥`) ergonomics already have a dedicated `mac-ext` (`[MAC]`) profile in [`emu/src/ui/keymap.c`](../../emu/src/ui/keymap.c).
 - **Remaining Optional macOS Enhancements**:
-  - **x86-64 Mach-O Assembly**: On Intel `x86_64-darwin`, C symbols carry a leading underscore (`_ivory_cpu_run_zen4_asm`) and ELF `.type`/`.size`/`.note.GNU-stack` directives are unsupported — extend `emu/src/asm_abi.h` with `#ifdef __APPLE__` symbol prefix and Mach-O section macros so Tier 1B (`x64_asm`) runs natively on Intel Macs.
+  - **x86-64 Mach-O Assembly**: On Intel `x86_64-darwin`, C symbols carry a leading underscore (`_ivory_cpu_run_zen4_asm`) and ELF `.type`/`.size`/`.note.GNU-stack` directives are unsupported — extend `emu/src/cpu/asm_abi.h` with `#ifdef __APPLE__` symbol prefix and Mach-O section macros so Tier 1B (`x64_asm`) runs natively on Intel Macs.
   - **Optional `.app` Bundle / Notarization**: Wrap the existing self-contained archive in a signed macOS `.app` bundle or Homebrew tap if desired.
 
 ---
@@ -106,7 +106,7 @@ Apple Silicon (`arm64`) and Intel (`x86_64`) macOS builds, CI, and self-containe
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/src/cpu_zen4_loop.S`, `emu/src/asm_abi.h`, `emu/src/cpu_zen4_avx512.c` | Edit | Macro-gate BMI2 for generic `x64_asm` tier, extend `IVORY_ACCEL` runtime selection |
+| `emu/src/cpu/cpu_zen4_loop.S`, `emu/src/cpu/asm_abi.h`, `emu/src/cpu_zen4_avx512.c` | Edit | Macro-gate BMI2 for generic `x64_asm` tier, extend `IVORY_ACCEL` runtime selection |
 | `emu/Makefile`, `flake.nix` | Edit | Build `x64_asm` object, `aarch64` runtime detection; `.#boot-prom` & multi-arch `linux-bundle` already landed |
 | `.github/workflows/macos-ci.yml`, `.github/workflows/release.yml`, `scripts/stage-release-extras.sh`, `scripts/bundle-macos-dylibs.sh` | Done | Automated macOS `arm64`/`x86_64` CI and tag-triggered Linux/Windows/macOS release archive packaging |
-| `emu/src/cpu_arm64_loop.S`, `emu/src/cpu_arm64_neon.c` *(Phase 2b)* | New | Second-tier ARM64 threaded loop & NEON 256-word page decoder |
+| `emu/src/cpu/cpu_arm64_loop.S`, `emu/src/cpu/cpu_arm64_neon.c` *(Phase 2b)* | New | Second-tier ARM64 threaded loop & NEON 256-word page decoder |

@@ -20,7 +20,7 @@ Booting `ivory-xl1200` today requires user-supplied Symbolics Boot PROM dumps (`
    - Documenting the `0xF8001100` overlay window, Kernel Build UID matching, resident kernel service calling conventions, and command directory table, culminating in an open-source SDK macro kit and working custom `.flod` overlay that registers a new command at `FEP Command:`.
 
 > [!IMPORTANT]
-> **Compliance with Emulator Clean-Room & Anti-Cheating Rules**: `AGENTS.md` prohibits host-side synthetic bootloaders, fake string emitters, or guest-memory trampolines inside `emu/src/`. This Boot PROM is **100% genuine 40-bit Ivory guest firmware**, assembled into a standard checksummed `IFEP prom` container (`custom-rom.dump` + split `115988`/`115989` pair) and executed unmodified through `emu/src/loader.c`, cold Merlin-II reset, and real WD33C93A SCSI DMA registers. Authentic Symbolics `"IFEP prom"` (`v330`) regression tests remain independent and untouched.
+> **Compliance with Emulator Clean-Room & Anti-Cheating Rules**: `AGENTS.md` prohibits host-side synthetic bootloaders, fake string emitters, or guest-memory trampolines inside `emu/src/`. This Boot PROM is **100% genuine 40-bit Ivory guest firmware**, assembled into a standard checksummed `IFEP prom` container (`custom-rom.dump` + split `115988`/`115989` pair) and executed unmodified through `emu/src/shell/loader.c`, cold Merlin-II reset, and real WD33C93A SCSI DMA registers. Authentic Symbolics `"IFEP prom"` (`v330`) regression tests remain independent and untouched.
 
 ---
 
@@ -136,7 +136,7 @@ Once `ivasm disasm` supports `:ifep-fep` and `:ifep-flod` containers, Phase 2 pe
 
 | Gate | Command / Scenario | Verified Result |
 | :--- | :--- | :--- |
-| **Gate 1A — PROM Container Validity** | `make -C prom all inspect` | **PASS** — Assembles checksum-valid `prom/build/custom-rom.dump` (9,975 B, 1,985 words, v1.1) and split 64 KiB `115988-custom.bin`/`115989-custom.bin`, accepted by `emu/src/loader.c` with zero warnings. |
+| **Gate 1A — PROM Container Validity** | `make -C prom all inspect` | **PASS** — Assembles checksum-valid `prom/build/custom-rom.dump` (9,975 B, 1,985 words, v1.1) and split 64 KiB `115988-custom.bin`/`115989-custom.bin`, accepted by `emu/src/shell/loader.c` with zero warnings. |
 | **Gate 1B — SCSI Hard Disk Boot (`FEP7:`)** | `ivory-xl1200 --rom prom/build/115988-custom.bin --rom-hi prom/build/115989-custom.bin --disk <genera-fepfs.dsk>` | **PASS** — Boots cleanly through WD33C93A SCSI DMA into `FEP Command:`, `Show Version` prints `FEP version 328 (IFEP Kernel 328.23, IFEP Utilities 328.4) running in RAM`, Merlin-II Cache Control verified = `2`. |
 | **Gate 1C — ISO-9660 CD-ROM Boot (`CART11:`)** | `ivory-xl1200 --rom prom/build/custom-rom.dump --cdrom <genera-8.3.iso>` (no disk attached) | **PASS** — Probes Target 4, reads LBA 17 Boot Record (with LBA 16 PVD fallback), reblocks 2,048B → 1,280B across boundaries, verifies ones-complement checksum, and boots `I325_BOL.FEP;11` to `FEP Command:` with `[Default FEP11:>*.*.newest]` recognized. |
 | **Gate 2A — IFEP Internals Doc** | [`docs/fep-internals-and-overlays.md`](../fep-internals-and-overlays.md) | **PASS** — Complete clean-room reference of Boot PROM handoff, `.fep` container format, `.flod` overlay binary layout, Kernel UID check, `entry-rest-accepted` dispatch, and resident `FORMAT` ABI (zero Symbolics binaries committed). |

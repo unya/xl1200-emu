@@ -101,7 +101,7 @@ SCSI sequential tape targets (`--scsi-tape <id>:<path>[:ro|:rw]`) use standard l
 
 ## 5. Emulator Storage & Media Tooling (`emu/`)
 
-The C11 XL1200 emulator provides both a standalone CLI (`ivory-fep-convert` from [`emu/src/fep_convert.c`](../emu/src/fep_convert.c)) and an embedded library API ([`emu/include/ivory_fep_tools.h`](../emu/include/ivory_fep_tools.h)) integrated into the `microui` Storage Workbench, `s7` Scheme scripts, `debug_ctl`, and the helper CLI [`scripts/xl1200-disk.sh`](../scripts/xl1200-disk.sh):
+The C11 XL1200 emulator provides both a standalone CLI (`ivory-fep-convert` from [`emu/src/shell/fep_convert.c`](../emu/src/shell/fep_convert.c)) and an embedded library API ([`emu/include/ivory_fep_tools.h`](../emu/include/ivory_fep_tools.h)) integrated into the `microui` Storage Workbench, `s7` Scheme scripts, `debug_ctl`, and the helper CLI [`scripts/xl1200-disk.sh`](../scripts/xl1200-disk.sh):
 
 | Operation | Standalone CLI (`ivory-fep-convert`) | Helper Script (`scripts/xl1200-disk.sh`) |
 | :--- | :--- | :--- |

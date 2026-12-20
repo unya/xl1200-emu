@@ -1,16 +1,16 @@
 # XL1200 VME Paravirtual Board (`IVPV`) & Genera 8.3 Integration Plan
 
-> **Status: `[DONE]` (Waves 1B–3 + Decoupled `IVFB`)** — Implemented on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/plans/vme-bus-plan.md`](plans/vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`, coexisting cleanly with [`docs/plans/color-graphics-plan.md`](plans/color-graphics-plan.md)). Live implementation: [`emu/include/ivory_pv_host.h`](../emu/include/ivory_pv_host.h), [`emu/src/vme_ivpv.c`](../emu/src/vme_ivpv.c), [`emu/src/vme_ivfb.c`](../emu/src/vme_ivfb.c), [`emu/src/pv_rpc_host.c`](../emu/src/pv_rpc_host.c), [`emu/tests/test_vme_ivpv.c`](../emu/tests/test_vme_ivpv.c), and the Genera 8.3 `XL1200-EMU` system under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the C11 XL1200 emulator reference.
+> **Status: `[DONE]` (Waves 1B–3 + Decoupled `IVFB`)** — Implemented on the shared Merlin-II VMEbus & VIC068 bridge in [`docs/plans/vme-bus-plan.md`](plans/vme-bus-plan.md) (`IVORY_CORE_ABI_VERSION = 5U`, coexisting cleanly with [`docs/plans/color-graphics-plan.md`](plans/color-graphics-plan.md)). Live implementation: [`emu/include/ivory_pv_host.h`](../emu/include/ivory_pv_host.h), [`emu/src/vme/vme_ivpv.c`](../emu/src/vme/vme_ivpv.c), [`emu/src/vme/vme_ivfb.c`](../emu/src/vme/vme_ivfb.c), [`emu/src/shell/pv_rpc_host.c`](../emu/src/shell/pv_rpc_host.c), [`emu/tests/test_vme_ivpv.c`](../emu/tests/test_vme_ivpv.c), and the Genera 8.3 `XL1200-EMU` system under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/). See [`docs/ROADMAP.md`](ROADMAP.md) for overall sequencing and [`docs/emulator/README.md`](emulator/README.md) for the C11 XL1200 emulator reference.
 >
 > **Delivered Scope**:
 > - **Wave 1B (`[DONE]`)**: `IVPV` Idle Yield (`PV_REG_IDLE_YIELD` at VME A32 `0xFE00_0000`) with zero-inner-loop-cost `cpu.c` slice exit and bounded condvar host sleep in `main.c`.
 > - **Waves 2–3 (`[DONE]`)**: Uncaptured multi-head host mouse with VME ROAK IRQ4, bidirectional VMA-page RPC + **External RPC Sidecar Proxy** (`--pv-rpc-socket` / `:pv-rpc-socket`), path-jailed zero-copy `HOST:` DMA filesystem (`--pv-host-dir` / `:pv-host-dir`), host clipboard/wall-clock time, `debug_ctl` commands (`pv-status`, `rpc-ping`, `rpc-eval`), and Genera `XL1200-EMU` drivers (`lisp/xl1200-emu/`).
-> - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme_ivfb.c`, `0xF800_0000..0xFA00_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
+> - **Decoupled Card `IVFB` (`[DONE]`)**: Optional separate VME Linear Color Framebuffer card (`emu/src/vme/vme_ivfb.c`, `0xF800_0000..0xFA00_FFFF`, `screen_id = 1..4`, 8-bpp CLUT / 32-bpp BGRX + ARGB32 hardware cursor, `--vme-ivfb` / `:vme-ivfb`, multi-head SDL3 windows).
 
 **Scope:** C11 `ivory-xl1200` (`emu/`) + Genera 8.3 SCT System (`XL1200-EMU` under [`lisp/xl1200-emu/`](../lisp/xl1200-emu/); originally drafted as `emulator-pv` / `genera-pv/` in the design sections below)
 
 > [!NOTE]
-> **Implementation Notes (v0.9)**: In the shipped Core ABI v5 implementation, both `IVPV` (`emu/src/vme_ivpv.c`) and `IVFB` (`emu/src/vme_ivfb.c`) attach as heap-allocated `VmeDeviceOps` cards on `MerlinBoard::vme` rather than embedding `IvoryPvBoard` inline in `MerlinBoard`. Shipped CLI flags are `--vme-ivpv`, `--vme-ivfb[:1..4]`, `--pv-host-dir <dir>` (alias `--host-fs-root`), and `--pv-rpc-socket <spec>` (alias `--pv-rpc-listen`).
+> **Implementation Notes (v0.9)**: In the shipped Core ABI v5 implementation, both `IVPV` (`emu/src/vme/vme_ivpv.c`) and `IVFB` (`emu/src/vme/vme_ivfb.c`) attach as heap-allocated `VmeDeviceOps` cards on `MerlinBoard::vme` rather than embedding `IvoryPvBoard` inline in `MerlinBoard`. Shipped CLI flags are `--vme-ivpv`, `--vme-ivfb[:1..4]`, `--pv-host-dir <dir>` (alias `--host-fs-root`), and `--pv-rpc-socket <spec>` (alias `--pv-rpc-listen`).
 
 ---
 
@@ -63,10 +63,10 @@ We assign `IVPV` to **VME A32 base `#xFE000000`** and optional `IVFB` linear col
 | Color Head 3 VRAM | `0xF980_0000 .. 0xF9FF_FFFF` | `0xCE60_0000 .. 0xCE7F_FFFF` (2 MW = 8 MiB) | Decoupled `IVFB` Color Head 4 (`screen_id = 4`) |
 | `IVFB` Control & Cursor SRAM | `0xFA00_0000 .. 0xFA00_FFFF` | `0xCE80_0000 .. 0xCE80_3FFF` (16 KW = 64 KiB) | Decoupled `IVFB` control registers, CLUTs & 32×32 ARGB32 cursor SRAM |
 
-> **Routing Note:** [mem.c:613-622](../emu/src/mem.c#L613-L622) routes direct VME master addresses (`pma >= 0xC0000000U`, `MERLIN_VME_DIRECT_BASE_PMA`) directly to `vme_bus_direct_read` / `vme_bus_direct_write` (covering `IVPV` at `0xCF800000..0xCF8000FF` and `IVFB` VRAM/control at `0xCE000000..0xCE803FFF` in VME Window 3), while [mem.c:130-145](../emu/src/mem.c#L130-L145) (`is_merlin_mmio_pma`) routes polled VMEbus and VIC068 registers (`0x88000000..0x880002FF`) through `merlin_io_read` / `merlin_io_write`.
+> **Routing Note:** [mem.c:613-622](../emu/src/cpu/mem.c#L613-L622) routes direct VME master addresses (`pma >= 0xC0000000U`, `MERLIN_VME_DIRECT_BASE_PMA`) directly to `vme_bus_direct_read` / `vme_bus_direct_write` (covering `IVPV` at `0xCF800000..0xCF8000FF` and `IVFB` VRAM/control at `0xCE000000..0xCE803FFF` in VME Window 3), while [mem.c:130-145](../emu/src/cpu/mem.c#L130-L145) (`is_merlin_mmio_pma`) routes polled VMEbus and VIC068 registers (`0x88000000..0x880002FF`) through `merlin_io_read` / `merlin_io_write`.
 
 #### Dual Access Support (Direct Master + Polled VME) & VIC068 Interrupts
-In [vme_bus.c](../emu/src/vme_bus.c) and [vme_ivpv.c](../emu/src/vme_ivpv.c), `IVPV` MMIO reads and writes are wired to **both**:
+In [vme_bus.c](../emu/src/vme/vme_bus.c) and [vme_ivpv.c](../emu/src/vme/vme_ivpv.c), `IVPV` MMIO reads and writes are wired to **both**:
 1. **Direct VME Master Window (Window 3, `direct_am.addr = 3`)**: `pma` in `0xCF800000U .. 0xCF8000FFU` (`offset = pma - 0xCF800000U`) and `:shuffle :byte` alias `0xDF800000U .. 0xDF8000FFU` (`bswap32` on payload). Returns `IVORY_CDR_NEXT` + `DTP_FIXNUM` on reads.
 2. **Polled VME Cycles (`cli:bus-read` / `cli:bus-write`, `genera-original/sys.sct/i-sys/vme-bus.lisp` lines 186–318)**:
    - `#x88000140`: Latch VME Address Modifier + IA bit (`board->vme_am_reg`).
@@ -120,7 +120,7 @@ All values read by wired Lisp fit in positive 32-bit `DTP-FIXNUM`s (with bitfiel
 
 ### 3.1 Core C11 Data Structures ([ivory_hw.h](../emu/include/ivory_hw.h), [ivory_emu.h](../emu/include/ivory_emu.h))
 
-*(Historical draft note: the shipped Core ABI v5 implementation in `emu/include/ivory_pv_host.h` and `emu/src/vme_ivpv.c` heap-allocates `IvpvCard` behind `MerlinBoard::vme` and keeps only the inline `pv_idle_yield_us` hot-loop hint on `MerlinBoard`, leaving `MerlinBoard::_reserved[1047]` available.)*
+*(Historical draft note: the shipped Core ABI v5 implementation in `emu/include/ivory_pv_host.h` and `emu/src/vme/vme_ivpv.c` heap-allocates `IvpvCard` behind `MerlinBoard::vme` and keeps only the inline `pv_idle_yield_us` hot-loop hint on `MerlinBoard`, leaving `MerlinBoard::_reserved[1047]` available.)*
 
 Add constants in `emu/include/ivory_hw.h` and `IvoryPvBoard` (originally drafted inline inside `MerlinBoard` in `emu/include/ivory_emu.h`):
 
@@ -175,7 +175,7 @@ typedef struct IvoryPvBoard {
 /* Historical inline draft; shipped code heap-allocates IvpvCard via MerlinBoard::vme (leaving _reserved[1047]) */
 ```
 
-Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/ivory_core_api.h) & [core_api.c](../emu/src/core_api.c))—bumping `IVORY_CORE_ABI_VERSION`:
+Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/ivory_core_api.h) & [core_api.c](../emu/src/cpu/core_api.c))—bumping `IVORY_CORE_ABI_VERSION`:
 - `merlin_pv_set_callbacks(MerlinBoard *board, ...)`
 - `merlin_pv_push_mouse_abs(MerlinBoard *board, uint8_t screen_id, uint16_t x, uint16_t y, bool in_win, uint8_t buttons, int8_t wheel_delta)` (updates `mouse_xy`/`mouse_btn`, sets `PV_IRQ_MOUSE_MOVE` / `PV_IRQ_MOUSE_BTN` in `irq_status`, calls `merlin_refresh_irq_cache(board)`).
 - `merlin_pv_raise_irq(MerlinBoard *board, uint32_t irq_bits)` (used by host RPC thread to raise `PV_IRQ_RPC_RX`).
@@ -184,9 +184,9 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/iv
 
 ### 3.2 Real Guest Idle Trigger (Host + Genera)
 
-1. **Zero-Overhead Slice Exit in `libivory_core.so` ([cpu.c:1919-1934](../emu/src/cpu.c#L1919-L1934) & [cpu.c:3148-3154](../emu/src/cpu.c#L3148-L3154))**:
-   - In `cpu_run_threaded`, `OP_MEMORY_WRITE` is already routed to `&&L_exec_sys_sync` ([cpu.c:1789](../emu/src/cpu.c#L1789)), which calls `THREADED_FINISH_CALLOUT(..., /*force_reload_=*/true)` $\to$ `L_page_exit` (advancing `ip` and materializing `cpu->pc`) $\to$ `L_outer_reload`.
-   - At `L_outer_reload:` ([cpu.c:1931](../emu/src/cpu.c#L1931)) and at the top of the scalar `while (!cpu->halted)` loop ([cpu.c:3152](../emu/src/cpu.c#L3152)), check the inline `MerlinBoard::pv_idle_yield_us` field:
+1. **Zero-Overhead Slice Exit in `libivory_core.so` ([cpu.c:1919-1934](../emu/src/cpu/cpu.c#L1919-L1934) & [cpu.c:3148-3154](../emu/src/cpu/cpu.c#L3148-L3154))**:
+   - In `cpu_run_threaded`, `OP_MEMORY_WRITE` is already routed to `&&L_exec_sys_sync` ([cpu.c:1789](../emu/src/cpu/cpu.c#L1789)), which calls `THREADED_FINISH_CALLOUT(..., /*force_reload_=*/true)` $\to$ `L_page_exit` (advancing `ip` and materializing `cpu->pc`) $\to$ `L_outer_reload`.
+   - At `L_outer_reload:` ([cpu.c:1931](../emu/src/cpu/cpu.c#L1931)) and at the top of the scalar `while (!cpu->halted)` loop ([cpu.c:3152](../emu/src/cpu/cpu.c#L3152)), check the inline `MerlinBoard::pv_idle_yield_us` field:
      ```c
      if (IVORY_UNLIKELY(board != NULL && board->pv_idle_yield_us != 0U)) {
          FLUSH_TIMERS(); /* in cpu_run_threaded */
@@ -194,7 +194,7 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/iv
      }
      ```
    - **Hot-loop cost:** **0 instructions** added to `DISPATCH_NEXT_STRIDE()`.
-2. **Condvar Sleep in `emu_thread_main` ([main.c:2560-2611](../emu/src/main.c#L2560-L2611))**:
+2. **Condvar Sleep in `emu_thread_main` ([main.c:2560-2611](../emu/src/shell/main.c#L2560-L2611))**:
    - Immediately after `debug_ctl_run_budget(...)`, check `uint32_t guest_yield_us = rt->board->pv.idle_yield_us; rt->board->pv.idle_yield_us = 0U;`.
    - If `guest_yield_us > 0U && rt->dbg.idle_yield_enabled && !rt->core.api->merlin_irq_asserted(rt->board)`:
      - Compute `uint64_t next_timer_us = rt->core.api->merlin_us_until_next_timer_irq(rt->board);`
@@ -209,12 +209,12 @@ Export thin core helpers in `IvoryCoreApi` ([ivory_core_api.h](../emu/include/iv
 
 ### 3.3 Multi-Head Uncaptured Absolute Mouse (`screen_id = 0..15`)
 
-#### Host Side ([sdl_console.c](../emu/src/sdl_console.c))
+#### Host Side ([sdl_console.c](../emu/src/ui/sdl_console.c))
 - When `(board->pv.ctrl & (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN)) == (PV_CTRL_ENABLE | PV_CTRL_ABS_MOUSE_EN)`:
   1. Disable `SDL_SetWindowRelativeMouseMode` (never grab/trap the host cursor) and call `SDL_HideCursor()` while inside the active content rect (or keep OS cursor until first motion).
   2. On `SDL_EVENT_MOUSE_MOTION`, `SDL_EVENT_MOUSE_BUTTON_DOWN/UP`, and `SDL_EVENT_MOUSE_WHEEL`:
      - Map `event.windowID` $\to$ `screen_id` (`0` for the primary XL1200 B&W console window; `1..4` for secondary color head windows when Wave 4 is active).
-     - Transform window coordinates `(event.x, event.y)` through the window's letterboxed `win_rect` (accounting for `overscan_trim` margins in [sdl_console.c](../emu/src/sdl_console.c) so trimmed margins add the exact X/Y pixel offset of the visible VRAM sub-rect!).
+     - Transform window coordinates `(event.x, event.y)` through the window's letterboxed `win_rect` (accounting for `overscan_trim` margins in [sdl_console.c](../emu/src/ui/sdl_console.c) so trimmed margins add the exact X/Y pixel offset of the visible VRAM sub-rect!).
      - Clamp `(gx, gy)` to `[0..fb_width-1, 0..fb_height-1]` and call `core->api->merlin_pv_push_mouse_abs(board, screen_id, gx, gy, in_rect, buttons, wheel)` + `pthread_cond_signal(&rt->wake_cv)`.
   3. Suppress `console_hw_push_mouse` quadrature packets while `PV_CTRL_ABS_MOUSE_EN` is set, **preserving automatic fallback** to relative quadrature mouse whenever `PV_CTRL_ABS_MOUSE_EN` is `0` (FEP mode or unpatched worlds).
 
@@ -294,7 +294,7 @@ To allow external host programs (Python/Common Lisp/Rust/C tooling, IDE plugins,
 
 ### 3.5 Separate Optional VME Linear Color Card (`IVFB`, `screen_id = 1..4` — `[DONE]`)
 
-> **Decoupled Card Design (Implemented in `emu/src/vme_ivfb.c`)**: Linear color heads are implemented as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0xF800_0000..0xFA00_FFFF` (`PMA 0xCE00_0000..0xCE80_3FFF` in VME window 3, 32 MiB VRAM + 64 KiB control/cursor SRAM) on the shared [`docs/plans/vme-bus-plan.md`](plans/vme-bus-plan.md) bus and enabled via `--vme-ivfb[:1..4]` / `:vme-ivfb`. This keeps `IVPV` minimal while supporting 1–4 independent color heads alongside the B&W console.
+> **Decoupled Card Design (Implemented in `emu/src/vme/vme_ivfb.c`)**: Linear color heads are implemented as a **separate optional VME card (`VME_CARD_IVFB`)** registered at VME A32 `0xF800_0000..0xFA00_FFFF` (`PMA 0xCE00_0000..0xCE80_3FFF` in VME window 3, 32 MiB VRAM + 64 KiB control/cursor SRAM) on the shared [`docs/plans/vme-bus-plan.md`](plans/vme-bus-plan.md) bus and enabled via `--vme-ivfb[:1..4]` / `:vme-ivfb`. This keeps `IVPV` minimal while supporting 1–4 independent color heads alongside the B&W console.
 
 #### Capacity Analysis on Physical XL1200 Architecture
 - Physical XL1200 has a **7-slot VME chassis** (Slot 1 = Merlin-II Ivory CPU, Slot 2 = Merlin I/O, leaving **5 free VME slots**—1 for `IVPV` + up to **4 simultaneous Color Framebuffer Heads**).
@@ -390,14 +390,14 @@ flowchart TD
   - `emu/include/ivory_hw.h`
   - `emu/include/ivory_emu.h`
   - `emu/include/ivory_core_api.h`
-  - `emu/src/core_api.c`
-  - `emu/src/merlin.c`
-  - `emu/src/cpu.c`
+  - `emu/src/cpu/core_api.c`
+  - `emu/src/merlin/merlin.c`
+  - `emu/src/cpu/cpu.c`
   - `emu/tests/test_pv_board.c` + `emu/Makefile` (unit test target only)
 - **Deliverables**:
   - `IvoryPvBoard` struct carved out of `MerlinBoard::_reserved` preserving `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryMem) == 32768U`, `sizeof(IvoryCpu) == 4096U`.
   - Direct VME A32 MMIO (`0xCF800000` / `0xDF800000` in Window 3, VME A32 `0xFE000000`), polled VME read/write (`#x88000080..#x88000140`), and VIC068 high-priority VME IACK (`IA=0` $\to$ vector `#x60`, asserting `MERLIN_IRQ_MII_VME_HIGH`).
-  - Zero-overhead `board->pv_idle_yield_us != 0U` exit at `L_outer_reload` ([cpu.c:1931](../emu/src/cpu.c#L1931)) and scalar `ivory_cpu_run` ([cpu.c:3152](../emu/src/cpu.c#L3152)).
+  - Zero-overhead `board->pv_idle_yield_us != 0U` exit at `L_outer_reload` ([cpu.c:1931](../emu/src/cpu/cpu.c#L1931)) and scalar `ivory_cpu_run` ([cpu.c:3152](../emu/src/cpu/cpu.c#L3152)).
   - Exported `merlin_pv_*` functions in `IvoryCoreApi`.
 - **Verification Gate**:
   - `nix develop --command make -C emu test` passes 100%, including new `test_pv_board` covering: magic/version 29-bit fixnum check, direct vs polled VME R/W parity, W1C IRQ status + `MERLIN_IRQ_MII_VME_HIGH` assertion + IACK `#x60` vector read, `#x5F` vector rejection, and `PV_REG_IDLE_YIELD` slice exit.
@@ -407,8 +407,8 @@ flowchart TD
 
 #### Workstream 2A: Condvar Idle Sleep & Uncaptured Multi-Head SDL3 Mouse
 - **Owned Files**:
-  - `emu/src/main.c`
-  - `emu/src/sdl_console.c`
+  - `emu/src/shell/main.c`
+  - `emu/src/ui/sdl_console.c`
 - **Deliverables**:
   - CLI flags `--no-pv-board` (disables `IVPV` magic for fallback testing) and `--host-fs-root <dir>` (default: none/disabled unless specified; passed to 2B).
   - `emu_thread_main` immediate condvar sleep on `board->pv.idle_yield_us` bounded by `merlin_us_until_next_timer_irq()`, keeping 3-slice heuristic fallback when `PV_CTRL_IDLE_EN == 0`.
@@ -416,8 +416,8 @@ flowchart TD
 
 #### Workstream 2B: Host C11 RPC Engine, Sandboxed `HOST:` DMA & `debug_ctl` Bridge
 - **Owned Files**:
-  - `emu/src/pv_rpc_host.c` *(new)* + `emu/include/pv_rpc_host.h` *(new)*
-  - `emu/src/debug_ctl.c`
+  - `emu/src/shell/pv_rpc_host.c` *(new)* + `emu/include/pv_rpc_host.h` *(new)*
+  - `emu/src/shell/debug_ctl.c`
   - `emu/Makefile` (`SHELL_SRCS`)
   - `emu/tests/test_pv_rpc_host.c` *(new)*
 - **Deliverables**:
@@ -449,7 +449,7 @@ flowchart TD
 
 ### Wave 4 (Optional / Stretch) — Multi-Head Linear VME Color Framebuffers (`screen_id = 1..4`)
 - **Owned Files**:
-  - Host: `emu/src/vme_ivfb.c` (VME A32 `0xF8000000..0xFA00FFFF`, Window 3 direct PMA `0xCE000000..0xCE803FFF`), `emu/src/sdl_console.c` (secondary SDL3 windows `1..4` presenting 8-bpp CLUT / 32-bpp BGRX + 32×32 ARGB32 hardware cursor sprite overlay).
+  - Host: `emu/src/vme/vme_ivfb.c` (VME A32 `0xF8000000..0xFA00FFFF`, Window 3 direct PMA `0xCE000000..0xCE803FFF`), `emu/src/ui/sdl_console.c` (secondary SDL3 windows `1..4` presenting 8-bpp CLUT / 32-bpp BGRX + 32×32 ARGB32 hardware cursor sprite overlay).
   - Guest: `genera-pv/pv-color-screen.lisp` (`pv-color-screen` subclassing `tv:hardware-bitmap-screen-mixin` + `tv:color-bitmap-mixin`, registered in `tv:all-the-screens` and `*pv-screen-table*`).
 - **Verification Gate**:
   - Boot Genera with `--color-heads 2` (3 active screens simultaneously: 1 B&W + 2 Color).

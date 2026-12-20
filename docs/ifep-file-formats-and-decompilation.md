@@ -6,7 +6,7 @@ The Front End Processor (FEP) on Symbolics Ivory platforms uses three distinct b
 
 1. **Boot PROM & Loadable PROM Containers (`IFEP prom`)**:
    - Physical two-chip Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB; `"IFEP prom"` + `u32@9 = 330` for FEP 3.30, whose LSB `0x4A` renders as `'J'`), MacIvory/UX device PROMs (`v325`, LSB `'E'`), and standalone `IFEP-Kernel` (`v328`, LSB `'H'`).
-   - Checksummed, sectioned container format unpacked directly into Zone 31 RAM by [`emu/src/loader.c`](../emu/src/loader.c).
+   - Checksummed, sectioned container format unpacked directly into Zone 31 RAM by [`emu/src/shell/loader.c`](../emu/src/shell/loader.c).
 2. **Dynamic Overlays (`.flod`)**:
    - Transient command modules loaded dynamically into the shared overlay window starting at `0xF8001100` (`0o37000010400`).
    - Managed by the FEP overlay loader and verified against the running kernel via a 64-bit kernel build UID.
@@ -22,7 +22,7 @@ The Front End Processor (FEP) on Symbolics Ivory platforms uses three distinct b
 
 ## 2. Binary Format Specifications
 
-### 2.0 `IFEP prom` Sectioned Container Format (`emu/src/loader.c`)
+### 2.0 `IFEP prom` Sectioned Container Format (`emu/src/shell/loader.c`)
 
 Used by the XL1200 physical Boot PROM pair (`115988` ‖ `115989`), MacIvory `Device-PROM` / `IFEP-Kernel`, and UX `solstice-device.prom`:
 

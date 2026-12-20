@@ -11,7 +11,7 @@
 
 ## Overview
 
-This design expands the C11 Symbolics FrameThrower (Photon Rev 2) VMEbus color graphics card emulator ([`emu/src/vme_framethrower.c`](../../emu/src/vme_framethrower.c)) from a 41-opcode High-Level Emulation (HLE) command-queue accelerator to a strict, cycle-accurate Low-Level Emulation (LLE) engine capable of executing unmodified and custom 56-bit Address Sequencer (ASQ) microcode across 1-board (`:SINGLE-BOARD`) and 4-board (`:FOUR-BOARD`) Photon Rev 2 topologies.
+This design expands the C11 Symbolics FrameThrower (Photon Rev 2) VMEbus color graphics card emulator ([`emu/src/ft/vme_framethrower.c`](../../emu/src/ft/vme_framethrower.c)) from a 41-opcode High-Level Emulation (HLE) command-queue accelerator to a strict, cycle-accurate Low-Level Emulation (LLE) engine capable of executing unmodified and custom 56-bit Address Sequencer (ASQ) microcode across 1-board (`:SINGLE-BOARD`) and 4-board (`:FOUR-BOARD`) Photon Rev 2 topologies.
 
 The work is structured in two phases:
 
@@ -22,7 +22,7 @@ Hardware register definitions, microcode layouts, and pipeline diagrams are docu
 
 ## The Problem
 
-The shipped FrameThrower implementation (`emu/src/vme_framethrower.c`, Milestones 4a–4c) intercepts 41 of the 289 `*MAIN-QUEUE*` command opcodes defined by Genera 8.3 (`command-queue.ibin`) and never executes the 56-bit ASQ microinstructions stored in `MICROCODE-BANK-0` (`<31:0>`) and `MICROCODE-BANK-1` (`<23:0>`). This creates four concrete user-facing gaps:
+The shipped FrameThrower implementation (`emu/src/ft/vme_framethrower.c`, Milestones 4a–4c) intercepts 41 of the 289 `*MAIN-QUEUE*` command opcodes defined by Genera 8.3 (`command-queue.ibin`) and never executes the 56-bit ASQ microinstructions stored in `MICROCODE-BANK-0` (`<31:0>`) and `MICROCODE-BANK-1` (`<23:0>`). This creates four concrete user-facing gaps:
 
 1.  **Incomplete Genera 8.3 & S-Graphics Coverage**: The remaining 248 official `*MAIN-QUEUE*` opcodes — including S-Paint soft-matte compositing and dithering (`51..83`), image filters and 2D transforms (`36..50, 236..250`), color-space conversions and lookup tables (`21..35`), 3D geometry and Z-buffering (`84..90, 233, 269`), shading (`227..235`), RLE/RLD (`285..286`), and 136 internal ASQ register accessors and self-tests (`91..226`) — fail with `FT_SPAD_ERROR_FLAG` (`0x405A`). Writing and maintaining hand-coded C HLE for all 248 opcodes duplicates the authentic microcode, requires mocking 136 hardware-internal register/diagnostic routines, and has no bit-exact hardware oracle.
 2.  **No Support for Modified or Custom Microcode**: Developers and preservationists cannot run patched stock microcode, Symbolics' 248 `PHOTON-DIAGNOSTICS:*` self-test routines, or custom homebrew microcode (such as a FrameThrower port of Doom intended to transfer to physical Photon Rev 2 hardware). Because the current emulator ignores `MICROCODE-BANK-0/1` contents and executes HLE synchronously inside VME doorbell writes, custom microcode never runs and continuous microcode render loops cannot coexist with the host CPU.
@@ -100,7 +100,7 @@ The shipped FrameThrower implementation (`emu/src/vme_framethrower.c`, Milestone
 
 ### 1. Component Topology & Translation-Unit Decomposition
 
-The current 3,608-line monolith (`emu/src/vme_framethrower.c`) is split into focused translation units behind a core-private header (`emu/src/ft_internal.h`) and centralized `FT_CORE_OBJS` / `FT_TEST_OBJS` lists in `emu/Makefile`. All core objects preserve pure ISO C11 (zero OS/POSIX/Win32/SDL headers) and zero writable `.data`/`.bss` globals (verified by `readelf -WS`; all decode tables and microcode checksum manifests are `static const`).
+The current 3,608-line monolith (`emu/src/ft/vme_framethrower.c`) is split into focused translation units behind a core-private header (`emu/src/ft/ft_internal.h`) and centralized `FT_CORE_OBJS` / `FT_TEST_OBJS` lists in `emu/Makefile`. All core objects preserve pure ISO C11 (zero OS/POSIX/Win32/SDL headers) and zero writable `.data`/`.bss` globals (verified by `readelf -WS`; all decode tables and microcode checksum manifests are `static const`).
 
 ```mermaid
 flowchart TD
@@ -389,7 +389,7 @@ Unlike the `XL-8136`/`XL-8137` shared-instruction-stream coprocessor model, the 
 
 *   **Demand-Driven Differential HLE Fast Paths**: After Phase 1 LLE runs S-Graphics end-to-end, profile real S-Paint / S-Geometry / S-Render sessions and selectively accelerate only genuine hot opcodes in `ft_hle.c`, differentially verified against LLE.
 *   **Hybrid Per-Opcode HLE→LLE Fallthrough**: Once pure LLE is mature, add canonical `*EXECUTE-WAIT` / `#x7120` state handoff so `auto` mode can execute fast-pathed opcodes in HLE and fall through transparently to LLE for unaccelerated opcodes instead of faulting.
-*   **Isolated x86-64 AVX2 Bulk Leaf Kernels**: If profiling shows portable C11 LLE or 4-board VDP scanout bottlenecked on wide 32-pixel DP ALU/fill or scanline gather operations, add an isolated `-fno-lto` SIMD TU (following `emu/src/cpu_v3_avx2.c`) with bit-exact scalar equivalence tests.
+*   **Isolated x86-64 AVX2 Bulk Leaf Kernels**: If profiling shows portable C11 LLE or 4-board VDP scanout bottlenecked on wide 32-pixel DP ALU/fill or scanline gather operations, add an isolated `-fno-lto` SIMD TU (following `emu/src/cpu/cpu_v3_avx2.c`) with bit-exact scalar equivalence tests.
 *   **56-Bit ASQ Assembler in `tools/ivasm/`**: Pair the existing 100%-coverage `ivasm disasm-asq` disassembler with an assembler emitting loadable microcode binaries for custom demos (e.g., FrameThrower Doom).
 *   **AVP Broadcast Video Capture Boards**: Emulate `NTSC/PAL-AVP`, `601-AVP`, and `UNIVERSAL-AVP` DVC digitization paths and framegrabber opcodes (`88..89, 230`).
 
@@ -445,65 +445,65 @@ Unlike the `XL-8136`/`XL-8137` shared-instruction-stream coprocessor model, the 
 
 #### Phase 1 — `libivory_core` Modules (Pure ISO C11, Zero Writable Globals)
 
-##### 9. `emu/src/ft_internal.h` (Create)
+##### 9. `emu/src/ft/ft_internal.h` (Create)
 *   **Type / Scope**: Core-Private Internal Header
 *   **Proposed Changes**: Declare `FrameThrowerCard` (leading `ctx_magic`, `ctx_version`, `ctx_size`, `core_cookie`, `FrameThrowerConfig`, latched mode/hashes, `switchover_log[16]`, `FtP3Fabric`, virtual cycle budget), `PhotonBoard` (relocated DP registers, 8 MiB contiguous planar `vram`, `scratchpad`, `ucode_bank0/1`, `uop_cache`, `uop_dirty[512]`, `bulk_dirty[34]`, `PhotonAsq`, reserved `struct PhotonFpu *fpu`), `FtMicroOp` (`<= 16 B`, value-only enums, zero function pointers), choke-point write/dirty helpers (`ft_ucode_write_word`, `ft_spad_write_word`, `ft_vram_mark_dirty`), and unified `ft_rebuild_derived_state()`.
 
-##### 10. `emu/src/vme_framethrower.c` (Modify)
+##### 10. `emu/src/ft/vme_framethrower.c` (Modify)
 *   **Type / Scope**: Core FrameThrower Bus Shell, Scanout & Scheduler
 *   **Proposed Changes**: Refactor onto per-board 32-reg DP state (fixing `DP-CONFIGURATION` `0x100` / `<31:24>` write-enables, all 12 Draw-Data / Increment regs, no VMEbus RMW, folded 8-bit/cycle Fill, and MODE-0 `COMPONENT==0` full-copy read ownership) and planar `boards[b].vram` (with global broadcast `+0x00700000` fan-out, byte-lane-sliced Global Reads, RORA `VMEBUS-INTERRUPT`, 4 reset domains, `MEM-RESET` read gating, VME-writable `ASQ-COMMUNICATION<7:4>`, `DEBUG-MEMORY` 9-read trace FIFO, and 4-board gather in `ft_render_bit_blocks()` and `PIXEL`-mode VME accesses). Implement `static const` Main+Sync checksum manifest, reset-boundary mode latch (`ASQ-RESET_N` / `RUN` `0→1`), transition-only switchover logging, deterministic cooperative 12 MHz scheduler (`ft_tick` `< 4 ms` cap, adaptive P3 1-cycle lockstep, scanline-aware idle skip, bounded host-poll catch-up, auto-clearing `SINGLE-STEP` honoring `uNO-PREEMPT`), `ft_is_nosync_vram()` returning `false` while `lle_active && asq_running`, `vme_framethrower_has_active_lle()`, side-effect-free `.peek`, and `.on_rebind` calling `ft_rebuild_derived_state()`.
 
-##### 11. `emu/src/ft_hle.c` (Create)
+##### 11. `emu/src/ft/ft_hle.c` (Create)
 *   **Type / Scope**: Core 41-Opcode Command-Queue HLE
 *   **Proposed Changes**: Extract the existing 41 `*MAIN-QUEUE*` HLE handlers from `vme_framethrower.c` and adapt them to per-board planar VRAM and per-board DP registers (marking `bulk_dirty` via choke-point helpers). Implement the Option 1B unimplemented-opcode fault contract (`FT_SPAD_ERROR_FLAG`, `FT_SPAD_ERROR_PC`, verified `command-queue.ibin` error handshake, `hle_unimpl_count`, and rate-limited host diagnostic per `(op, fp)` naming the opcode, board slot, and `--framethrower-mode lle` recovery flag).
 
-##### 12. `emu/src/ft_asq_lle.c` (Create)
+##### 12. `emu/src/ft/ft_asq_lle.c` (Create)
 *   **Type / Scope**: Core 56-Bit ASQ LLE Engine, ASIC, 8× DP, P3 & C Disassembler
 *   **Proposed Changes**: Implement portable ISO C11 execution of `XL-8136` PSU (`CA<14:0>` + `CA<31>` `ASQ INTR LEVEL`, delay slot, 32-deep call/loop stack, `.ssr`/`.tim`/`.iea`/`.ifa`/`.brk`/`.ibr`, `ovneut`/`revneut`/`ovneuti`, equal-priority `EXT1`/`EXT2`/`EXT4` interrupts), `XL-8137` IPU (`R0..R31`, `R28P..R31P`, `.psr`/`.adr`/`.am`/`.al`/`.flr`/`.sar`, iterative `mul`/`div`, `uCBUS<20:19>` `FPCN` mux), dual `CA<31>`-indexed 3-word read FIFOs (+3 fast / +4 slow latency), dirty-tagged batch/lazy `FtMicroOp` decoding (supporting live VME/ASQ microcode writes with 2-cycle `STALL`), `PHOTON ASQ` companion ASIC units (all 38 AD Bus regs incl. `#o137` Refresh Count Reset, 1-cycle write pipeline, 5 double-buffered `fg-*` regs, exact `/254` `pix-mult-prod-fudged` + `uMISC=6` Soft Matte to D-Bus, Strip Mode `5`, VDRAM split shift-register transfers, ASQ-only VDP/RAMDAC DMA spaces) + exact `Bank 1 <23:0>` 8× `L1A3686` DP operations, `FtP3Fabric` 8-bit write-only interboard FIFOs/handshakes, per-scanline `EXT1` sync/BIT interrupt execution, non-invasive hardware hazard auditor (`--framethrower-strict`), Phase 2 `TMS34082` `COINT`/`FPU-RESET` hooks, and side-effect-free C 56-bit disassembly (`ft_asq_disasm()`).
 
-##### 13. `emu/src/ft_snapshot.c` (Create)
+##### 13. `emu/src/ft/ft_snapshot.c` (Create)
 *   **Type / Scope**: Core `VFT0` v3/v2 Codec, Pass-1 Validator & COW Bridge
 *   **Proposed Changes**: Implement `VFT0` v3 serialization/deserialization with sparse planar bulk sections and length-prefixed trailing TLVs (`MOD0`, `DPB0`, `ASQ0`, `P3F0`) honoring TLV criticality bits. Implement read-only `VFT0` v2 upgrade (4-board VRAM de-interleaving, shared DP register lane splitting, informational log, and safe `asq_running == true` handling). Implement read-only `vme_framethrower_validate()` for Pass 1 (returning detailed failing tag/offset/version) and the caller-buffer `vme_framethrower_ckpt_*` COW bridge functions.
 
-##### 14. `emu/src/vme_bus.c` (Modify)
+##### 14. `emu/src/vme/vme_bus.c` (Modify)
 *   **Type / Scope**: Core VMEbus Bridge
 *   **Proposed Changes**: Update `vme_bus_direct_peek()` to call `slot->ops->peek` when non-NULL (falling back to `read` otherwise), and update `vme_bus_rebind_ops()` to invoke `slot->ops->on_rebind(slot->ctx, bus->core_cookie)` when non-NULL.
 
-##### 15. `emu/src/merlin.c` (Modify)
+##### 15. `emu/src/merlin/merlin.c` (Modify)
 *   **Type / Scope**: Core Merlin-II Motherboard Timers
 *   **Proposed Changes**: Check `vme_framethrower_has_active_lle(board)` inside `merlin_us_until_next_timer_irq()`, returning `0` while any LLE board is actively executing (not idle-parked) so host idle-yield does not stall ASQ execution or polling handshakes.
 
-##### 16. `emu/src/core_api.c` (Modify)
+##### 16. `emu/src/cpu/core_api.c` (Modify)
 *   **Type / Scope**: Core ABI Export Table
 *   **Proposed Changes**: Populate ABI v6 `ft_ctx_version`, `ft_ctx_size`, and all new FrameThrower function pointers in `static const IvoryCoreApi k_core_api`.
 
 #### Phase 1 — Host Shell (`ivory-xl1200`), CLI, UI, Debug IPC & Bug Reports
 
-##### 17. `emu/src/core_loader.c` (Modify)
+##### 17. `emu/src/shell/core_loader.c` (Modify)
 *   **Type / Scope**: Dynamic Core Loader
 *   **Proposed Changes**: Update `validate_core_api()` for `IVORY_CORE_ABI_VERSION == 6U` and all new required FrameThrower pointers. Validate new `.so`'s `ft_ctx_version` and `ft_ctx_size` against any live FrameThrower card inside `ivory_core_loader_reload()` *before* calling `dlclose`/unloading the previous core handle.
 
-##### 18. `emu/src/snapshot.c` (Modify)
+##### 18. `emu/src/shell/snapshot.c` (Modify)
 *   **Type / Scope**: Host Shell Snapshot & COW Checkpoint Manager
 *   **Proposed Changes**: Call `api->vme_framethrower_validate()` on `VME0` `VFT0` chunks during Pass 1 before Pass 2 mutates live state. Implement the shell-owned `IvorySnapBytePage` refcounted COW pool in `ivory_ckpt_take()`, `ivory_ckpt_restore()` (pre-validating attachment, board count, and `ft_ctrl_blob` before mutating CPU/RAM, then calling `vme_framethrower_ckpt_post_restore()`), `ivory_ckpt_delete()`/`destroy()`, `ivory_ckpt_unique_pages()`, `ivory_ckpt_memory_bytes()`, and reset `head_ft_pages` + call `vme_framethrower_ckpt_mark_all_dirty()` on `ivory_snap_load_file()` and cold reset.
 
-##### 19. `emu/src/main.c` (Modify)
+##### 19. `emu/src/shell/main.c` (Modify)
 *   **Type / Scope**: Host Shell Main Loop & CLI
 *   **Proposed Changes**: Add `--framethrower-mode <auto|hle|lle>` and `--framethrower-strict` CLI flags, pass `FrameThrowerConfig` to `vme_framethrower_attach()`, suppress `slice_idle` / PV idle sleep when `api->vme_framethrower_has_active_lle()` returns true, and pass active FrameThrower context metadata into pre-unload `ivory_core_loader_reload()`.
 
-##### 20. `emu/src/emu_script.c` (Modify)
+##### 20. `emu/src/shell/emu_script.c` (Modify)
 *   **Type / Scope**: s7 Scheme Machine Config Parser/Writer
 *   **Proposed Changes**: Parse `:framethrower-mode` and `:framethrower-strict` in `(define-machine ...)` and emit them in `emu_script_save_machine_config()` only when set away from defaults so older binaries do not fail on unknown keys during rollback.
 
-##### 21. `emu/src/ui_workbench.c` (Modify)
+##### 21. `emu/src/ui/ui_workbench.c` (Modify)
 *   **Type / Scope**: SDL3 / `microui` Workbench UI
 *   **Proposed Changes**: Add FrameThrower mode selector (`Auto` / `HLE` / `LLE`), strict hazard toggle, and live latched-mode / board-stall status display in Machine Setup and status bar.
 
-##### 22. `emu/src/debug_ctl.c` (Modify)
+##### 22. `emu/src/shell/debug_ctl.c` (Modify)
 *   **Type / Scope**: Live Debug IPC Server
 *   **Proposed Changes**: Add the `ft` command family (`ft status`, `ft regs [slot|all]`, `ft disasm [slot] [addr] [N]`, `ft spad [slot] <addr> [N]`, `ft bit`, `ft step [slot|all] [N]`, `ft hazards`), wired exclusively through `.peek` and core read-only query APIs.
 
-##### 23. `emu/src/bug_report.c` (Modify)
+##### 23. `emu/src/shell/bug_report.c` (Modify)
 *   **Type / Scope**: Diagnostic Bug-Report Bundler
 *   **Proposed Changes**: Keep existing `color-screen.ppm`, extend `build_diagnostic_report()` to dump all 4 boards' ASQ PC, stack depth, stall states, P3 FIFO telemetry, latched microcode hashes, switchover history, and hazard counts, and emit non-default FrameThrower flags in `build_sanitized_config_scm()`.
 
@@ -531,7 +531,7 @@ Unlike the `XL-8136`/`XL-8137` shared-instruction-stream coprocessor model, the 
 *   **Type / Scope**: `TMS34082` Disassembler for `PHOTON-FPU:*` Scratchpad Binaries
 *   **Proposed Changes**: Decode the 20 `PHOTON-FPU:*` Scratchpad binaries (`microload-74.ibin` records `[76..95]`: `Fpu-Routine` + 9 FPU diagnostics) and Genera's 7-word `CHECK-FOR-FPU` probe to enumerate the exact `TMS34082` instruction subset, `CR` fields, and IEEE-754 single/double rounding/exception behaviors required for Phase 2.
 
-##### 29. `emu/src/ft_fpu_34082.c` (Create) & Integration Touches (Modify)
+##### 29. `emu/src/ft/ft_fpu_34082.c` (Create) & Integration Touches (Modify)
 *   **Type / Scope**: Phase 2 Core `TMS34082` FPU Module + Shell Config/Snapshot/Debug Wiring
 *   **Proposed Changes**: Implement `PhotonFpu` (allocated behind `PhotonBoard.fpu` only when `FrameThrowerConfig.fpu_enabled` is true) emulating the TI `TMS34082` in host-independent mode executing out of `boards[b].scratchpad` starting at `0x0000` when `FPU-CONTROL.FPU-RESET<20>` (`+0x403C0`) transitions `1→0`, respecting ASQ/VME Scratchpad arbitration priority and driving `COINT` into `ft_asq_lle.c`'s `FPCN` (`cop #xF80000`) mux. Add the critical `FPU0` TLV sub-chunk in `ft_snapshot.c`, `--framethrower-fpu` / `:framethrower-fpu` across `main.c`, `emu_script.c`, `ui_workbench.c`, `bug_report.c`, `ft regs` FPU dump in `debug_ctl.c`, and `CHECK-FOR-FPU` / `PHOTON-FPU:*` / `PHOTON-TEST-BOTH-FPU` tests in `test_framethrower_asq.c` + `emu/Makefile`.
 

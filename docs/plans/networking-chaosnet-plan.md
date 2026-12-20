@@ -1,15 +1,15 @@
 # Networking Plan: Chaosnet Bridge (`cbridge`), `libslirp` Mux, Real Interface Tapping (TAP / PCAP / `veth`) & Windows L2
 
-> **Status: `[PARTIAL]` (Tier 1, Priority #1)** — **Completed baseline**: Intel 82586 LAN coprocessor (`emu/src/eth_82586.c`), `libslirp` NAT (`emu/src/eth_slirp.c`), Linux TAP/`AF_PACKET` (`emu/src/eth_tap_linux.c`), and dual-node Linux bridge verification across IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`). **Remaining planned work**: `cbridge`/`CHUDP` (`0x0804`) + `libslirp` EtherType mux, dynamic `libpcap`/Windows Npcap (`wpcap.dll`), TAP-Windows6, and macOS notes. See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing and [`docs/emulator/peripherals-and-backends.md`](../emulator/peripherals-and-backends.md) for the live Ethernet implementation.
+> **Status: `[DONE]`** — All planned host-shell networking backends are implemented on `EthHostCallbacks` with zero core ABI changes: Intel 82586 (`emu/src/merlin/eth_82586.c`), `libslirp` NAT (`emu/src/net/eth_slirp.c`), Chaosnet UDP (`CHUDP`/`cbridge`, `emu/src/net/eth_chaos_udp.c`), hybrid EtherType mux (`emu/src/net/eth_mux.c`), Linux TAP/`AF_PACKET` (`emu/src/net/eth_tap_linux.c`), dynamic `libpcap`/Npcap (`emu/src/net/eth_pcap.c`), and Windows TAP (`emu/src/net/eth_tap_win.c`), alongside the portable Common Lisp Genera Network Server framework ([`tools/gns/`](../../tools/gns/)). See [`docs/ROADMAP.md`](../ROADMAP.md) and [`docs/emulator/peripherals-and-backends.md`](../emulator/peripherals-and-backends.md).
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`) — Host Shell Only (zero changes to `eth_82586.c` or `libivory_core` ABI)  
-**Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](../hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/eth_82586.c`](../../emu/src/eth_82586.c), [`emu/src/eth_slirp.c`](../../emu/src/eth_slirp.c), [`emu/src/eth_tap_linux.c`](../../emu/src/eth_tap_linux.c)
+**Reference Sources:** [`docs/hardware-reference/05-xl1200-workstation-peripherals.md`](../hardware-reference/05-xl1200-workstation-peripherals.md), `genera-original/sys.sct/network/`, [`emu/src/merlin/eth_82586.c`](../../emu/src/merlin/eth_82586.c), [`emu/src/net/eth_slirp.c`](../../emu/src/net/eth_slirp.c), [`emu/src/net/eth_tap_linux.c`](../../emu/src/net/eth_tap_linux.c)
 
 ---
 
 ## 1. Executive Summary & Lean Design Philosophy
 
-Today, `ivory-xl1200` has a complete, OS-independent Intel 82586 LAN coprocessor (`emu/src/eth_82586.c`) wired exclusively via `EthHostCallbacks` (`on_tx_frame` / `poll_rx_frame`), backed by two host-shell implementations:
+Today, `ivory-xl1200` has a complete, OS-independent Intel 82586 LAN coprocessor (`emu/src/merlin/eth_82586.c`) wired exclusively via `EthHostCallbacks` (`on_tx_frame` / `poll_rx_frame`), backed by two host-shell implementations:
 - **`eth_slirp.c`**: Zero-privilege IPv4 TCP/UDP/ICMP NAT (`libslirp`) on Linux and Windows — **but drops raw EtherType `0x0804` Chaosnet frames**.
 - **`eth_tap_linux.c`**: Linux-only `/dev/net/tun` (`IFF_TAP | IFF_NO_PI`) and `AF_PACKET` (`SOCK_RAW`) for `veth` / NIC attachment — **not yet exposed cleanly for pre-existing persistent TAP or `veth`/PCAP in the `Network & Serial` UI, and unavailable on Windows**.
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ## 2. Core & Portability Invariants
 
-- **Zero Core Changes**: `emu/src/eth_82586.c` and `libivory_core.so`/`.dll` remain untouched (`IVORY_CORE_ABI_VERSION == 5U`).
+- **Zero Core Changes**: `emu/src/merlin/eth_82586.c` and `libivory_core.so`/`.dll` remain untouched (`IVORY_CORE_ABI_VERSION == 5U`).
 - **No Mandatory New Runtime DLLs on Windows**: `eth_pcap.c` loads `wpcap.dll` (Windows Npcap) or `libpcap.so.1` / `libpcap.so` (Linux) dynamically via `emu_dlopen` / `emu_dlsym` (`LoadLibraryA` / `GetProcAddress`), so `ivory-xl1200.exe` runs identically on machines without Npcap installed and prints a clear diagnostic if the user explicitly selects PCAP mode without Npcap.
 - **Non-Blocking Poll Discipline**: Every backend implements non-blocking `on_tx_frame` and `poll_rx_frame` (draining without stalling `emu_thread`), compatible with `emu_os.h` / Winsock2 (`WSAStartup` already initialized in `emu_ipc.c`).
 
@@ -51,7 +51,7 @@ flowchart LR
 
 ### Phase 1: Chaosnet Bridge (`cbridge` / `CHUDP`) & `libslirp` Hybrid Multiplexer
 
-#### A. Chaosnet-over-UDP Bridge Client (`emu/src/eth_chaos_udp.c`)
+#### A. Chaosnet-over-UDP Bridge Client (`emu/src/net/eth_chaos_udp.c`)
 - Connects to a local or LAN **`cbridge`** instance (the standard open-source Chaosnet bridge used across Symbolics, ITS, and CADR communities) using the **CHUDP** encapsulation protocol (UDP port `42042` by default, configurable as `host:port`, e.g. `127.0.0.1:42042`).
 - **TX Path (Guest → `cbridge`)**:
   - Accepts Ethernet frames with EtherType `0x0804` (`len >= 14 + 16`).
@@ -60,7 +60,7 @@ flowchart LR
   - Non-blocking `recvfrom()` validates the 4-byte CHUDP header, wraps the Chaosnet payload in a 14-byte Ethernet frame (`dst = guest MAC` or broadcast `ff:ff:ff:ff:ff:ff`, `src = bridge synthetic MAC 08:00:05:cb:00:01`, `ethertype = 0x0804`), and delivers it into `Eth82586`.
 - Works identically on Linux (`POSIX` sockets) and Windows (`Winsock2`) with **zero elevated privileges**.
 
-#### B. Lightweight EtherType Multiplexer (`emu/src/eth_mux.c`, ~90 LOC)
+#### B. Lightweight EtherType Multiplexer (`emu/src/net/eth_mux.c`, ~90 LOC)
 - Wraps up to two child `EthHostCallbacks` (`ip_backend` = `libslirp`, `chaos_backend` = `eth_chaos_udp`):
   - `on_tx_frame`: inspects `uint16_t ethertype = (frame[12] << 8) | frame[13]`:
     - `0x0804` → forwards to `chaos_backend`.
@@ -72,13 +72,13 @@ flowchart LR
 
 ### Phase 2: Linux Real Interface Tapping (Pre-Existing TAP & PCAP / `veth`)
 
-#### A. Opening Pre-Existing Persistent TAP Interfaces (`emu/src/eth_tap_linux.c`)
+#### A. Opening Pre-Existing Persistent TAP Interfaces (`emu/src/net/eth_tap_linux.c`)
 - `eth_tap_linux_open_tap()` already calls `ioctl(fd, TUNSETIFF, &ifr)` with `IFF_TAP | IFF_NO_PI`, which on Linux automatically attaches to an existing user-owned persistent TAP (`ip tuntap add dev xl0 mode tap user $USER && ip link set xl0 up`) without requiring `CAP_NET_ADMIN` at runtime.
 - **Concrete polish needed**:
   1. Detect & report clear actionable diagnostics on `EPERM`/`EBUSY` (e.g., *"interface 'xl0' busy or not owned by user; pre-create with `ip tuntap add dev xl0 mode tap user $USER`"*).
   2. Expose persistent TAP cleanly in `Network & Serial` workbench UI and document a copy-paste `systemd-networkd` / `ip tuntap` + bridge setup snippet in `docs/emulator/peripherals-and-backends.md`.
 
-#### B. Unified Dynamic PCAP Backend (`emu/src/eth_pcap.c`) for Linux `veth` & Bridges
+#### B. Unified Dynamic PCAP Backend (`emu/src/net/eth_pcap.c`) for Linux `veth` & Bridges
 - While `eth_tap_linux_open_packet()` (`--eth-veth <if>`) already supports zero-dependency `AF_PACKET`, adding a dynamically-loaded **`libpcap`** backend (`--eth-pcap <ifname>`) provides:
   - Cross-OS parity (`libpcap.so` on Linux, `wpcap.dll` on Windows, `libpcap.dylib` on macOS).
   - Reliable **Linux `veth` pair** attachment (`ip link add veth-xl type veth peer name veth-host`), immediate mode (`pcap_set_immediate_mode(p, 1)`), promiscuous capture (`pcap_set_promisc(p, 1)`), and incoming-only direction filtering (`pcap_setdirection(p, PCAP_D_IN)`) to prevent TX echo loops cleanly even on kernels/drivers without `PACKET_IGNORE_OUTGOING`.
@@ -92,7 +92,7 @@ flowchart LR
    - Dynamically load `wpcap.dll` (searching `%SystemRoot%\System32\Npcap\wpcap.dll` first via `SetDllDirectoryA` / explicit path so Npcap in WinPcap-compatible or native mode always resolves cleanly).
    - Uses `pcap_open_live` / `pcap_create` + `pcap_set_immediate_mode` + `pcap_setnonblock` + `pcap_sendpacket`, plus MAC-source echo filter (dropping RX frames whose source MAC equals the guest's `ia_addr` since Npcap on Windows ignores `PCAP_D_IN`).
    - Supports tapping physical Ethernet NICs, Hyper-V virtual switches, and Npcap Loopback Adapter for host↔guest Chaosnet/IPv4!
-2. **TAP-Windows / WinTUN (Secondary Windows Option — `emu/src/eth_tap_win.c`, optional)**:
+2. **TAP-Windows / WinTUN (Secondary Windows Option — `emu/src/net/eth_tap_win.c`, optional)**:
    - Opens an existing **TAP-Windows6** (`OpenVPN TAP-Windows` NDIS6 L2 adapter, `\\.\Global\{GUID}.tap`) using overlapped `ReadFile`/`WriteFile` + `TAP_WIN_IOCTL_SET_MEDIA_STATUS`, giving Windows users a pure L2 virtual NIC (carrying both IPv4 and Chaosnet `0x0804`) without needing a physical Ethernet link. *(Note: WinTUN is L3-only IP and cannot carry EtherType `0x0804` Chaosnet frames, so **TAP-Windows6** or **Npcap** is preferred for true L2.)*
 
 ---
@@ -132,9 +132,9 @@ Target hardware note: Intel macOS (e.g., 2019 Intel MacBook Pro, `x86_64-darwin`
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/src/eth_chaos_udp.c` | New | Portable CHUDP (`cbridge`) client for EtherType `0x0804` Chaosnet (POSIX + Win32) |
-| `emu/src/eth_mux.c` | New | Lightweight EtherType multiplexer (`0x0804` Chaosnet + `0x0800`/`0x0806` `libslirp`) |
-| `emu/src/eth_pcap.c` | New | Dynamically-loaded `libpcap` / Windows Npcap (`wpcap.dll`) backend + interface list |
-| `emu/src/eth_tap_linux.c` | Edit | Improve pre-existing persistent TAP diagnostics & `veth` guidance |
-| `emu/src/main.c`, `emu_script.c`, `ui_workbench.c` | Edit | `--eth-chaos`, `--eth-pcap`, `--eth-list-ifs`, `:net` config & `Network & Serial` UI |
+| `emu/src/net/eth_chaos_udp.c` | New | Portable CHUDP (`cbridge`) client for EtherType `0x0804` Chaosnet (POSIX + Win32) |
+| `emu/src/net/eth_mux.c` | New | Lightweight EtherType multiplexer (`0x0804` Chaosnet + `0x0800`/`0x0806` `libslirp`) |
+| `emu/src/net/eth_pcap.c` | New | Dynamically-loaded `libpcap` / Windows Npcap (`wpcap.dll`) backend + interface list |
+| `emu/src/net/eth_tap_linux.c` | Edit | Improve pre-existing persistent TAP diagnostics & `veth` guidance |
+| `emu/src/shell/main.c`, `emu_script.c`, `ui_workbench.c` | Edit | `--eth-chaos`, `--eth-pcap`, `--eth-list-ifs`, `:net` config & `Network & Serial` UI |
 | `emu/tests/test_eth.c`, `emu/Makefile` | Edit | CHUDP/mux/PCAP unit tests & `SHELL_SRCS` wiring |

@@ -30,12 +30,12 @@ flowchart TD
 ## 2. Stage 1: Boot PROM (`"IFEP prom"` v330) & Interactive Device PROM
 
 ### 2.1 Unpacking & Wired Boot Communication Area
-1. **Two-Chip EPROM Container**: The physical 128 KiB Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB) holds a checksummed **`"IFEP prom"`** container (FEP 3.30 stores LE `u32@9 = 330 = 0x0000014A`, whose LSB `0x4A` renders as `'J'` in `"IFEP promJ"`; [`emu/src/loader.c`](../emu/src/loader.c)). Stage-0 unpacks its two sections into Zone 31 RAM:
+1. **Two-Chip EPROM Container**: The physical 128 KiB Boot PROM (`115988` low 64 KiB ‖ `115989` high 64 KiB) holds a checksummed **`"IFEP prom"`** container (FEP 3.30 stores LE `u32@9 = 330 = 0x0000014A`, whose LSB `0x4A` renders as `'J'` in `"IFEP promJ"`; [`emu/src/shell/loader.c`](../emu/src/shell/loader.c)). Stage-0 unpacks its two sections into Zone 31 RAM:
    - Section 0: `0xF8001088..0xF80071F2` (24,938 words)
    - Section 1: `0xF8001000..0xF8001082` (130 words)
    - Entry point: **`0xF8007162`** (Even phase).
 2. **Wired Boot Communication Area (`0xFFFE0000` / PMA `0x07FE0000`, 64 words)**:
-   - Populated before entry ([`emu/src/mem.c`](../emu/src/mem.c)) with board parameters, **`*BOOT-SPY-PC*`** (`0xFFFE0004` -> Stage-0 halt vector `0xFFFE0010..0xFFFE0012`), and the Merlin Main Board ID ROM at `+0x20..+0x2F` (`#o777400040`, mirrored at `+0x30..+0x3F` / `#o777400060`) encoding the 32-bit LE serial number and 16-bit LE manufacture date.
+   - Populated before entry ([`emu/src/cpu/mem.c`](../emu/src/cpu/mem.c)) with board parameters, **`*BOOT-SPY-PC*`** (`0xFFFE0004` -> Stage-0 halt vector `0xFFFE0010..0xFFFE0012`), and the Merlin Main Board ID ROM at `+0x20..+0x2F` (`#o777400040`, mirrored at `+0x30..+0x3F` / `#o777400060`) encoding the 32-bit LE serial number and 16-bit LE manufacture date.
 3. **Hardware Probing**:
    - **Control Register**: Starts in `TRAP-MODE-FEP` (Mode 3) with virtual memory translation disabled in Zone 31.
    - **Motherboard & I/O Board 0 (`DTP-PHYSICAL-ADDRESS`)**:
@@ -57,7 +57,7 @@ flowchart TD
 ## 3. Stage 2: WD33C93A SCSI Boot & FEP Kernel Loading
 
 ### 3.1 Controller Registers & Unit Numbering
-- **WD33C93A SCSI Registers** ([`emu/src/scsi_wd33c93.c`](../emu/src/scsi_wd33c93.c)):
+- **WD33C93A SCSI Registers** ([`emu/src/merlin/scsi_wd33c93.c`](../emu/src/merlin/scsi_wd33c93.c)):
   - Control register: PMA `0x44015000` (`#o10400250000`)
   - Polled register write / read: PMA `0x44017800` / `0x44017900`
   - DMA start/wrap, overrun, trigger, and counter: PMA `0x4401A000`, `0x4401A800`, `0x4401B000`, `0x4401B800`

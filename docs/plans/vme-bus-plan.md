@@ -1,6 +1,6 @@
 # Merlin-II VMEbus & VIC068 Bridge Plan (`vme_bus.c`)
 
-> **Status: `[DONE]` — Implemented and verified (Core ABI v5, `emu/src/vme_bus.c`, `emu/tests/test_vme_bus.c`)** — Shared hardware-bus foundation for [`docs/genera-pv.md`](../genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing.
+> **Status: `[DONE]` — Implemented and verified (Core ABI v5, `emu/src/vme/vme_bus.c`, `emu/tests/test_vme_bus.c`)** — Shared hardware-bus foundation for [`docs/genera-pv.md`](../genera-pv.md) (starting with the standalone `IVPV` Idle Yield Device) and [`docs/plans/color-graphics-plan.md`](color-graphics-plan.md) (Univision UDC-3400 & Symbolics FrameThrower). See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
 **Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{vme-defs.lisp,vme-bus.lisp,interrupts.lisp,io-register-definitions.lisp}`, [`docs/hardware-reference/04-merlin-ii-core-and-vmebus.md`](../hardware-reference/04-merlin-ii-core-and-vmebus.md)
@@ -9,9 +9,9 @@
 
 ## 1. Executive Summary & Goals
 
-Prior to this implementation, [`emu/src/merlin.c`](../../emu/src/merlin.c) backed VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routed no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
+Prior to this implementation, [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c) backed VIC068 and VMEbus control registers (`0x88000000..0x880002FF`) with a passive `uint32_t vic068[0x100]` array and routed no VMEbus transactions. Every expansion card on the XL1200 — whether authentic hardware (Univision UDC-3400, Symbolics FrameThrower) or paravirtual (`IVPV` idle/mouse/RPC, optional separate `IVFB` linear color card) — relies on the **exact same** Merlin-II VMEbus master/interrupt plumbing.
 
-Extracting the VMEbus bridge into its own module (`emu/src/vme_bus.c`) and plan delivers:
+Extracting the VMEbus bridge into its own module (`emu/src/vme/vme_bus.c`) and plan delivers:
 1. **One canonical `VmeDeviceOps` device registry** supporting up to `VME_MAX_DEVICES = 8` plugged cards simultaneously with non-overlapping A32/A24 byte-address apertures.
 2. **Both Merlin-II VMEbus access paths**:
    - **Polled VMEbus & VIC068** (`0x88000000..0x880002FF`, plus shuffled polled-data aliases `0x98/0xA8/0xB8_000080`): used by `sys:bus-read` / `sys:bus-write`, `tv:vme-read-32`, board probing (`find-univision-controllers`, `ft::probe-system-slots`, `pv-probe-board-p`), and VME Interrupt Acknowledge (`IACK`, `IA = 0`). Note that `0x80000000..0x8003FFFF` is the **Merlin-II VME Slave Buffer** (raises BERR when unpopulated), while `0x8FF80000` is **Merlin-I (XL400) only** and does not exist on Merlin-II.
@@ -61,7 +61,7 @@ All changes must preserve [`emu/AGENTS.md`](../../emu/AGENTS.md) and [`.agents/r
 
 ## 3. Hardware & Register Specification
 
-### 3.1 `VmeDeviceOps` & Device Registry (`emu/src/vme_bus.c`)
+### 3.1 `VmeDeviceOps` & Device Registry (`emu/src/vme/vme_bus.c`)
 
 ```c
 #define VME_MAX_DEVICES 8U
@@ -134,7 +134,7 @@ typedef struct VmeDeviceOps {
 - Bits `<29:28>`: Shuffle mode (`00` none, `01` 32-bit byte-swap, `10` nibble-swap, `11` bit-reverse per `vme-defs.lisp:423-426`).
 - Bits `<27:0>`: 28-bit longword offset within active 1 GiB window:
   `vme_byte_addr = ((direct_am.addr & 0x3U) << 30) | ((pma & 0x0FFFFFFFU) << 2)`.
-- Route `PMA >= 0xC0000000` in [`emu/src/mem.c`](../../emu/src/mem.c) directly to `vme_bus_direct_read/write()` so future framebuffer bulk copies bypass generic MMIO switch overhead.
+- Route `PMA >= 0xC0000000` in [`emu/src/cpu/mem.c`](../../emu/src/cpu/mem.c) directly to `vme_bus_direct_read/write()` so future framebuffer bulk copies bypass generic MMIO switch overhead.
 
 ### 3.4 VME Interrupt Aggregation & IACK
 - `vme_bus_refresh_irqs(MerlinBoard *board)` ORs `ops->pending_irq_mask(ctx)` across all registered devices, checks each IRQ level `1..7` against VIC068 ICR enable bit `<7>` at `0x88000201..0x88000207` (**active-low**: enabled when `(icr & 0x80) == 0`, per `vme-defs.lisp:511-515`), and updates Merlin-II `MERLIN_IRQ_MII_VME_HIGH` (`bit 3`) and `MERLIN_IRQ_MII_VME_LOW` (`bit 2`) inside `merlin_refresh_irq_cache()`.
@@ -158,7 +158,7 @@ typedef struct VmeDeviceOps {
 
 | Phase | Deliverables | Verification & Gate Criteria |
 | :--- | :--- | :--- |
-| **Phase 1: Core Bus & Shuffle Engine** | New `emu/src/vme_bus.c` + declarations in `ivory_hw.h` / `ivory_emu.h`; carve `VmeBus *vme` + `pv_idle_yield_us` from `MerlinBoard::_reserved`; route polled (`0x88000000..0x880002FF`, shuffled `0x98/0xA8/0xB8_000080`), Slave Buffer BERR (`0x80000000`), and direct VME (`0xC0000000+`) in `merlin.c` and `mem.c`. | New `emu/tests/test_vme_bus.c`: tests all 4 shuffle modes (`:none`/`:byte`/`:nibble`/`:bit`) on both direct and shuffled polled-data PMAs, big-endian lane placement (`lane 0 = D31:24`) for 1/2/3/4-byte polled reads/writes, `VME_BERR` (`0x20` in `#x6F`) at `0x8800022E` on unmapped probes, non-aliasing of `0x88000000` vs `0x88000200`, overlap rejection, active-low VIC ICR bit 7 + `val == 8` highest-priority IACK vector readback, `#x5F` rejection. |
+| **Phase 1: Core Bus & Shuffle Engine** | New `emu/src/vme/vme_bus.c` + declarations in `ivory_hw.h` / `ivory_emu.h`; carve `VmeBus *vme` + `pv_idle_yield_us` from `MerlinBoard::_reserved`; route polled (`0x88000000..0x880002FF`, shuffled `0x98/0xA8/0xB8_000080`), Slave Buffer BERR (`0x80000000`), and direct VME (`0xC0000000+`) in `merlin.c` and `mem.c`. | New `emu/tests/test_vme_bus.c`: tests all 4 shuffle modes (`:none`/`:byte`/`:nibble`/`:bit`) on both direct and shuffled polled-data PMAs, big-endian lane placement (`lane 0 = D31:24`) for 1/2/3/4-byte polled reads/writes, `VME_BERR` (`0x20` in `#x6F`) at `0x8800022E` on unmapped probes, non-aliasing of `0x88000000` vs `0x88000200`, overlap rejection, active-low VIC ICR bit 7 + `val == 8` highest-priority IACK vector readback, `#x5F` rejection. |
 | **Phase 2: Core ABI v5 & Snapshot/Reload Hooks** | Bump `IVORY_CORE_ABI_VERSION` to `5U` in `ivory_core_api.h` + `core_loader.c`; add `vme_bus_rebind_ops()` reload hook + optional tagged `VME0` (`SNAP_CHUNK_VME_MAGIC`) extensibility in `snapshot.c`; add `vme-list` command to `debug_ctl.c`. | `make -C emu clean all test test-e2e` (Linux) + `TARGET_OS=windows all dist-win test-win` (Wine); `readelf -WS emu/build/obj/core/*.o` confirms `0` `.data`/`.bss`; `test_snapshot_reload` verifies hot-reload parity with an attached dummy VME card. |
 
 ---
@@ -170,7 +170,7 @@ typedef struct VmeDeviceOps {
 | `emu/include/ivory_hw.h` | Done | Merlin-II VME polled/direct/VIC068 register offsets & shuffle constants |
 | `emu/include/ivory_emu.h` | Done | `VmeBus *vme` + `pv_idle_yield_us` in `MerlinBoard::_reserved`, `VmeDeviceOps`, `VmeDisplayInfo` |
 | `emu/include/ivory_core_api.h` | Done | Bump `IVORY_CORE_ABI_VERSION` to `5U`, expose VME attach/query/scanout table entries |
-| `emu/src/vme_bus.c` | Done | Shared VMEbus registry, polled/direct routing, 4 shuffle modes, BERR, IRQ/IACK |
-| `emu/src/merlin.c`, `mem.c`, `core_api.c`, `core_loader.c` | Done | Wire VMEbus into Merlin-II MMIO, `PMA >= 0xC0000000`, ABI v5 validation |
-| `emu/src/debug_ctl.c`, `snapshot.c` | Done | `vme-list` inspection command and extensible `VME0` (`SNAP_CHUNK_VME_MAGIC`) hook |
+| `emu/src/vme/vme_bus.c` | Done | Shared VMEbus registry, polled/direct routing, 4 shuffle modes, BERR, IRQ/IACK |
+| `emu/src/merlin/merlin.c`, `mem.c`, `core_api.c`, `core_loader.c` | Done | Wire VMEbus into Merlin-II MMIO, `PMA >= 0xC0000000`, ABI v5 validation |
+| `emu/src/shell/debug_ctl.c`, `snapshot.c` | Done | `vme-list` inspection command and extensible `VME0` (`SNAP_CHUNK_VME_MAGIC`) hook |
 | `emu/tests/test_vme_bus.c`, `emu/Makefile` | Done | Dedicated VMEbus unit test suite |

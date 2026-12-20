@@ -2,7 +2,7 @@
 
 This document catalogs every architectural internal register accessed via `READ-INTERNAL-REGISTER` (`#o154`) and `WRITE-INTERNAL-REGISTER` (`#o155`), plus the Weitek W3164/W3364 Floating-Point Accelerator (FPA) and microsecond clock registers accessed via `COPROCESSOR-READ` (`#o156`) and `COPROCESSOR-WRITE` (`#o157`).
 
-All register numbers, bitfields, and behaviors match `emu/include/ivory_hw.h`, `emu/src/cpu.c`, and `emu/src/fpa_w3x64.c`. For data-type encodings and the full Control/ALU register bit layouts, see [Volume 1: CPU Data Types & Registers](hardware-reference/01-cpu-data-types-and-registers.md).
+All register numbers, bitfields, and behaviors match `emu/include/ivory_hw.h`, `emu/src/cpu/cpu.c`, and `emu/src/cpu/fpa_w3x64.c`. For data-type encodings and the full Control/ALU register bit layouts, see [Volume 1: CPU Data Types & Registers](hardware-reference/01-cpu-data-types-and-registers.md).
 
 **Primary Reference Sources (local-only when present):**
 - `genera-original/sys.sct/i-sys/sysdf1.lisp` — Internal register numbers `#o000..#o652` and `#o1000..#o1077`.
@@ -105,7 +105,7 @@ All 64 scratchpad locations are 40-bit R/W words (`cpu->scratchpad[reg_no - 0100
 
 ## 3. Coprocessor Registers (`#o156` / `#o157` — Weitek W3x64 FPA & Clock)
 
-`COPROCESSOR-READ` (`#o156`) and `COPROCESSOR-WRITE` (`#o157`) take a 10-bit immediate register address targeting either the **Weitek W3164/W3364 Floating-Point Accelerator** (`emu/src/fpa_w3x64.c`) or the Rev 4 microsecond clock:
+`COPROCESSOR-READ` (`#o156`) and `COPROCESSOR-WRITE` (`#o157`) take a 10-bit immediate register address targeting either the **Weitek W3164/W3364 Floating-Point Accelerator** (`emu/src/cpu/fpa_w3x64.c`) or the Rev 4 microsecond clock:
 
 ### Data & Control Ports
 | Octal | Access | Purpose |

@@ -7,7 +7,7 @@ On physical Symbolics Merlin-II workstations (XL400, XL1200, XL1201), the Boot P
 - **Part `115988`**: Lower 64 KiB (`0x00000`–`0x0FFFF`), starting with the 30-byte `"IFEP prom"` + `u32@9` version container header.
 - **Part `115989`**: Upper 64 KiB (`0x10000`–`0x1FFFF`), continuing the section payload, checksums, and footer.
 
-Joined in order (`115988` ‖ `115989`), the two EPROMs form a contiguous **128 KiB** (131,072-byte) sectioned **`IFEP prom`** container image (verified in [`emu/src/loader.c`](../emu/src/loader.c)):
+Joined in order (`115988` ‖ `115989`), the two EPROMs form a contiguous **128 KiB** (131,072-byte) sectioned **`IFEP prom`** container image (verified in [`emu/src/shell/loader.c`](../emu/src/shell/loader.c)):
 
 - **FEP 3.30 (`"IFEP prom"` `v330` = `0x0000014A`, ASCII prefix `"IFEP promJ"`)**: 2 sections totaling **25,068 words** (125,340 payload bytes + 30B header + section headers/checksums + 8B footer = 125,402 active bytes, zero-padded to 131,072 bytes).
 - **FEP 3.20 (`"IFEP prom"` `v318` = `0x0000013E`, ASCII prefix `"IFEP prom>"`, chip pair `115988-b` + `115989-b`)**: Earlier release (~24,830 words, zero-padded to 131,072 bytes).
@@ -82,7 +82,7 @@ Unpacking FEP 3.30 via `ifep_load_rom_files()` + `ifep_install()` yields two con
 - **Execution Mode**: Cold boot begins in `TRAP-MODE-FEP` (Mode 3), probes hardware (Merlin-II PIT, MK48T02 NVRAM, IO0 SRAM/ID ROM, monochrome VRAM, SCN68562 DUSCC + 8237A DMA console/keyboard, ESDI, and WD33C93A SCSI), displays the interactive Device PROM banner, and loads `kernel.fep` from disk or CD-ROM.
 
 > [!NOTE]
-> **Historical Note (Earlier Misinterpretation)**: Early reverse-engineering notes (prior to decoding the `IFEP prom` container in [`emu/src/loader.c`](../emu/src/loader.c)) treated `rom.dump` as a flat raw ROM mapped at `0o777400000` with byte order `[Data<31:24>, Data<23:16>, Tag, Data<15:8>, Data<7:0>]` and a byte-swapped reset vector `0x2b62`/`0x622b` at `0o777400100`. Those values were artifacts of reading across the 30-byte header and section boundaries without unpacking the container. The true layout is the LE 5-byte sectioned container documented above, verified end-to-end by booting authentic FEP 3.30 and Genera 8.3.
+> **Historical Note (Earlier Misinterpretation)**: Early reverse-engineering notes (prior to decoding the `IFEP prom` container in [`emu/src/shell/loader.c`](../emu/src/shell/loader.c)) treated `rom.dump` as a flat raw ROM mapped at `0o777400000` with byte order `[Data<31:24>, Data<23:16>, Tag, Data<15:8>, Data<7:0>]` and a byte-swapped reset vector `0x2b62`/`0x622b` at `0o777400100`. Those values were artifacts of reading across the 30-byte header and section boundaries without unpacking the container. The true layout is the LE 5-byte sectioned container documented above, verified end-to-end by booting authentic FEP 3.30 and Genera 8.3.
 
 ---
 

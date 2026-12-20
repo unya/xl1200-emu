@@ -85,7 +85,7 @@ Function entry points always reside at an **Even halfword** and consume the **en
 
 ## 3. Complete Verified 8-Bit Opcode Table (`#o000..#o377`)
 
-Matches `IvoryOpcode` in [ivory_hw.h](ivory_hw.h) and `k_implemented_opcode[256]` in `emu/src/cpu_decode.c` (219 implemented opcodes; unlisted slots decode to `HANDLER_TRAP_UNIMP_OPCODE`, post-trapping to `IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode`):
+Matches `IvoryOpcode` in [ivory_hw.h](ivory_hw.h) and `k_implemented_opcode[256]` in `emu/src/cpu/cpu_decode.c` (219 implemented opcodes; unlisted slots decode to `HANDLER_TRAP_UNIMP_OPCODE`, post-trapping to `IVORY_TRAP_INSTR_EXCEPTION_BASE + opcode`):
 
 | Octal Range | Mnemonics |
 | :--- | :--- |

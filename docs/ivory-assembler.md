@@ -2,7 +2,7 @@
 
 `tools/ivasm/` is a standalone, portable ANSI Common Lisp multi-architecture assembler, disassembler, and binary container toolkit for Symbolics **Ivory Rev 4/4A** firmware/binaries and **Symbolics FrameThrower Photon ASQ** (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Photon Bank 1) microcode.
 
-It shares the exact canonical Lisp S-expression syntax emitted by the C11 emulator's live disassembler ([`emu/src/ivory_disasm.c`](../emu/src/ivory_disasm.c)), requires zero external Quicklisp libraries, and runs on **SBCL**, **ECL**, and **GNU CLISP**.
+It shares the exact canonical Lisp S-expression syntax emitted by the C11 emulator's live disassembler ([`emu/src/cpu/ivory_disasm.c`](../emu/src/cpu/ivory_disasm.c)), requires zero external Quicklisp libraries, and runs on **SBCL**, **ECL**, and **GNU CLISP**.
 
 ---
 
@@ -278,7 +278,7 @@ make -C tools/ivasm test-clisp
 # CLI flag, mutual-exclusion, inspect, and unbin view tests (34/34)
 make -C tools/ivasm test-cli
 
-# 304-case C (emu/src/ivory_disasm.c) <-> CL syntax & encoding cross-check
+# 304-case C (emu/src/cpu/ivory_disasm.c) <-> CL syntax & encoding cross-check
 make -C emu tests-build
 make -C tools/ivasm test-golden-c
 

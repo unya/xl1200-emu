@@ -10,14 +10,14 @@
 ## 1. Executive Summary & Goals
 
 As `ivory-xl1200` opens up to external beta testers on Linux and Windows, raw hexadecimal dumps (`PC=0xF8004120`, opaque 40-bit stack words, and unnamed trap vectors) slow down root-cause analysis. Today:
-- [`emu/src/bug_report.c`](../../emu/src/bug_report.c) captures raw words around `PC`, raw stack words, and 16 raw frame links, without decoded Ivory mnemonics or Lisp function names.
-- [`emu/src/ui_workbench.c`](../../emu/src/ui_workbench.c) (`Debug & Snapshots`) shows `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` and numeric breakpoints/watchpoints, but has no disassembly, full register/FPA inspector, or symbolic stack viewer.
-- [`emu/src/debug_ctl.c`](../../emu/src/debug_ctl.c) has `regs`, `bt`, `mem`, `pma`, `hw`, and a ~50-line raw-PC `sample [N]` command, but no symbolic disassembler or symbol-aware backtrace.
+- [`emu/src/shell/bug_report.c`](../../emu/src/shell/bug_report.c) captures raw words around `PC`, raw stack words, and 16 raw frame links, without decoded Ivory mnemonics or Lisp function names.
+- [`emu/src/ui/ui_workbench.c`](../../emu/src/ui/ui_workbench.c) (`Debug & Snapshots`) shows `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` and numeric breakpoints/watchpoints, but has no disassembly, full register/FPA inspector, or symbolic stack viewer.
+- [`emu/src/shell/debug_ctl.c`](../../emu/src/shell/debug_ctl.c) has `regs`, `bt`, `mem`, `pma`, `hw`, and a ~50-line raw-PC `sample [N]` command, but no symbolic disassembler or symbol-aware backtrace.
 - [`.agents/skills/xl1200-live-debug/SKILL.md`](../../.agents/skills/xl1200-live-debug/SKILL.md) is tailored to local POSIX `/tmp/ivory-xl1200-*.sock` workflows rather than external beta testers, Windows Named Pipes/TCP, or other AI coding agents.
 
 This plan delivers five tightly scoped capabilities with **zero changes to `libivory_core` ABI** and **0% steady-state execution overhead**:
-1. **40-Bit Ivory Instruction Disassembler (`emu/src/ivory_disasm.c`)**.
-2. **Side-Effect-Free Genera Symbol, Function & Stack Walker (`emu/src/ivory_sym_walk.c`)** feeding `debug_ctl`, **`bug_report.c` `.zip` archives**, and `s7` REPL.
+1. **40-Bit Ivory Instruction Disassembler (`emu/src/cpu/ivory_disasm.c`)**.
+2. **Side-Effect-Free Genera Symbol, Function & Stack Walker (`emu/src/cpu/ivory_sym_walk.c`)** feeding `debug_ctl`, **`bug_report.c` `.zip` archives**, and `s7` REPL.
 3. **Interactive Disassembly / Register / Stack / Memory Tabs in `Debug & Snapshots` (`ui_workbench.c`)**.
 4. **Low-Cost On-Demand Symbolic Sampler (`sample-sym`, ~120–150 LOC)** extending existing `debug_ctl.c` `sample [N]` to export standard `.folded` stacks for `flamegraph.pl` / `speedscope.app` (explicitly excluding costly background sampling or in-GUI flamegraph rendering).
 5. **Vendor-Neutral Beta-Tester Troubleshooting Guide & Portable Cross-Agent Skill (`docs/TROUBLESHOOTING.md` + portable `SKILL.md`)** supporting both **Unix** (`AF_UNIX`) and **Windows** (Win32 Named Pipes / TCP) builds across Antigravity, Claude Code, Codex, Cursor, and human testers.
@@ -53,7 +53,7 @@ flowchart TD
 
 ## 3. Phase-by-Phase Technical Design
 
-### Phase 1: From-Scratch 40-Bit Ivory Disassembler (`emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c`)
+### Phase 1: From-Scratch 40-Bit Ivory Disassembler (`emu/include/ivory_disasm.h`, `emu/src/cpu/ivory_disasm.c`)
 
 Provides a pure, stateless C11 disassembler decoding any `(vma, is_odd, IvoryWord)` (plus optional next word for 2-word `ENTRY` / fullword targets):
 
@@ -92,7 +92,7 @@ To guarantee direct compatibility with the standalone Common Lisp assembler/disa
 
 ---
 
-### Phase 2: Read-Only Genera Symbol, Object & Stack Walker (`emu/include/ivory_sym_walk.h`, `emu/src/ivory_sym_walk.c`)
+### Phase 2: Read-Only Genera Symbol, Object & Stack Walker (`emu/include/ivory_sym_walk.h`, `emu/src/cpu/ivory_sym_walk.c`)
 
 Decodes authentic Genera 8.3 heap objects strictly via `ivory_mem_peek_vma()`:
 - **String Reader (`ivory_sym_read_string`)**: Reads `DTP-STRING` (`ART-STRING` / `ART-FAT-STRING` / `DTP-ARRAY` with `DTP-HEADER-I` length & 4-char/word 8-bit ASCII packing, forwarding through `DTP-ARRAY-FORWARD` / `DTP-HEADER-FORWARD` up to `MAX_IND_HOPS`).
@@ -105,19 +105,19 @@ Decodes authentic Genera 8.3 heap objects strictly via `ivory_mem_peek_vma()`:
 - **Symbolic Control-Stack Backtrace (`ivory_sym_backtrace`)**: Walks `FP` frame links using the verified Ivory 2-word frame header (`continuation`, `control` CR) and resolves each frame's `PC` via `ivory_sym_resolve_pc()` + argument count (`cr.argument_size`).
 
 #### Immediate Integration Points
-1. **`emu/src/bug_report.c` (`report.txt`)**:
+1. **`emu/src/shell/bug_report.c` (`report.txt`)**:
    - Replaces raw-only instruction & backtrace hex blocks with **symbolic disassembly (`PC - 8 .. PC + 8`)** and **16-frame symbolic backtrace** (`#0  0x...  SI::FUNC+0x14  args=3`), drastically accelerating beta-tester bug triage from a single `.zip` attachment.
-2. **`emu/src/debug_ctl.c` (Live IPC & Puppet)**:
+2. **`emu/src/shell/debug_ctl.c` (Live IPC & Puppet)**:
    - `disasm [hex_vma] [count]` (default: around current `PC`, `16` words)
    - `bt-sym [max_frames]` (symbolic backtrace with frame FP, arg count, callee name + offset)
    - `inspect <hex_vma>` (prints word CDR/DTP/pointer plus decoded symbol, string, array length, or compiled-function name)
    - `trap-info` (decodes current trap mode, `vma`, `microstate`, and trap handler name)
-3. **`emu/src/emu_script.c` (`s7` REPL)**:
+3. **`emu/src/shell/emu_script.c` (`s7` REPL)**:
    - `(emu/disasm vma count)` and `(emu/bt-sym max-frames)` return formatted strings / lists for interactive scripting.
 
 ---
 
-### Phase 3: Interactive `Debug & Snapshots` Workbench Tabs (`emu/src/ui_workbench.c`)
+### Phase 3: Interactive `Debug & Snapshots` Workbench Tabs (`emu/src/ui/ui_workbench.c`)
 
 Upgrade the existing `Debug & Snapshots` floating window with compact, readable tabs (staying fully inside our antialiased 15/18 px Inter layout and `ui_prepare_window_open()` invariants):
 1. **`Overview & Controls`** (existing controls: `Save Bug Dump (.zip)...`, `.snap`, `Video Recording...`, `Screenshot...`, `Reload Core`, COW checkpoints, Breakpoints/Watchpoints).
@@ -175,10 +175,10 @@ Because beta testers and contributors will run on **both Unix (Linux/BSD) and Wi
 
 | File | Action | Purpose |
 | :--- | :---: | :--- |
-| `emu/include/ivory_disasm.h`, `emu/src/ivory_disasm.c` | New | From-scratch 40-bit Ivory instruction disassembler (host shell only) |
-| `emu/include/ivory_sym_walk.h`, `emu/src/ivory_sym_walk.c` | New | Read-only, cycle-safe Genera symbol/function/stack/trap walker |
-| `emu/src/bug_report.c` | Edit | Include symbolic disassembly & symbolic stack backtrace in `report.txt` |
-| `emu/src/debug_ctl.c`, `emu/src/emu_script.c` | Edit | Add `disasm`, `bt-sym`, `inspect`, `trap-info`, and lean `sample-sym` |
-| `emu/src/ui_workbench.c` | Edit | Add Registers, Disassembly/Stack, and Memory viewer tabs in `Debug & Snapshots` |
+| `emu/include/ivory_disasm.h`, `emu/src/cpu/ivory_disasm.c` | New | From-scratch 40-bit Ivory instruction disassembler (host shell only) |
+| `emu/include/ivory_sym_walk.h`, `emu/src/cpu/ivory_sym_walk.c` | New | Read-only, cycle-safe Genera symbol/function/stack/trap walker |
+| `emu/src/shell/bug_report.c` | Edit | Include symbolic disassembly & symbolic stack backtrace in `report.txt` |
+| `emu/src/shell/debug_ctl.c`, `emu/src/shell/emu_script.c` | Edit | Add `disasm`, `bt-sym`, `inspect`, `trap-info`, and lean `sample-sym` |
+| `emu/src/ui/ui_workbench.c` | Edit | Add Registers, Disassembly/Stack, and Memory viewer tabs in `Debug & Snapshots` |
 | `emu/tests/test_disasm.c`, `test_bug_report.c`, `test_ui_workbench.c`, `emu/Makefile` | New / Edit | Unit tests for disassembler, symbol walker, symbolic bug dumps, UI tabs |
 | `docs/TROUBLESHOOTING.md`, `scripts/xl1200-ctl.py` (or `.ps1`), `.agents/skills/xl1200-live-debug/SKILL.md` | New / Edit | Beta-tester troubleshooting guide + cross-agent Unix & Windows live-debug skill |

@@ -20,7 +20,7 @@ This document provides a reverse-engineering analysis of the Symbolics Ivory Fro
 ## 2. ROM String & Symbol Audit Methodology
 
 ### 2.1 The 5-Byte Packing Barrier
-Ivory uses 40-bit tagged words. Inside `IFEP prom` sections ([`emu/src/loader.c`](../emu/src/loader.c)), words are packed into 5 consecutive bytes:
+Ivory uses 40-bit tagged words. Inside `IFEP prom` sections ([`emu/src/shell/loader.c`](../emu/src/shell/loader.c)), words are packed into 5 consecutive bytes:
 
 ```text
 [Byte 0: Data<7:0>, Byte 1: Data<15:8>, Byte 2: Data<23:16>, Byte 3: Data<31:24>, Byte 4: Tag & CDR]
@@ -159,7 +159,7 @@ On coprocessor platforms, a host OS provides life-support queues rather than boo
 
 The from-scratch C11 XL1200 emulator (`emu/`) implements the full native Merlin-II hardware path:
 
-- **Stage 1 & 2 Storage**: Emulates the WD33C93A SCSI controller ([`emu/src/scsi_wd33c93.c`](../emu/src/scsi_wd33c93.c)) with 1,280-byte/sector disks, non-destructive COW `.ovl` overlays, 2,048-byte/sector ISO 9660 CD-ROMs, and SIMH `.tap` sequential tapes.
-- **Networking**: Emulates the Intel 82586 Ethernet controller ([`emu/src/eth_82586.c`](../emu/src/eth_82586.c)) backed by unprivileged `libslirp` user-mode NAT (`--eth-user` + `--eth-hostfwd`), Linux TAP (`--eth-tap`), or `AF_PACKET` veth (`--eth-veth`), enabling TCP/IP and Chaosnet connectivity once the FEP kernel / Genera starts.
+- **Stage 1 & 2 Storage**: Emulates the WD33C93A SCSI controller ([`emu/src/merlin/scsi_wd33c93.c`](../emu/src/merlin/scsi_wd33c93.c)) with 1,280-byte/sector disks, non-destructive COW `.ovl` overlays, 2,048-byte/sector ISO 9660 CD-ROMs, and SIMH `.tap` sequential tapes.
+- **Networking**: Emulates the Intel 82586 Ethernet controller ([`emu/src/merlin/eth_82586.c`](../emu/src/merlin/eth_82586.c)) backed by unprivileged `libslirp` user-mode NAT (`--eth-user` + `--eth-hostfwd`), Linux TAP (`--eth-tap`), or `AF_PACKET` veth (`--eth-veth`), enabling TCP/IP and Chaosnet connectivity once the FEP kernel / Genera starts.
 
 See [Peripherals & Backends](emulator/peripherals-and-backends.md) and [Emulator Overview](emulator/README.md) for full configuration details.

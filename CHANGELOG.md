@@ -4,6 +4,22 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
 
 ## [Unreleased]
 
+### Workbench UI Overhaul, Multi-Head Color, ARM64 + NEON, Networking + `gns`, ESDI/Multi-IO & Boot PROM v1.2
+- **SDL3 + `microui` UI QoL Overhaul & Simultaneous Color Windows (`emu/src/ui/`)**:
+  - Added 2× HiDPI antialiased Inter font & icon atlases with linear scaling, display scaling modes, B&W CRT mode, interactive Symbolics keymap pad, Machine Setup Wizard, built-in Serial Terminal, FrameThrower/AVP control panel, and persistent UI preferences.
+  - Enabled simultaneous VME color boards with one SDL3 window per color output, 4-bus ESDI & multi-IO disk attachment tabs (including `:io1-scsi` `.scm` support), and period-correct XL1200 ESDI & SCSI drive presets.
+- **ARMv8.0-A + NEON Assembly Acceleration (`emu/src/cpu/`, `emu/src/ft/`)**:
+  - Added ARM64 NEON page decoding (`neon_c`, `IVORY_ACCEL_ARM64_NEON_C = 6`) and ARM64 assembly hot loops for both the Ivory CPU (`arm64_asm`, `IVORY_ACCEL_ARM64_ASM = 7`, `cpu_arm64_loop.S`) and FrameThrower (`ft_asq_arm64.S` + NEON DP kernels).
+- **Complete Networking Suite & Genera Network Server (`emu/src/net/`, `tools/gns/`)**:
+  - Added Chaosnet UDP (`CHUDP` / `cbridge`), `eth_mux` EtherType splitter (simultaneous IPv4 `libslirp` + Chaosnet `0x0804`), dynamic `libpcap`/Npcap (`eth_pcap.c`), and Windows TAP (`eth_tap_win.c`).
+  - Added `tools/gns/`, a portable Common Lisp Genera Network Server framework implementing Chaosnet NCP, site bootstrap (`WHO-AM-I`/`TIME`/`NAMESPACE`), `NFILE`, `RTAPE`, `HARDCOPY`, `SMTP`, and `EVAL`.
+- **Merlin-II Hardware Expansion & Clean-Room Boot PROM v1.2 (`emu/src/merlin/`, `prom/`)**:
+  - Added DP8466 ESDI disk controller (`esdi_dp8466.c`), 1–3 multi-IO boards (`merlin_io_board.c`), synchronous HDLC/modem serial, SLB serial/brightness control, and VME Slave Buffer (`0x80000000`).
+  - Upgraded clean-room Boot PROM to **v1.2** (`19,075 B`) with ESDI + SCSI + ISO-9660 CD-ROM boot, interactive FEPFS disk formatter, full 88-key XL1200 SLB keyboard decode, and relocated scratch RAM (`0xF800A000..0xF800ABFF`).
+- **Emulator Codebase Reorganization, Test Harness & Docs (`emu/src/`, `scripts/`, `docs/`)**:
+  - Split large host-shell and core/JIT monoliths and grouped `emu/src/` into domain subdirectories (`cpu/`, `merlin/`, `vme/`, `ft/`, `net/`, `ui/`, `shell/`), expanding unit tests to **27** suites (`check-core-hygiene`).
+  - Added deterministic snapshot-preload & Serial Ch.B Lisp eval harness (`scripts/xl1200-test-eval.sh`), indexed `scripts/README.md`, moved roadmap plans to `docs/plans/`, and added Genera 8.3 distribution tape & S-Graphics media handoff guides.
+
 ## [v0.12.3] — 2026-12-18
 
 ### FrameThrower Completion (LLE Default, All 3 AVP Boards, Live Video I/O & `ivasm` Genera Port), B&W Overscan Fix & Document Examiner Tools

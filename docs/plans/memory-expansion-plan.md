@@ -3,13 +3,13 @@
 > **Status: `[DONE]` — Implemented and Verified (Zero ABI Bump; Current Core ABI v5)** — Sparse demand-zero RAM backing (`mmap`/`VirtualAlloc`), authentic `8 MW` Bank 0 ceiling, Merlin-II Expansion Memory Boards `#0`–`#2` (`0x10/0x20/0x30_000000`, up to `776 MW`), automatic RO ECO synthesis, expansion-bank `IvoryDcache` 24-bit PPN coherence, O(touched) multi-bank COW checkpoints, sparse `.snap` v2 (`EBNK`) with v1 compatibility, and `Machine Setup` UI presets are implemented and verified across Linux, Windows MinGW-w64/Wine, and genuine `fep330/rom.dump` E2E boots. See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing, [`docs/emulator/core-and-acceleration.md`](../emulator/core-and-acceleration.md) for the 4-GW-ready `IvoryDcache`, and [`docs/hardware-reference/03-virtual-memory-paging-and-gc.md`](../hardware-reference/03-virtual-memory-paging-and-gc.md) for PHT/Zone 31 rules.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
-**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{configuration.lisp,io-register-definitions.lisp,sysdef.lisp,sysdf1.lisp}`, [`emu/src/mem.c`](../../emu/src/mem.c), [`emu/src/merlin.c`](../../emu/src/merlin.c), [`emu/src/snapshot.c`](../../emu/src/snapshot.c)
+**Reference Sources (local-only developer assets):** `genera-original/sys.sct/i-sys/{configuration.lisp,io-register-definitions.lisp,sysdef.lisp,sysdf1.lisp}`, [`emu/src/cpu/mem.c`](../../emu/src/cpu/mem.c), [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c), [`emu/src/shell/snapshot.c`](../../emu/src/shell/snapshot.c)
 
 ---
 
 ## 1. Executive Summary & Authentic Hardware Model
 
-The default XL1200 configuration boots with **8 MW** (`0x00000000..0x007FFFFF`, 64 MiB of host `IvoryWord`s). Prior to this implementation, while `Machine Setup` exposed `8 / 16 / 32 / 64 MW` presets and `IvoryDcache` ([`emu/src/cpu_decode.c`](../../emu/src/cpu_decode.c)) already used an O(1) 1 KiB 24-bit PPN tag directory capable of scaling up to **4 GigaWords**, three concrete gaps limited large-memory operation in [`emu/src/mem.c`](../../emu/src/mem.c) and [`emu/src/merlin.c`](../../emu/src/merlin.c) (all three are now resolved):
+The default XL1200 configuration boots with **8 MW** (`0x00000000..0x007FFFFF`, 64 MiB of host `IvoryWord`s). Prior to this implementation, while `Machine Setup` exposed `8 / 16 / 32 / 64 MW` presets and `IvoryDcache` ([`emu/src/cpu/cpu_decode.c`](../../emu/src/cpu/cpu_decode.c)) already used an O(1) 1 KiB 24-bit PPN tag directory capable of scaling up to **4 GigaWords**, three concrete gaps limited large-memory operation in [`emu/src/cpu/mem.c`](../../emu/src/cpu/mem.c) and [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c) (all three are now resolved):
 
 1. **Eager Allocation (`calloc`)**: `ivory_mem_init()` eagerly zeroes and commits all `ram_words * 8` bytes upfront (64 MW immediately consumes 512 MiB RSS; 256 MW consumes 2 GiB even when mostly untouched).
 2. **Genuine IFEP Bank 0 Ceiling (`8 MW`) & Zone-31 Boundary**: Authentic XL1200 IFEP probes mainboard DRAM (Bank 0) in **4 × 2 MW increments** (`0 MW`, `2 MW`, `4 MW`, `6 MW`) and stops at **`8 MW` (`0x00000000..0x007FFFFF`)**. Placing contiguous RAM above `0x007FFFFF` is invisible to genuine IFEP's mainboard prober, and Zone 31 maps `VMA 0xF8000000..0xFFFFFFFF` → `PMA 0x00000000..0x07FFFFFF` (where `PMA 0x07FE0000..0x07FEFFFF` is the read-only Wired Boot Comm Area & Stage-1 Boot ROM and `0x08000000` is the Intel 82C54 PIT). Contiguous Bank 0 RAM **must** stop at **`0x007FFFFF` (`8 MW`)** so `0x00800000..0x07FDFFFF` bus-faults cleanly during probes and never collides with Boot ROM or PIT MMIO.
@@ -48,7 +48,7 @@ flowchart TD
 
 ## 3. Phase-by-Phase Technical Design
 
-### Phase 1: Sparse Host Reservation & 8 MW Mainboard Ceiling (`emu/include/emu_os.h`, `emu/src/mem.c`)
+### Phase 1: Sparse Host Reservation & 8 MW Mainboard Ceiling (`emu/include/emu_os.h`, `emu/src/cpu/mem.c`)
 1. **Portable Sparse Zero-Memory Allocator (`emu_os.h`)**:
    - POSIX: `emu_sparse_alloc(size_t bytes)` → `mmap(NULL, bytes, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0)`; `emu_sparse_zero()` → `madvise(MADV_DONTNEED)` on reset so cold `power-reset` immediately returns untouched pages to the OS.
    - Windows (`_WIN32`): `VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)` (commits anonymous zero pages lazily on first fault without consuming physical RAM until touched) and `VirtualAlloc(..., MEM_RESET, ...)` / re-reserve on cold reset.
@@ -78,7 +78,7 @@ flowchart TD
    - Expansion banks (`pma >= 0x10000000U && pma < 0x40000000U`): `uint32_t idx = pma >> 28;` (`1..3`), `uint32_t off = pma & 0x0FFFFFFFU;`, bounds-check `off < bank[idx].word_count` (sized in 4 MW multiples). Unpopulated slots or offsets beyond a board's size return `IVORY_ERR_BUS_FAULT` so IFEP's 4 MW physical memory prober sizes each board accurately and writes the exact `(start-ppn, n-pages)` pairs into `sys:main-memory-map`.
    - `ivory_mem_note_ram_write_pma()` marks both `bank[idx].dirty_bitmap` and invalidates `IvoryDcache` via the full 24-bit `ppn = pma >> 8` (already supported by `ivory_dcache_set_idx()`).
    - Map-Cache (`mc->host_page`) caches direct pointers to `bank[idx].words + page_off`, so once translated via PHT, **Zone 0–30 accesses to expansion RAM run at full native speed**.
-3. **Automatic Read-Only ECO Nibble Synthesis (`emu/src/merlin.c`)**:
+3. **Automatic Read-Only ECO Nibble Synthesis (`emu/src/merlin/merlin.c`)**:
    - Populate read-only `MERLIN_VME_TIMEOUT_PMA` (`0x0A000008`) ECO nibbles `<7:4>` (`mem0`), `<11:8>` (`mem1`), and `<15:12>` (`mem2`) automatically from the populated expansion banks (`0x1` when populated, `0xF` when absent) unless overridden by `:eco`:
      - Mainboard-only (`4` or `8 MW`): `0xFFF5FFF1` (`mem0..2 = 0xF`, zero phantom expansion boards).
      - `12 MW` (`8 MW` main + `4 MW` Mem0): `0xFFF5FF11`.
@@ -87,7 +87,7 @@ flowchart TD
    - Genera's `(si:find-merlin-boards)` (`configuration.lisp:195-232`) then reports each `Merlin Memory Board #0..#2` and its exact probed size with no phantom `0.0MW` boards.
 
 ### Phase 3: Multi-Region `.snap` Persistence, COW Checkpoints & UI Presets
-- **Sparse `.snap` v2 (`emu/src/snapshot.c`)**:
+- **Sparse `.snap` v2 (`emu/src/shell/snapshot.c`)**:
   - Maintain backward compatibility loading `.snap` v1 (`ram_words` Bank 0 only).
   - Write Bank 1–3 sparse non-zero `256`-word pages in tagged sections (only non-zero touched pages are serialized, so a 256 MW machine with 20 MW active still produces a compact `.snap`).
 - **COW Checkpoints (`IvoryCheckpointStore`)**:
@@ -113,7 +113,7 @@ flowchart TD
 | :--- | :---: | :--- |
 | `emu/include/emu_os.h` | Done | Portable `emu_sparse_alloc` / `emu_sparse_free` / `emu_sparse_zero` (POSIX `mmap` + Win32 `VirtualAlloc`) |
 | `emu/include/ivory_emu.h`, `emu/include/ivory_hw.h` | Done | `IvoryMemBanks *banks` in `IvoryMem` (`_reserved[936]` remaining), `IVORY_MERLIN_MAX_MAIN_RAM_WORDS` (`0x00800000U`) |
-| `emu/src/mem.c`, `emu/src/merlin.c` | Done | Multi-bank PMA routing (`0x10000000..0x3FFFFFFF`, 4 MW steps), PHT/dcache coherence, read-only ECO nibble synthesis |
-| `emu/src/snapshot.c`, `emu/src/bug_report.c` | Done | Multi-bank COW dirty bitmaps, sparse `.snap` v2 sections, bank summary in `report.txt` |
-| `emu/src/main.c`, `emu/src/ui_workbench.c` | Done | `--ram-mw` up to `776`, `Machine Setup` RAM presets & bank split readout |
+| `emu/src/cpu/mem.c`, `emu/src/merlin/merlin.c` | Done | Multi-bank PMA routing (`0x10000000..0x3FFFFFFF`, 4 MW steps), PHT/dcache coherence, read-only ECO nibble synthesis |
+| `emu/src/shell/snapshot.c`, `emu/src/shell/bug_report.c` | Done | Multi-bank COW dirty bitmaps, sparse `.snap` v2 sections, bank summary in `report.txt` |
+| `emu/src/shell/main.c`, `emu/src/ui/ui_workbench.c` | Done | `--ram-mw` up to `776`, `Machine Setup` RAM presets & bank split readout |
 | `emu/tests/test_mem.c`, `test_merlin.c`, `test_snapshot_reload.c` | Done | Multi-bank memory, ECO probe, and multi-region `.snap`/COW tests |

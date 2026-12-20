@@ -1,6 +1,6 @@
 # Symbolics Genera Chaosnet Protocols & Site Bootstrap Reference
 
-> **Scope & Verification Basis:** Reverse-engineered from Genera 8.3 system sources (`genera-original/sys.sct/`), C11 emulator Ethernet backends (`emu/src/eth_82586.c`, `emu/src/eth_slirp.c`, `emu/src/eth_tap_linux.c`), dual-node L2 packet capture (`/tmp/xl1200-netlab/bridge.pcap`), and live `ivory-xl1200` Genera 8.3 inspection (`node-a.raw`). This document specifies the wire formats and bootstrap state machines needed to implement an external Chaosnet site server (`WHO-AM-I`, `TIME`, `NAMESPACE-TIMESTAMP`, `NAMESPACE`, `STATUS`, and `QFILE`/`NFILE`).
+> **Scope & Verification Basis:** Reverse-engineered from Genera 8.3 system sources (`genera-original/sys.sct/`), C11 emulator Ethernet backends (`emu/src/merlin/eth_82586.c`, `emu/src/net/eth_slirp.c`, `emu/src/net/eth_tap_linux.c`), dual-node L2 packet capture (`/tmp/xl1200-netlab/bridge.pcap`), and live `ivory-xl1200` Genera 8.3 inspection (`node-a.raw`). This document specifies the wire formats and bootstrap state machines needed to implement an external Chaosnet site server (`WHO-AM-I`, `TIME`, `NAMESPACE-TIMESTAMP`, `NAMESPACE`, `STATUS`, and `QFILE`/`NFILE`).
 
 ---
 
@@ -41,8 +41,8 @@ Intel 82586 TX descriptors pad short Ethernet frames to the 60-byte wire minimum
 
 | Backend | Source | Chaosnet (`0x0804`) & Chaos ARP (`0x0806` `ptype=0x0804`) |
 | :--- | :--- | :--- |
-| `--eth-user` (`libslirp`) | [`emu/src/eth_slirp.c:255`](../emu/src/eth_slirp.c#L255) | **Unsupported** — feeds raw frames to `slirp_input()`, which drops `0x0804` and non-IPv4 ARP. |
-| `--eth-tap <if>` / `--eth-veth <if>` | [`emu/src/eth_tap_linux.c:42-103`](../emu/src/eth_tap_linux.c#L42-L103), [`emu/src/eth_82586.c:266-268`](../emu/src/eth_82586.c#L266-L268) | **Supported** — passes raw L2 frames and Ethernet broadcasts unmodified. Note: `eth_tap_linux.c:96-99` pads short host-originated TAP frames (`14 <= n < 60`) to 60 bytes with zeroes. |
+| `--eth-user` (`libslirp`) | [`emu/src/net/eth_slirp.c:255`](../emu/src/net/eth_slirp.c#L255) | **Unsupported** — feeds raw frames to `slirp_input()`, which drops `0x0804` and non-IPv4 ARP. |
+| `--eth-tap <if>` / `--eth-veth <if>` | [`emu/src/net/eth_tap_linux.c:42-103`](../emu/src/net/eth_tap_linux.c#L42-L103), [`emu/src/merlin/eth_82586.c:266-268`](../emu/src/merlin/eth_82586.c#L266-L268) | **Supported** — passes raw L2 frames and Ethernet broadcasts unmodified. Note: `eth_tap_linux.c:96-99` pads short host-originated TAP frames (`14 <= n < 60`) to 60 bytes with zeroes. |
 
 ---
 

@@ -6,8 +6,8 @@ This document covers the Host Shell subsystem of `emu/`: OS portability (`emu_os
 
 ## 1. Host Runtime & Portability Layer
 
-### Strict 2-Thread Execution Model (`emu/src/main.c`)
-Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two threads** sharing an `EmuRuntime` coordinator (`emu/src/main.c`):
+### Strict 2-Thread Execution Model (`emu/src/shell/main.c`)
+Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two threads** sharing an `EmuRuntime` coordinator (`emu/src/shell/main.c`):
 
 1. **Main Thread**:
    - Owns SDL3 window/renderer lifecycle (`sdl_console_poll_events`, `sdl_console_prepare_frame`, `sdl_console_flush_present`) and `microui` UI rendering.
@@ -22,14 +22,14 @@ Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two
 Separate synchronous entry paths (`--steps N` without GUI, `--puppet` without `--headless` vs continuous) share `debug_ctl_run_budget` and `emu_script_tick`.
 
 ### Powered-Off Startup vs `--autostart`
-By design ([main.c](../../emu/src/main.c#L3809-L3826)), interactive GUI launches start **powered off** (`dbg.powered_off = true`, `dbg.paused = true`): the SDL3 window, top menu bar, and **Machine Setup** (automatically opened when firmware/config is missing or incomplete) appear first, and firmware loads only when the user clicks **Power On** (or triggers `power-on` over debug IPC).
+By design ([main.c](../../emu/src/shell/main.c#L3809-L3826)), interactive GUI launches start **powered off** (`dbg.powered_off = true`, `dbg.paused = true`): the SDL3 window, top menu bar, and **Machine Setup** (automatically opened when firmware/config is missing or incomplete) appear first, and firmware loads only when the user clicks **Power On** (or triggers `power-on` over debug IPC).
 
 Automatic immediate boot happens when any of these are true:
 - `--autostart` on the CLI, or `:autostart #t` inside `(define-machine ...)`
 - `--headless`, `--puppet`, `--puppet-file`, `--puppet-stdio`, `--script`, `--eval`, or `--steps`
 - `--load <file.snap>` (restores a powered-on machine snapshot; stays paused in GUI unless `--autostart` or non-interactive flags are passed)
 
-### CLI Flag Reference (`EmuCliConfig` in `emu/src/main.c`)
+### CLI Flag Reference (`EmuCliConfig` in `emu/src/shell/main.c`)
 | Category | Flags |
 | :--- | :--- |
 | **Firmware & Config** | `--config <file.scm>`, `--script <file.scm>` (repeatable), `--eval <expr>` (repeatable), `--rom <path>` (combined `rom.dump` or low chip `115988`), `--rom-hi <path>` (high chip `115989`), `--kernel <file>`, `--nvram <file>`, `--rtc-y2k-shift`, `--load <file.snap>`, `--autostart` |
@@ -45,20 +45,20 @@ Automatic immediate boot happens when any of these are true:
 | :--- | :--- |
 | [emu_os.h](../../emu/include/emu_os.h) | Thread/sync (`pthread` on POSIX vs `CRITICAL_SECTION`, `CONDITION_VARIABLE`, `_beginthreadex` on `_WIN32`), monotonic clock (`clock_gettime` vs `QueryPerformanceCounter`), `emu_aligned_alloc`/`free`, `emu_mlock`/`VirtualLock`, dynamic core loader (`dlopen`/`dlsym` vs `LoadLibraryA`/`GetProcAddress`), `emu_setenv`, `emu_unlink_file`. |
 | [emu_io.h](../../emu/include/emu_io.h) | Large-file `>4 GiB` offsets (`emu_fseek64`/`ftell64`/`ftruncate64` -> `fseeko`/`_fseeki64`), thread-safe positional I/O (`emu_pread`/`emu_pwrite` -> POSIX `pread`/`pwrite` vs Win32 `ReadFile`/`WriteFile` with `OVERLAPPED` offset), atomic replacement (`emu_atomic_replace` -> `rename` vs `MoveFileExA(..., MOVEFILE_REPLACE_EXISTING \| MOVEFILE_WRITE_THROUGH)`), `_O_BINARY` stdio helpers. |
-| [emu_ipc.h](../../emu/include/emu_ipc.h) + [emu_ipc.c](../../emu/src/emu_ipc.c) | Non-blocking `EmuLocalServer` (`AF_UNIX` `SOCK_STREAM` on POSIX vs overlapped Win32 Named Pipes `\\.\pipe\ivory-xl1200-<pid>`), dual-stack IPv4/IPv6 `EmuTcpListener` (`IPV6_V6ONLY=0` on `::` fallback to `0.0.0.0`, Winsock2 `WSAStartup` on `_WIN32`), unified `EmuEndpoint` (`>0` bytes, `0` would-block, `-1` EOF/error). |
+| [emu_ipc.h](../../emu/include/emu_ipc.h) + [emu_ipc.c](../../emu/src/shell/emu_ipc.c) | Non-blocking `EmuLocalServer` (`AF_UNIX` `SOCK_STREAM` on POSIX vs overlapped Win32 Named Pipes `\\.\pipe\ivory-xl1200-<pid>`), dual-stack IPv4/IPv6 `EmuTcpListener` (`IPV6_V6ONLY=0` on `::` fallback to `0.0.0.0`, Winsock2 `WSAStartup` on `_WIN32`), unified `EmuEndpoint` (`>0` bytes, `0` would-block, `-1` EOF/error). |
 
 ---
 
 ## 2. SDL3 Console, Overscan, LED Strip & Y4M Recorder
 
-Implemented in [sdl_console.c](../../emu/src/sdl_console.c) and [keymap.c](../../emu/src/keymap.c):
+Implemented in [sdl_console.c](../../emu/src/ui/sdl_console.c) and [keymap.c](../../emu/src/ui/keymap.c):
 
 - **Resizable Letterboxed Viewport & Renderer Fallback**: Renders the 1-bit monochrome XL1200 VRAM (`1152x880` full raster, `36` visible 32-bit words/line) as an `SDL_PIXELFORMAT_ARGB8888` streaming texture with aspect-ratio-preserving letterboxing below the `28 px` top menu bar (or full window height in fullscreen `F11`). `sdl_create_renderer_with_fallback()` tries the default hardware renderer then `"software"`, and on Linux Wayland automatically retries on `x11` (XWayland) if Wayland EGL/Vulkan/software creation fails (unless `SDL_VIDEODRIVER` / `SDL_VIDEO_DRIVER` is explicitly pinned), logging `SDL_GetError()` diagnostics to stderr.
-- **Multi-Head VME Color Windows & `--color-primary` CCU**: Attaching Univision UDC-3400, FrameThrower, or `IVFB` (1–4 heads) spawns synchronized SDL3 color windows (unless `--color-headless` is set). With `--color-primary` (`FrameThrower` at base `0`), the FrameThrower head hosts the `28 px` top menu bar and passive LED bezel while the monochrome window starts hidden (`View -> B&W Console (Debug)` toggles it back on).
-- **Overscan Modes (`:trim` vs `:full`)**:
+- **Multi-Head VME Color Windows & `--color-primary` CCU**: Multiple VME color boards (Univision UDC-3400, FrameThrower, and `IVFB` 1–4 heads) can be attached simultaneously, each opening its own synchronized SDL3 color window (unless `--color-headless` is set). With `--color-primary` (`FrameThrower` at base `0`), the FrameThrower head hosts the `28 px` top menu bar and passive LED bezel while the monochrome window starts hidden (`View -> B&W Console (Debug)` toggles it back on).
+- **Overscan Modes (`:trim` vs `:full`) & Display Scaling**:
   - `:full`: renders the full `1152x880` framebuffer (`1152x908` when the `28 px` LED bezel is enabled).
-  - `:trim`: crops the Genera dark overscan border to the active `1084x812` console region (`1084x840` with LED bar). Toggleable live via `View -> Toggle Overscan Trim` or `:overscan` / `--overscan`.
-- **Passive XL1200 Status LED Bezel (`XL1200_STATUS_BAR_HEIGHT = 28 px`)**: Mirrors physical front-panel telemetry without interactive controls inside the bezel (`render_status_bar_snap` in [sdl_console.c](../../emu/src/sdl_console.c#L707)):
+  - `:trim`: crops the Genera dark overscan border to the active `1024x846` console region at `(61, 18)` (`1024x874` with LED bar), keeping both `tv:main-screen` and `tv:who-line-screen` unclipped. Toggleable live via `View -> Toggle Overscan Trim` or `:overscan` / `--overscan`, alongside display scaling and optional B&W CRT presentation modes.
+- **Passive XL1200 Status LED Bezel (`XL1200_STATUS_BAR_HEIGHT = 28 px`)**: Mirrors physical front-panel telemetry without interactive controls inside the bezel (`render_status_bar_snap` in [sdl_console.c](../../emu/src/ui/sdl_console.c#L707)):
   - **PWR**: `PANEL PWR` (green when powered on; amber when powered off)
   - **MAIN CPU**: `FAULT` (red), `RUN` (green), `U1`, `U0` (Merlin-II diagnostic LEDs `<3:0>`)
   - **I/O BOARD**: `+12V` (green when powered on), `RCV` (amber, serial/eth RX activity), `CD` (amber, carrier/net), `XMT` (amber, TX activity), `SCSI` (green, WD33C93 activity)
@@ -68,7 +68,7 @@ Implemented in [sdl_console.c](../../emu/src/sdl_console.c) and [keymap.c](../..
   - When `--vme-ivpv` is enabled and Genera enables `PV_CTRL_ABS_MOUSE_EN`, `Xl1200PvMouseSink` streams uncaptured absolute `(screen_id, x, y, buttons, wheel)` coordinates across both monochrome and VME color windows without grabbing the host pointer.
   - Pressing **Right Ctrl (`R-Ctrl`)** alone releases capture cleanly without passing the modifier to the guest.
   - Pausing the CPU or opening a UI menu automatically releases relative mouse mode.
-- **Multi-Profile Keyboard Mapping Engine ([ivory_keymap.h](../../emu/include/ivory_keymap.h), [keymap.c](../../emu/src/keymap.c))**:
+- **Multi-Profile Keyboard Mapping Engine ([ivory_keymap.h](../../emu/include/ivory_keymap.h), [keymap.c](../../emu/src/ui/keymap.c))**:
   - Translates host SDL3 scancodes into physical Symbolics SLB press/release packets (`0..0127`) across **9 selectable profiles** (`IVORY_KEYMAP_COUNT = 9`):
     1. `xl1200` (`[XL]`) — Symbolics XL1200 / Lisp Machine layout
     2. `nxp-default` (`[NXP]`) — Default X/Genera workstation mapping
@@ -85,9 +85,9 @@ Implemented in [sdl_console.c](../../emu/src/sdl_console.c) and [keymap.c](../..
 
 ---
 
-## 3. `microui` Workbench UI (`ui_workbench.c`, `ivory_ui.h`)
+## 3. `microui` Workbench UI (`emu/src/ui/ui_*.c`, `ivory_ui*.h`)
 
-The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas with embedded antialiased proportional typography (`15 px` Normal and toggleable `18 px` Large UI Font in `emu/include/ui_font_atlas.h`) via a `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar and 6 draggable, resizable floating windows:
+The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas with 2× HiDPI antialiased proportional Inter typography and icon atlases (`emu/src/ui/ui_font_atlas.c`) via a `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar, 6 floating workbench windows, and dedicated helper panels (**Machine Setup Wizard** `ui_machine_wizard.c`, interactive **Symbolics Keymap Pad** `ui_kbd_sheet.c`, built-in **Serial Terminal** `ui_serial_term.c`, **FrameThrower/AVP Panel** `ui_ft_panel.c`, and persistent UI preferences `ui_prefs.c`):
 
 ### Top Menu Bar (`ui_draw_top_menubar`, hidden in `F11` Fullscreen)
 - **Menus**:
@@ -103,9 +103,9 @@ The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SD
 1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Save & Power On`):
    - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, Main/IO revisions, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, and `Save NVRAM Now`.
    - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8` / `12` / `16` / `20` / `32` / `64` / `128` / `256 MW` + live multi-bank split display), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, `Overscan Trim (1084x812)`, `Host Key Repeat (Typematic)`, VMEbus Expansion Cards (`Univision UDC-3400`, `FrameThrower`, `FT: Auto (4B/1B)` / `FT: 4 Boards` / `FT: 1 Board` toggle, `Color Primary Console (CCU)`, `IVPV`, `IVFB` + `IVFB Heads` cycle, `PV HOST: Root Dir`, `PV RPC Sidecar`), and `Console Audio` (`Mute`, `25%`/`60%`/`100%`, `Test Beep`).
-   - `[Disks & SCSI]`: Targets 0–6 (FEP Units 7–13) SCSI image assignments (`Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` mode, path textbox + native `Browse...` + `Clear`, optional `.ovl` overlay file path, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl` for active overlays).
-2. **`Disk & Image Tools`** — Active attached SCSI summary with shortcut to `Machine Setup -> Disks & SCSI`, 2-click overlay commit/reset for active overlays, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk, create blank disk/tape, inspect image metadata including APM/HFS hidden volume inventories, and **Convert MacIvory...**, which automatically discovers and saves all MacIvory FEPFS volumes inside raw, Apple Partition Map, or Classic HFS images as `<base>_<vol><ext>`).
-3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `Linux TAP`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `script`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`) for the Signetics SCN68562 DUSCC Ch.A & Ch.B attach/apply controls.
+   - `[Disks & Storage]`: 4-bus disk attachment tabs covering IO0 SCSI (`0..6`), IO0 ESDI, and expansion I/O board SCSI buses (matching the active I/O board count, including `:io1-scsi` `.scm` support), period-correct XL1200 ESDI & SCSI drive presets, `Empty` / `Disk` / `CD-ROM` / `Tape` & `RW` / `RO` / `Ovl` modes, native `Browse...`, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl`.
+2. **`Disk & Image Tools`** — Active attached storage summary across active I/O boards, 2-click overlay commit/reset, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk with period-correct ESDI/SCSI drive presets, create blank disk/tape, inspect image metadata including APM/HFS hidden volume inventories, and **Convert MacIvory...**).
+3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `CHUDP + SLIRP Mux`, `CHUDP`, `Linux/Win TAP`, `PCAP / Npcap`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `script`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`, plus built-in **Serial Terminal**).
 4. **`Debug & Snapshots`** — 4-tab live symbolic debugger and checkpoint workbench:
    - `[Overview & Controls]`: Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save Bug Dump (.zip)...`, `Save .snap...` / `Load .snap...`, `Video Recording...` / `Stop .y4m Rec`, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
    - `[Registers & State]`: Full Ivory Rev 4 CPU registers, BAR0–3, `US-CLK`/`PREEMPT`, `ZONE-OLD`/`EPH-OLD`, W3x64 FPA status, and decoded active trap context (`trap_mode`, vector, handler, Rev 4 microstate).
@@ -194,7 +194,7 @@ User-defined macros in `.scm` files register GUI menu items + hotkeys in the `Ac
   (emu/cmd "ckpt take quick"))
 ```
 
-Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in the `g_s7_prelude` ([emu_script.c](../../emu/src/emu_script.c#L2897)):
+Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in the `g_s7_prelude` ([emu_script.c](../../emu/src/shell/emu_script.c#L2897)):
 - `(emu/spawn label thunk)` and `emu/yield-until` suspend tasks in `*emu-tasks*` and compute the earliest target instruction count (`*emu-script-step-ceiling*`) via `emu/%recompute-ceiling!`.
 - In continuous GUI/runtime execution, `emu_thread` runs uninterrupted up to that ceiling (`rt.script_step_ceiling`), then `main` ticks ready tasks via `emu_script_tick()`, resuming each continuation cleanly without blocking SDL events or UI frames.
 - In `--steps` / synchronous runs (`*emu-yield-esc*` is `#f`), `emu/yield-until` falls back to `emu/%run-sync-until!` using `emu/%sync-step!`.
@@ -210,7 +210,7 @@ Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) i
 
 ## 5. Live Debug IPC, Puppet Mode & Time-Travel Snapshots
 
-### Unified `DebugCtlSink` Transports ([debug_ctl.c](../../emu/src/debug_ctl.c), [scripts/xl1200-ctl.sh](../../scripts/xl1200-ctl.sh))
+### Unified `DebugCtlSink` Transports ([debug_ctl.c](../../emu/src/shell/debug_ctl.c), [scripts/xl1200-ctl.sh](../../scripts/xl1200-ctl.sh))
 Every command handler writes into a unified `DebugCtlSink` spanning four frontends simultaneously:
 1. **Local socket / pipe** (enabled by default unless `--no-debug-sock` / `:debug-local #f`):
    - POSIX: `AF_UNIX` stream socket `/tmp/ivory-xl1200-<pid>.sock` (cleaned up on exit)
@@ -232,7 +232,7 @@ Client convenience helpers: `./scripts/xl1200-ctl.sh [--list | --sock PATH] [COM
 | **Input & Media Capture** | `type <text>`, `key <name>`, `keydown <name>`, `keyup <name>`, `mouse <dx> <dy> [btn]`, `serial-rx <ch> <hex>`, `record start <path> [fps] [audio\|no-audio\|color\|bw] \| stop \| status`, `dump <path.pbm>`, `dump-panel <path.ppm>`, `color-dump [head] <path.ppm>` |
 | **Checkpoints & `.snap`** | `ckpt [take [lbl]\|list\|config\|purge\|pin\|unpin\|del\|clear]`, `rewind [id\|-N]`, `goto <instr>`, `save <path>`, `load <path>` |
 
-### COW Checkpoints, Deterministic Replay & `.snap` v2 Binary Format ([snapshot.c](../../emu/src/snapshot.c), [ivory_snapshot.h](../../emu/include/ivory_snapshot.h))
+### COW Checkpoints, Deterministic Replay & `.snap` v2 Binary Format ([snapshot.c](../../emu/src/shell/snapshot.c), [ivory_snapshot.h](../../emu/include/ivory_snapshot.h))
 - **256-Word COW Dirty-Page Checkpoints (`IvoryCheckpointStore`)**: Checkpoints deduplicate unmodified `256`-word Ivory pages across Main RAM, expansion banks (`Mem0..2`), VRAM, ROM, and SCSI overlays using page-hash refcounting, tracking unique page memory and eviction via `--ckpt-max` / `--ckpt-ttl` / `pin`.
 - **Deterministic Input Replay (`rewind` / `goto`)**: Keyboard packets, mouse deltas, serial RX bytes, NMI, warm resets, and timer ticks are logged against `cpu->instr_count` in `store->input_log`. `goto <instr>` locates the nearest preceding checkpoint and deterministically replays logged hardware inputs step-exact up to the requested instruction count.
 - **Sparse `.snap` Binary Format (`IVORY_SNAP_MAGIC = 0x59525649`, `"IVRY"`, v2 with v1 load compatibility)**:

@@ -9,7 +9,7 @@ This document compares the MacIvory coprocessor FEP binaries (`Device-PROM`, `IF
 
 ## 1. Binary Identification
 
-All of these images share the same checksummed **`IFEP prom`** sectioned container format parsed by [`emu/src/loader.c`](../emu/src/loader.c) (30-byte header: 9-byte `"IFEP prom"` magic + LE `u32@9` version number such as `330` → `'J'`, `328` → `'H'`, `325` → `'E'`, `318` → `'>'` + 17-byte tail, LE 5-byte words `[Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>, Tag&CDR]`, 32-bit byte-sum section checksums, and `[entry_vma, 0xFFFFFFFF]` footer):
+All of these images share the same checksummed **`IFEP prom`** sectioned container format parsed by [`emu/src/shell/loader.c`](../emu/src/shell/loader.c) (30-byte header: 9-byte `"IFEP prom"` magic + LE `u32@9` version number such as `330` → `'J'`, `328` → `'H'`, `325` → `'E'`, `318` → `'>'` + 17-byte tail, LE 5-byte words `[Data<7:0>, Data<15:8>, Data<23:16>, Data<31:24>, Tag&CDR]`, 32-bit byte-sum section checksums, and `[entry_vma, 0xFFFFFFFF]` footer):
 
 | Binary Image (Local-Only) | Header (`"IFEP prom"` + `u32@9`) | Sections | Decoded Words | Entry VMA | Target Platform | Role |
 | :--- | :---: | :---: | :---: | :---: | :--- | :--- |
@@ -90,7 +90,7 @@ Rather than emulating MacIvory NuBus coprocessor queues, the from-scratch C11 em
 
 MacIvory FEPFS disk images store every 32-bit word in **Motorola 68k big-endian byte order** (magic `"LBAL"` instead of `"LABL"`), often preceded by a `0x400`-byte Macintosh header and 13 zeroed label pages (`pages 0..12`, with the first valid `"LBAL"` at offset `0x400 + 13 * 1280 = 0x4500`).
 
-The native C11 converter **`ivory-fep-convert`** ([`emu/src/fep_convert.c`](../emu/src/fep_convert.c), also embedded in the emulator GUI and `s7` workbench via [`emu/include/ivory_fep_tools.h`](../emu/include/ivory_fep_tools.h)) non-destructively converts MacIvory images into native XL1200 little-endian `"LABL"` SCSI disk images:
+The native C11 converter **`ivory-fep-convert`** ([`emu/src/shell/fep_convert.c`](../emu/src/shell/fep_convert.c), also embedded in the emulator GUI and `s7` workbench via [`emu/include/ivory_fep_tools.h`](../emu/include/ivory_fep_tools.h)) non-destructively converts MacIvory images into native XL1200 little-endian `"LABL"` SCSI disk images:
 
 ```bash
 # Inspect either a big-endian MacIvory (LBAL) or little-endian XL1200 (LABL) image

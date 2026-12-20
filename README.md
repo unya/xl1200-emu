@@ -95,7 +95,7 @@ Direct Nix and sub-directory `make` commands also work:
 
 ```bash
 nix build                 # result/bin/{ivory-xl1200,libivory_core.so,ivory-fep-convert}
-nix build .#boot-prom     # clean-room Boot PROM v1.1 (custom-rom.dump + split EPROMs + custom-diag.flod)
+nix build .#boot-prom     # clean-room Boot PROM v1.2 (custom-rom.dump + split EPROMs + custom-diag.flod)
 nix build .#windows       # Windows x86_64 unpack-and-run distribution bundle
 nix build .#linux-bundle  # self-contained Linux x86_64 .tar.gz and .run
 nix build .#site          # static website + documentation
@@ -123,7 +123,7 @@ make -C prom inspect
 ```
 
 Build outputs in `prom/build/`:
-- `custom-rom.dump` (`9,975 B`, `1,985` words) — combined `"IFEP prom"` (`u32@9 = 330`, `'J'`) image with 1bpp framebuffer console, 3-second interruptible countdown, interactive SCSI `0..6` boot menu (FEPFS hard disks + ISO-9660 CD-ROMs), and `labl-color-startup-dpn` propagation (`VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37`) for FrameThrower CCU boot.
+- `custom-rom.dump` (`19,075 B`, `3,805` words) — combined `"IFEP prom"` (`u32@9 = 330`, `'J'`) Boot PROM v1.2 image with 1bpp framebuffer console, full 88-key SLB keyboard decode, 3-second interruptible countdown, ESDI + SCSI `0..6` boot menu (FEPFS hard disks + ISO-9660 CD-ROMs), interactive FEPFS formatter, and `labl-color-startup-dpn` propagation (`VMA-BOOT-COLOR-STARTUP-DPN` `0xF8000F37`) for FrameThrower CCU boot.
 - `115988-custom.bin` + `115989-custom.bin` (`64 KiB` each) — split EPROM images matching physical 27C512 layout.
 - `custom-diag.flod` (`509 B`, `76` words) — sample IFEP 328 dynamic overlay (`Show Emulator Info`).
 - `../emu/tests/fixtures/diag-prom.dump` (`5,410 B`) — clean-room diagnostic PROM (`prom/diag/`) used by `test_diff_lockstep` (verified byte-identical via `make -C prom check-diag`).
@@ -206,7 +206,7 @@ scripts/fetch-assets.sh --check       # verify sha256 of local copies (offline)
 All documentation below is also published on the **[GitHub Pages documentation site](https://unya.github.io/xl1200-emu/)** (or preview locally via `make site-serve`):
 
 - **[Project History](docs/HISTORY.md)** — From 2018 manual research through the Rust prototype, the from-scratch C11 reboot, and notes from the agent swarm.
-- **[Engineering Roadmap](docs/ROADMAP.md)** — Completed milestones (x86-64-v3 + strict-W^X JIT acceleration, GUI/`s7`/Windows, symbolic debugger/profiler, `ivasm` assembler, clean-room Boot PROM, sparse RAM expansion, VMEbus/VIC068, console audio, Genera PV `IVPV`/`IVFB`, Univision & FrameThrower color graphics + full 56-bit ASQ LLE & TI `TMS34082` FPU, 1.2G layered-products auto-installer) and remaining next-phase plans (Chaosnet/PCAP/Npcap networking, baseline x86-64/ARM64 portability, optional multithreaded host I/O).
+- **[Engineering Roadmap](docs/ROADMAP.md)** — Completed milestones (x86-64-v3 + strict-W^X JIT & ARMv8.0-A/NEON acceleration, GUI/`s7`/Windows, symbolic debugger/profiler, `ivasm` assembler, clean-room Boot PROM v1.2, sparse RAM expansion, VMEbus/VIC068, console audio, Genera PV `IVPV`/`IVFB`, simultaneous Univision & FrameThrower color graphics + 56-bit ASQ LLE/FPU/AVP, Chaosnet `CHUDP`/PCAP/TAP networking + `tools/gns/`, 1.2G layered-products auto-installer) and remaining optional plans.
 - **[Genera Chaosnet Protocols & Site Bootstrap](docs/chaosnet-protocols-and-site-bootstrap.md)** — Reverse-engineered Genera 8.3 Chaosnet L2 (`0x0804`), Chaos ARP (`0x0806`), 16-byte NCP headers/opcodes, RUT cost rules, and site-bootstrap wire protocols (`WHO-AM-I`, `TIME`, `NAMESPACE`, `STATUS`, `QFILE`/`NFILE`).
 - **[Gabriel Lisp Benchmarks](docs/gabriel-benchmarks.md)** — Side-by-side Gabriel suite timings extracted from MiSTer FPGA ([`GABRIEL.TEXT`](docs/benchmarks/GABRIEL.TEXT)) and `ivory-xl1200` `v0.10` JIT ([`GABRIEL-EMU.TEXT`](docs/benchmarks/GABRIEL-EMU.TEXT)) vs. real Symbolics 3600+IFU, XL1200/MacIvory III, and VLM systems.
 - **[Clean-Room XL1200 Boot PROM & Overlays](docs/custom-boot-prom.md)** — Building and running `prom/` (`custom-rom.dump`, split `115988`/`115989`, 3s interruptible SCSI `0..6` boot menu, 1bpp framebuffer console, and `custom-diag.flod`).

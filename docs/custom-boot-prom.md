@@ -1,12 +1,12 @@
 # XL1200 Boot PROM (`prom/`) & Custom IFEP Overlays
 
-`prom/` implements a clean-room, open-source **Symbolics XL1200 Stage-2 Device PROM (v1.1)** and a sample dynamic IFEP 328 overlay (`custom-diag.flod`) written entirely in 40-bit Ivory Rev 4/4A assembly and assembled with [`tools/ivasm/`](ivory-assembler.md).
+`prom/` implements a clean-room, open-source **Symbolics XL1200 Stage-2 Device PROM (v1.2)** and a sample dynamic IFEP 328 overlay (`custom-diag.flod`) written entirely in 40-bit Ivory Rev 4/4A assembly and assembled with [`tools/ivasm/`](ivory-assembler.md).
 
 On real XL1200 hardware, cold boot runs in two stages:
 1. **Stage-1 Boot ROM** (Cypress **`CY7C291`** PROMs at `0x07FE0000`, CPU cold-reset vector `0x07FE0040`): owns the read-only 64-word `BOOT-COMMUNICATION-AREA` (`0xFFFE0000..0xFFFE003F`, including `*BOOT-PROM-VERSION*` at `+0x0A`), unpacks Stage-2 Device PROM sections into Zone 31 RAM, records Stage-2's version in `BOOT-DEVICE-PROM-VERSION` (`*BOOT-SPY-BLOCK-ADDRESS* + 0x36` = `0xF8000F36`), and enters Stage-2.
 2. **Stage-2 Device PROM** (EPROM pair **`115988`** low + **`115989`** high = 128 KiB `rom.dump`): packaged in the `"IFEP prom"` container format — a 30-byte header starting with the **9-byte** ASCII magic `"IFEP prom"` followed at byte offset **`9`** by a little-endian `uint32_t` version (`330` = `0x0000014A`, whose LSB `0x4A` is ASCII `'J'`, per `cp/fep-file-commands.lisp:1937-1945`).
 
-The assembled Stage-2 firmware (`prom/build/custom-rom.dump`, plus split 64 KiB `115988-custom.bin` and `115989-custom.bin` EPROM images) uses this standard checksummed `"IFEP prom"` (`u32@9 = 330`) container. It loads through [`emu/src/loader.c`](../emu/src/loader.c) and executes unmodified on emulated Merlin-II and WD33C93/WD33C93A SCSI hardware — allowing direct cold boot of user-supplied IFEP kernels from FEPFS hard disks (`FEP7:`–`FEP13:`) or ISO-9660 CD-ROMs (`CART7:`–`CART13:`) without proprietary Device PROM dumps.
+The assembled Stage-2 firmware (`prom/build/custom-rom.dump`, plus split 64 KiB `115988-custom.bin` and `115989-custom.bin` EPROM images) uses this standard checksummed `"IFEP prom"` (`u32@9 = 330`) container. It loads through [`emu/src/shell/loader.c`](../emu/src/shell/loader.c) and executes unmodified on emulated Merlin-II, DP8466 ESDI, and WD33C93/WD33C93A SCSI hardware — allowing direct cold boot of user-supplied IFEP kernels from ESDI disks, FEPFS SCSI hard disks (`FEP7:`–`FEP13:`), or ISO-9660 CD-ROMs (`CART7:`–`CART13:`), plus interactive FEPFS disk formatting, without proprietary Device PROM dumps.
 
 > [!IMPORTANT]
 > **Clean-Room Scope**: `prom/` contains zero Symbolics binaries or proprietary firmware code. It boots **user-supplied** IFEP kernels (such as `i328-kernel.fep` on a FEPFS disk or `I325_BOL.FEP` on a Genera 8.3 distribution CD-ROM) using only documented Merlin-II, SCN2674, WD33C93/WD33C93A, SCN68562, AM9517/8237A, FEPFS, and ISO-9660 hardware and on-disk interfaces.
@@ -45,7 +45,7 @@ make -C prom clean
 ### Build Outputs (`prom/build/` & `emu/tests/fixtures/`)
 | Artifact | Size | Format | Purpose |
 | :--- | :---: | :--- | :--- |
-| `prom/build/custom-rom.dump` | `9,975 B` (`1,985` words) | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM container (`#xF8007162..#xF8007923`, entry `0xF8007162`) |
+| `prom/build/custom-rom.dump` | `19,075 B` (`3,805` words) | `"IFEP prom"` (`u32@9=330`) | Combined Stage-2 Device PROM v1.2 container (entry `0xF8007162`; ESDI + SCSI `0..6` + ISO-9660 CD-ROM + interactive FEPFS formatter + full 88-key SLB decode) |
 | `prom/build/115988-custom.bin` | `65,536 B` | Low 64 KiB EPROM | Physical low-half `115988` EPROM chip image (zero-padded to 64 KiB) |
 | `prom/build/115989-custom.bin` | `65,536 B` | High 64 KiB EPROM | Physical high-half `115989` EPROM chip image (zero-padded to 64 KiB) |
 | `prom/build/custom-diag.flod` | `509 B` (`76` words) | `IFEP overlayH` v1 | Dynamic IFEP 328 overlay (`#xF8001100..#xF800114C`) adding `Show Emulator Info` at `FEP Command:` |
@@ -137,7 +137,7 @@ Every character written via `console-putc` ([`prom/src/console.lisp`](../prom/sr
 `console-init` resets the serial subsystem via `MERLIN_SERIAL_CTRL_PMA` (`0x44014800`: `0x00 → 0x80 → 0xA0`, keeping `NMI_DISABLE_L` bit `<2> = 0` so `h-c-FUNCTION` stays masked during PROM bring-up), initializes DUSCC Ch.A with an **AM9517 / Intel 8237A Ch.0 1 KiB RX DMA ring** in I/O Board 0 SRAM (`0x40004000`), and enables Serial Ch.B TX/RX. All 8-bit peripheral reads (DUSCC, AM9517, WD33C93) use the Merlin-II **two-step `io-read`** protocol (write read-trigger address `0x44017100+r` / `0x44017300+r` / `0x44017900+r`, then read the latched byte from the poll register).
 
 `console-poll-key` checks both channels non-blockingly:
-- **XL1200 SLB Console Keyboard on Ch.A RX (AM9517 Ch.0 DMA ring)**: reads incoming bytes from the `0x40004000` SRAM ring, parses 2-byte `SLB_TYPE_KEY_DOWN` (`0xC0` + 7-bit SLB keycode) wire packets, ignores `KEY_UP` (`0xD0`) and pure Shift modifiers, and decodes digits `'0'..'6'`, `Return`, `Escape`, and any other key (mapped to Space to interrupt the countdown).
+- **XL1200 SLB Console Keyboard on Ch.A RX (AM9517 Ch.0 DMA ring)**: reads incoming bytes from the `0x40004000` SRAM ring, parses 2-byte `SLB_TYPE_KEY_DOWN` (`0xC0` + 7-bit SLB keycode) wire packets, tracks Shift state, and decodes the full 88-key XL1200 SLB keyboard table (`console-decode-slb-key`) for boot menu selection and interactive FEPFS formatting prompts.
 - **Serial Ch.B RX** (`GSR` bit 4, `RXFIFO 0x44017134` via two-step `io-read`): returns raw ASCII bytes for headless serial consoles.
 
 ### 3-Second Countdown & Interactive Menu Transcript
@@ -148,7 +148,7 @@ Timing uses `IVORY_REG_MICROSECOND_CLOCK` (`#o47`, read via `(read-internal-regi
 Example session when interrupted with two FEPFS disks (IDs 0 and 2) and a Genera 8.3 CD-ROM (ID 4) attached:
 
 ```text
-XL1200 Clean-Room SCSI/CD-ROM Boot PROM v1.1
+XL1200 Clean-Room ESDI/SCSI/CD-ROM Boot PROM v1.2
 Press any key within 3s to select SCSI boot device... 3
 PROM: scanning SCSI bus (IDs 0..6)...
 Eligible SCSI boot devices:
@@ -211,13 +211,8 @@ PROM: cache=2, handing off to FEP-STARTUP...
 | :--- | :---: | :--- |
 | `0xF8000100..0xF8000EFF` | `3,584 W` (`0xE00`) | Cold-reset Ivory control stack (`*BOOT-STACK-BASE* = 0xF8000100`, `FP = 0xF8000100`) |
 | `0xF8000F00..0xF8000FFF` | `256 W` | **`BOOT-DATA-AREA` (`*BOOT-SPY-BLOCK-ADDRESS*`)**: `CRASH-ACTION = 2` at `+0x30` (`0xF8000F30`), `BOOT-FEP-KERNEL-DPN` at `+0x35` (`0xF8000F35`), `BOOT-DEVICE-PROM-VERSION` at `+0x36` (`0xF8000F36`, written by Stage-1 Boot ROM and preserved by Stage-2), `VMA-BOOT-COLOR-STARTUP-DPN` at `+0x37` (`0xF8000F37`, populated from `LABL[55]` `labl-color-startup-dpn` with `(unit << 27)` for FrameThrower CCU cold boot) |
-| `0xF8007162..0xF8007923` | `1,985 W` (`9,925 B` payload) | Stage-2 Device PROM v1.1 executable code, string tables, and `font8x8-table` |
-| `0xF8008000..0xF8008014` | `21 W` | PROM runtime globals (active target, block size, stream state, FB cursor, SLB parser state, default target, eligible count) |
-| `0xF8008040..0xF800805B` | `28 W` | `VMA-SCSI-SCAN-TBL`: 7 SCSI targets × 4 words `(kind, boot_loc, blksize, flags)` |
-| `0xF8008100..0xF80082FF` | `512 W` | `VMA-CD-SECTOR-BUF`: 2,048-byte CD-ROM sector / `FEPF` header buffer |
-| `0xF8008400..0xF800853F` | `320 W` | `VMA-RAW-PAGE-BUF`: 1,280-byte raw `LABL` / `FEPP` / `.fep` page buffer |
-| `0xF8008600..0xF80086FF` | `256 W` | `VMA-FEP-PAGE0-BUF`: unpacked 40-bit `.fep` Page 0 descriptor table |
-| `0xF8008800..0xF8008BFF` | `1,024 W` | `VMA-EXTENT-TBL`: up to 512 flattened `(dpn, npages)` disk extents |
+| `0xF8007162..0xF800803E` | `3,805 W` (`19,025 B` payload) | Stage-2 Device PROM v1.2 executable code, string tables, 88-key SLB table, and `font8x8-table` |
+| `0xF800A000..0xF800ABFF` | `3,072 W` | Relocated PROM scratch RAM (globals, SCSI/ESDI scan tables, CD/raw/Page-0/extent buffers — placed safely above `font8x8-table` with a 59,000 B build-size guard in `prom/Makefile`) |
 | `0xF8041000..0xF8041002` | `3 W` | `FEP-COMMUNICATION-AREA` (`FEP-VERSION-NUMBER`, `(FUNCTION FEP-STARTUP)`) |
 | `0xFFFE0000..0xFFFE003F` | `64 W` | Read-Only Wired Boot Comm Area (`*BOOT-SPY-PC*`, `*BOOT-SPY-BLOCK-ADDRESS* = 0xF8000F00`, `*BOOT-PROM-VERSION*`; owned by Stage-1 Boot ROM, never overwritten by Stage-2) |
 
@@ -232,9 +227,11 @@ PROM: cache=2, handing off to FEP-STARTUP...
 | [`prom/src/entry.lisp`](../prom/src/entry.lisp) | Reset vector, Cache Mode 2, video/DUSCC init, Boot Comm & Spy block init, fatal halt |
 | [`prom/src/console.lisp`](../prom/src/console.lisp) | 1bpp VRAM text renderer (`OP_P_DPB`), Serial Ch.B TX/RX, SLB Ch.A keyboard decoder, `read-us-clock` |
 | [`prom/src/font8x8.lisp`](../prom/src/font8x8.lisp) | Clean-room 5×7-in-8×8 LSB-first ASCII bitmap font (`0x20..0x7E`) |
-| [`prom/src/scsi-wd33c93a.lisp`](../prom/src/scsi-wd33c93a.lisp) | WD33C93A + 32 KiB SRAM DMA ring driver (`INQUIRY`, `READ CAPACITY`, `READ(10)`) |
+| [`prom/src/esdi-dp8466.lisp`](../prom/src/esdi-dp8466.lisp) | DP8466 ESDI disk controller driver for XL1200 ESDI boot |
+| [`prom/src/scsi-wd33c93a.lisp`](../prom/src/scsi-wd33c93a.lisp) | WD33C93A + 32 KiB SRAM DMA ring driver (`INQUIRY`, `READ CAPACITY`, `READ(10)`, `WRITE(10)`) |
 | [`prom/src/fep-loader.lisp`](../prom/src/fep-loader.lisp) | Shared `.fep` Page 0 parser, 20-byte tag-first unpacker, ones-complement checksum |
 | [`prom/src/fepfs-boot.lisp`](../prom/src/fepfs-boot.lisp) | Multi-target `LABL`/`FEPF`/`FEPP` probe, `labl-color-startup-dpn` propagation (`0xF8000F37`), and `FEP<7+tid>:` disk loader |
+| [`prom/src/fepfs-format.lisp`](../prom/src/fepfs-format.lisp) | Interactive on-target FEPFS disk formatter (`LABL` / `FEPDIR` creation) |
 | [`prom/src/iso9660-boot.lisp`](../prom/src/iso9660-boot.lisp) | Multi-target ISO-9660 LBA 17/16 probe and `CART<7+tid>:` 2,048B → 1,280B reblocker |
 | [`prom/src/boot-main.lisp`](../prom/src/boot-main.lisp) | 3s countdown, SCSI `0..6` scanner, interactive selection menu, `FEP-STARTUP` handoff |
 | [`prom/overlays/ifep328-sdk.lisp`](../prom/overlays/ifep328-sdk.lisp) | IFEP 328 Kernel UID, resident service indirect cells, and hardware PMA constants |

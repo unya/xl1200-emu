@@ -3,13 +3,13 @@
 > **Status: Optional / Hypothetical Design Plan (`[TODO]`, Tier 3 / Stretch)** — Not currently scheduled for implementation. Recorded as an architectural reference if profiling later reveals host-I/O stalls (network polling, slow storage, or heavy VME graphics command lists) impacting CPU throughput or interactive UI/audio responsiveness. See [`docs/ROADMAP.md`](../ROADMAP.md) for overall sequencing.
 
 **Target Emulator:** C11 XL1200 Emulator (`emu/`)  
-**Key Reference Files:** [`emu/src/main.c`](../../emu/src/main.c), [`emu/src/merlin.c`](../../emu/src/merlin.c), [`emu/include/ivory_asm_offsets.h`](../../emu/include/ivory_asm_offsets.h), [`emu/src/sdl_audio.c`](../../emu/src/sdl_audio.c), [`emu/src/vme_univision.c`](../../emu/src/vme_univision.c)
+**Key Reference Files:** [`emu/src/shell/main.c`](../../emu/src/shell/main.c), [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c), [`emu/include/ivory_asm_offsets.h`](../../emu/include/ivory_asm_offsets.h), [`emu/src/ui/sdl_audio.c`](../../emu/src/ui/sdl_audio.c), [`emu/src/vme/vme_univision.c`](../../emu/src/vme/vme_univision.c)
 
 ---
 
 ## 1. Motivation & Scope
 
-Today, `emu_thread_main` in [`emu/src/main.c`](../../emu/src/main.c) executes the Ivory CPU, `merlin_tick()`, SCSI/serial/console stepping, VME peripheral ticks, and `eth_82586_poll_rx()` sequentially on a single emulation thread under `rt->state_mu` (while the main thread owns SDL3 rendering, `microui`, `s7`, non-blocking Debug IPC, and `serial_host` polling, and SDL3's audio thread runs `sdl_audio.c` via a lock-free SPSC ring).
+Today, `emu_thread_main` in [`emu/src/shell/main.c`](../../emu/src/shell/main.c) executes the Ivory CPU, `merlin_tick()`, SCSI/serial/console stepping, VME peripheral ticks, and `eth_82586_poll_rx()` sequentially on a single emulation thread under `rt->state_mu` (while the main thread owns SDL3 rendering, `microui`, `s7`, non-blocking Debug IPC, and `serial_host` polling, and SDL3's audio thread runs `sdl_audio.c` via a lock-free SPSC ring).
 
 Moving additional peripherals or host I/O onto separate worker threads introduces a specific set of architectural, memory-ordering, ABI, and determinism challenges in `emu/`. This document catalogs those constraints and defines the cleanest host-shell-only offloading architecture should multithreaded I/O ever be pursued.
 
@@ -18,7 +18,7 @@ Moving additional peripherals or host I/O onto separate worker threads introduce
 ## 2. Architectural Challenges & Invariants
 
 ### 2.1 Stop-the-World Quiescence (Hot-Reload, Snapshots, Checkpoints, Reset)
-Right now, `emu_thread_main` in [`emu/src/main.c`](../../emu/src/main.c#L1793-L1955) is the single writer holding `rt->state_mu` around CPU execution, `merlin_tick`, and `eth_82586_poll_rx`. The SDL main thread, Debug IPC, and `s7` scripts simply acquire `state_mu` to pause, reset, save/load `.snap` files, take COW checkpoints, or hot-reload `libivory_core.so`.
+Right now, `emu_thread_main` in [`emu/src/shell/main.c`](../../emu/src/shell/main.c#L1793-L1955) is the single writer holding `rt->state_mu` around CPU execution, `merlin_tick`, and `eth_82586_poll_rx`. The SDL main thread, Debug IPC, and `s7` scripts simply acquire `state_mu` to pause, reset, save/load `.snap` files, take COW checkpoints, or hot-reload `libivory_core.so`.
 
 With async peripheral threads, every barrier operation requires a **quiescence protocol** across *all* worker threads:
 - **Hot-reload (`dlclose`/`dlopen` of `libivory_core.so`)**: If any peripheral thread is still executing inside core code when `dlclose()` runs, the process crashes immediately.
@@ -31,8 +31,8 @@ On the XL1200, Console/Serial (AM9517), SCSI (WD33C93A), and Ethernet (i82586) a
 - **40-bit `IvoryWord` atomicity & lock ordering**: Concurrent CPU MMIO and peripheral state mutation require either per-device locks or lock-free SPSC queues separating the **bus-facing register shadow** from **worker state**, carefully preventing lock-order inversions (CPU → device lock vs. worker → bus/IRQ lock).
 
 ### 2.3 Lockless IRQ Aggregation, ASM Fast Path & Idle-Yield Wakeups
-- **Hot-loop IRQ polling**: [`emu/src/merlin.c`](../../emu/src/merlin.c#L685-L691) recomputes `board->irq_active_cached = merlin_pending_irqs(board) & board->irq_ctrl.raw` non-atomically, and the x86-64 Zen 4 ASM loop reads `BOARD_OFF_IRQ_CACHED` and `BOARD_OFF_DMA_PENDING` directly ([`emu/include/ivory_asm_offsets.h`](../../emu/include/ivory_asm_offsets.h#L94-L95)). With multiple writers, plain recomputation drops IRQ edges; concurrent sources require an atomic per-source `irq_pending_mask` (`atomic_fetch_or`/`atomic_fetch_and`) plus atomic recomputation of `irq_active_cached` whenever either `irq_pending_mask` or `irq_ctrl` changes.
-- **Waking a yielded CPU**: Both hardware idle yield and `IVPV` idle yield park `emu_thread_main` in `emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, wait_us)` ([`emu/src/main.c`](../../emu/src/main.c#L1966-L2052)). Async peripherals raising an IRQ must signal `wake_cv` without deadlocking on `state_mu`, and the activity counters inspected by `slice_idle` (`scsi.activity_count`, `eth.{tx,rx}_packets`, `mmio_activity_count`) must be atomic and block idle yielding while async work is in flight.
+- **Hot-loop IRQ polling**: [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c#L685-L691) recomputes `board->irq_active_cached = merlin_pending_irqs(board) & board->irq_ctrl.raw` non-atomically, and the x86-64 Zen 4 ASM loop reads `BOARD_OFF_IRQ_CACHED` and `BOARD_OFF_DMA_PENDING` directly ([`emu/include/ivory_asm_offsets.h`](../../emu/include/ivory_asm_offsets.h#L94-L95)). With multiple writers, plain recomputation drops IRQ edges; concurrent sources require an atomic per-source `irq_pending_mask` (`atomic_fetch_or`/`atomic_fetch_and`) plus atomic recomputation of `irq_active_cached` whenever either `irq_pending_mask` or `irq_ctrl` changes.
+- **Waking a yielded CPU**: Both hardware idle yield and `IVPV` idle yield park `emu_thread_main` in `emu_cond_timedwait_us(&rt->wake_cv, &rt->state_mu, wait_us)` ([`emu/src/shell/main.c`](../../emu/src/shell/main.c#L1966-L2052)). Async peripherals raising an IRQ must signal `wake_cv` without deadlocking on `state_mu`, and the activity counters inspected by `slice_idle` (`scsi.activity_count`, `eth.{tx,rx}_packets`, `mmio_activity_count`) must be atomic and block idle yielding while async work is in flight.
 
 ### 2.4 Determinism, Replay, Puppet E2E & Guest Timing Assumptions
 This is typically the hardest correctness problem:
@@ -41,7 +41,7 @@ This is typically the hardest correctness problem:
 - **Required mitigation**: Any asynchronous peripheral MUST support a **synchronous / deterministic mode** (or virtual-clock completion timestamps) automatically enforced whenever `--clock deterministic`, `--steps`, or `--puppet` is active.
 
 ### 2.5 Synchronous Register Side Effects vs. Slow Backend Work
-Merlin-II's I/O Board 0 chips (DUSCC, AM9517, WD33C93A) share the **two-step polled read/write latch** (`board->io0_polled_latch`, [`emu/src/merlin.c`](../../emu/src/merlin.c#L1244-L1275)). Because the CPU reads the latched byte on the immediately following instruction, MMIO register reads and writes themselves MUST remain **synchronous** with the CPU — only slow backing operations (host socket/TAP/`libslirp` polling, disk `pread`/`pwrite`, or long VME graphics command lists) can run asynchronously behind a queue.
+Merlin-II's I/O Board 0 chips (DUSCC, AM9517, WD33C93A) share the **two-step polled read/write latch** (`board->io0_polled_latch`, [`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c#L1244-L1275)). Because the CPU reads the latched byte on the immediately following instruction, MMIO register reads and writes themselves MUST remain **synchronous** with the CPU — only slow backing operations (host socket/TAP/`libslirp` polling, disk `pread`/`pwrite`, or long VME graphics command lists) can run asynchronously behind a queue.
 
 ### 2.6 Core ABI, Frozen Struct Sizes & Cross-Platform Boundary
 `libivory_core.so` currently links **only `libm` and `libc`** (zero OS threading dependencies, zero writable `.data`/`.bss` in `core/*.o`) and enforces frozen layout sizes (`sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`) across Linux LP64 and Windows MinGW-w64 LLP64:

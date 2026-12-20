@@ -13,15 +13,15 @@ To keep `libivory_core.so` hot-reloadable and portable across Linux, macOS, and 
 
 | Layer | Source Files | Responsibility |
 | :--- | :--- | :--- |
-| **Core Devices (`libivory_core.so` / `.dll`)** | [`merlin.c`](../../emu/src/merlin.c), [`vme_bus.c`](../../emu/src/vme_bus.c), [`vme_univision.c`](../../emu/src/vme_univision.c), [`vme_framethrower.c`](../../emu/src/vme_framethrower.c) + `ft_{hle,asq_lle,fpu_34082,snapshot}.c`, [`vme_ivpv.c`](../../emu/src/vme_ivpv.c), [`vme_ivfb.c`](../../emu/src/vme_ivfb.c), [`nvram_mk48t02.c`](../../emu/src/nvram_mk48t02.c), [`scsi_wd33c93.c`](../../emu/src/scsi_wd33c93.c), [`eth_82586.c`](../../emu/src/eth_82586.c), [`console_hw.c`](../../emu/src/console_hw.c) | Bus decode, 82C54 PIT, VMEbus/VIC068 bridge + expansion cards (Univision, FrameThrower HLE/LLE/FPU, `IVPV`, `IVFB`), MK48T02 NVRAM/TOD, WD33C93A SCSI state machine + streaming 64-bit disk/CD/tape I/O, Intel 82586 DMA/descriptor engine, DUSCC + 8237A + VRAM + SLB protocol. Zero platform networking or GUI headers. |
-| **Host Backends & Loader (`ivory-xl1200` shell)** | [`eth_slirp.c`](../../emu/src/eth_slirp.c), [`eth_tap_linux.c`](../../emu/src/eth_tap_linux.c), [`serial_host.c`](../../emu/src/serial_host.c), [`pv_rpc_host.c`](../../emu/src/pv_rpc_host.c), [`sdl_audio.c`](../../emu/src/sdl_audio.c), [`loader.c`](../../emu/src/loader.c) | User-mode `libslirp` NAT, Linux `/dev/net/tun` TAP & `AF_PACKET` raw Ethernet, portable 2-channel serial transports (`script`, TCP listen/connect, POSIX `AF_UNIX` / Win32 Named Pipe, TX capture file), `IVPV` host RPC/`HOST:` DMA/sidecar engine, SDL3 console beeper + `.wav` sidecar, and `"IFEP prom"` split/combined Boot PROM loading. |
-| **Standalone Media Tool** | [`fep_convert.c`](../../emu/src/fep_convert.c) ([`ivory_fep_tools.h`](../../emu/include/ivory_fep_tools.h)) | `ivory-fep-convert` CLI & shared library functions for MacIvory→XL1200 FEPFS conversion, blank/FEPFS disk creation, SIMH `.tap` creation, and image inspection. |
+| **Core Devices (`libivory_core.so` / `.dll`)** | [`merlin.c`](../../emu/src/merlin/merlin.c), [`merlin_io_board.c`](../../emu/src/merlin/merlin_io_board.c), [`esdi_dp8466.c`](../../emu/src/merlin/esdi_dp8466.c), [`vme_bus.c`](../../emu/src/vme/vme_bus.c), [`vme_univision.c`](../../emu/src/vme/vme_univision.c), [`vme_framethrower.c`](../../emu/src/ft/vme_framethrower.c) + `ft/*.c`, [`vme_ivpv.c`](../../emu/src/vme/vme_ivpv.c), [`vme_ivfb.c`](../../emu/src/vme/vme_ivfb.c), [`nvram_mk48t02.c`](../../emu/src/merlin/nvram_mk48t02.c), [`scsi_wd33c93.c`](../../emu/src/merlin/scsi_wd33c93.c), [`eth_82586.c`](../../emu/src/merlin/eth_82586.c), [`console_hw.c`](../../emu/src/merlin/console_hw.c) | Bus decode, 82C54 PIT, 1–3 I/O boards, DP8466 ESDI, VMEbus/VIC068 bridge + slave buffer + expansion cards (Univision, FrameThrower LLE/FPU/AVP/HLE, `IVPV`, `IVFB`), MK48T02 NVRAM/TOD, WD33C93A SCSI-2 + streaming 64-bit disk/CD/tape I/O, Intel 82586 DMA/descriptor engine, DUSCC (incl. sync HDLC/modem) + 8237A + VRAM + SLB protocol. Zero platform networking or GUI headers. |
+| **Host Backends & Loader (`ivory-xl1200` shell)** | [`eth_slirp.c`](../../emu/src/net/eth_slirp.c), [`eth_tap_linux.c`](../../emu/src/net/eth_tap_linux.c), [`eth_tap_win.c`](../../emu/src/net/eth_tap_win.c), [`eth_chaos_udp.c`](../../emu/src/net/eth_chaos_udp.c), [`eth_mux.c`](../../emu/src/net/eth_mux.c), [`eth_pcap.c`](../../emu/src/net/eth_pcap.c), [`serial_host.c`](../../emu/src/shell/serial_host.c), [`pv_rpc_host.c`](../../emu/src/shell/pv_rpc_host.c), [`ft_video_in.c`](../../emu/src/ft/ft_video_in.c), [`sdl_audio.c`](../../emu/src/ui/sdl_audio.c), [`loader.c`](../../emu/src/shell/loader.c) | User-mode `libslirp` NAT, Linux/Windows TAP, Chaosnet UDP (`CHUDP`/`cbridge`), EtherType mux, dynamic `libpcap`/Npcap, portable 2-channel serial transports (incl. sync HDLC/modem), `IVPV` host RPC/`HOST:` DMA/sidecar engine, live FrameThrower AVP video I/O, SDL3 console beeper + `.wav` sidecar, and `"IFEP prom"` split/combined Boot PROM loading. |
+| **Standalone Media Tool** | [`fep_convert.c`](../../emu/src/shell/fep_convert.c) ([`ivory_fep_tools.h`](../../emu/include/ivory_fep_tools.h)) | `ivory-fep-convert` CLI & shared library functions for MacIvory→XL1200 FEPFS conversion, blank/FEPFS disk creation, SIMH `.tap` creation, and image inspection. |
 
 ---
 
-## 2. Merlin-II Motherboard Hub ([`emu/src/merlin.c`](../../emu/src/merlin.c))
+## 2. Merlin-II Motherboard Hub ([`emu/src/merlin/merlin.c`](../../emu/src/merlin/merlin.c))
 
-`MerlinBoard` (declared in [`emu/include/ivory_emu.h`](../../emu/include/ivory_emu.h)) owns the C-Bus core registers, 82C54 PIT, MK48T02 NVRAM, I/O Board 0 64-KWord DMA SRAM, WD33C93A SCSI controller, Intel 82586 Ethernet controller, DP8466 ESDI stub, and VIC068/VMEbus register storage, and dispatches console/serial/VRAM traffic to `Xl1200Console`.
+`MerlinBoard` (declared in [`emu/include/ivory_emu.h`](../../emu/include/ivory_emu.h)) owns the C-Bus core registers, 82C54 PIT, MK48T02 NVRAM, I/O Board 0 64-KWord DMA SRAM, WD33C93A SCSI controller, DP8466 ESDI disk controller ([`esdi_dp8466.c`](../../emu/src/merlin/esdi_dp8466.c)), Intel 82586 Ethernet controller, optional expansion I/O Boards 1–2 ([`merlin_io_board.c`](../../emu/src/merlin/merlin_io_board.c), supporting up to 3 total I/O boards), and VIC068/VMEbus register storage (including the VME Slave Buffer), and dispatches console/serial/VRAM traffic to `Xl1200Console`.
 
 ### 2.1 Bus Dispatch & Lifecycle API
 
@@ -33,13 +33,13 @@ To keep `libivory_core.so` hot-reloadable and portable across Linux, macOS, and 
 
 - **Event-Driven DMA (`dma_service_pending`) & Idle Serial Pacing**: `merlin_tick()` skips SCSI and console 8237A DMA scans on ticks where neither controller has armed transfers, gates `pit_sync_mirror()` on armed/state transitions, skips `duscc_update_irqs()` when no bytes were polled, and divides idle `serial_cb.poll_rx_byte` polling to `64 µs` while keeping active bursts and `--serial-b script` latency at `0 µs`.
 - **Cached Interrupt State (`irq_active_cached`)**: Recomputed only when `int_pending` or `int_enable` changes; `merlin_high_prio_irq_asserted()` and `merlin_low_prio_irq_asserted()` mask `board->irq_active_cached` directly in the CPU loop.
-- **Non-Syncing Memory Fast Paths (`io_sram`, Monochrome VRAM & VME VRAM)**: `cpu_pma_needs_mmio_sync()` (`emu/src/cpu.c`) classifies pure memory arrays — main/expansion RAM, Boot PROM/comm, I/O Board 0 SRAM (`0x40000000..0x4000FFFF`), on-board 1bpp monochrome VRAM (`0x48000000..0x4807FFFF`), and VME cards' `is_nosync_vram` linear VRAM/DP apertures — as non-side-effecting. `BLOCK-*`, `MEMORY-*`, and Lisp accesses targeting these ranges bypass `merlin_tick()` timer flushes and ASM/JIT slow-trampoline exits, while control/register MMIO (`0x08000000..0x0FFFFFFF`, `0x40010000..0x47FFFFFF`, and non-VRAM VME registers) remains strictly synchronized.
+- **Non-Syncing Memory Fast Paths (`io_sram`, Monochrome VRAM & VME VRAM)**: `cpu_pma_needs_mmio_sync()` (`emu/src/cpu/cpu.c`) classifies pure memory arrays — main/expansion RAM, Boot PROM/comm, I/O Board 0 SRAM (`0x40000000..0x4000FFFF`), on-board 1bpp monochrome VRAM (`0x48000000..0x4807FFFF`), and VME cards' `is_nosync_vram` linear VRAM/DP apertures — as non-side-effecting. `BLOCK-*`, `MEMORY-*`, and Lisp accesses targeting these ranges bypass `merlin_tick()` timer flushes and ASM/JIT slow-trampoline exits, while control/register MMIO (`0x08000000..0x0FFFFFFF`, `0x40010000..0x47FFFFFF`, and non-VRAM VME registers) remains strictly synchronized.
 - **Idle Timer Prediction & Mode-0 Timer Horizon Optimization**: `merlin_us_until_next_timer_irq()` computes the exact microsecond horizon until the next enabled 82C54 Counter 2 (`10 MHz`), cascaded Counter 1→0 (`1 MHz`), or C-Bus interval timer IRQ, allowing the shell to sleep cleanly during Genera idle loops instead of busy-spinning. In active execution, `cpu_compute_horizon_us()` caps deterministic batches at `1,024 µs` (`256 µs` when VME/Ethernet polling is active) and honors 82C54 Mode-0/1/4/5 latch semantics: once a Mode-0/1/4/5 channel's `OUT` is already HIGH (as used by Genera's periodic and interval timers), `OUT` remains asserted until reprogrammed via MMIO (which flushes timers), so only still-counting channels bound the batch horizon; periodic Modes 2/3 retain a `1 µs` bound because they can toggle `OUT` `1 → 0` autonomously.
 - **Run-Light Activity Latch**: Tracks `MERLIN_LEDS_PMA` (`0x0A000000`) specifically on `U1` bit `0x02` (process activity, ignoring the 2 Hz `U0` heartbeat bit `0x01`) for accurate GUI status-bar activity indication.
 
 ---
 
-## 3. Mostek MK48T02 NVRAM & BCD TOD Clock ([`emu/src/nvram_mk48t02.c`](../../emu/src/nvram_mk48t02.c))
+## 3. Mostek MK48T02 NVRAM & BCD TOD Clock ([`emu/src/merlin/nvram_mk48t02.c`](../../emu/src/merlin/nvram_mk48t02.c))
 
 `Mk48t02Nvram` emulates the 2,048-byte battery-backed Timekeeper at `0x09000000..0x090007FF`:
 - **NVRAM Persistence**: `nvram_mk48t02_load_file()` and `nvram_mk48t02_save_file()` load/persist the exact 2,048-byte image (`MK48T02_SIZE_BYTES`). `nvram_mk48t02_init()` seeds Merlin cookies `0x55, 0xAA, 1, 16` at `+1..+4` and the 6-byte Symbolics MAC (`08:00:05:00:00:01` default) at `+0x20..+0x25`.
@@ -47,7 +47,7 @@ To keep `libivory_core.so` hot-reloadable and portable across Linux, macOS, and 
 
 ---
 
-## 4. WD33C93A SCSI Controller & Streaming Media ([`emu/src/scsi_wd33c93.c`](../../emu/src/scsi_wd33c93.c))
+## 4. WD33C93A SCSI Controller & Streaming Media ([`emu/src/merlin/scsi_wd33c93.c`](../../emu/src/merlin/scsi_wd33c93.c))
 
 `Wd33c93Scsi` implements a multi-target SCSI bus (targets `0..6`, initiator ID `7`) without ever loading whole disk images into RAM:
 
@@ -69,38 +69,39 @@ To keep `libivory_core.so` hot-reloadable and portable across Linux, macOS, and 
 
 ## 5. Intel 82586 Ethernet & Host Networking Backends
 
-### 5.1 Core Controller ([`emu/src/eth_82586.c`](../../emu/src/eth_82586.c))
+### 5.1 Core Controller ([`emu/src/merlin/eth_82586.c`](../../emu/src/merlin/eth_82586.c))
 
 `Eth82586` is a pure ISO C11 implementation (zero OS headers, zero mutable statics) driven by `0x44016000 <7:5>` and sharing `MerlinBoard.io0_sram`:
 - **Full Descriptor Pipeline**: Parses `SCP` (default byte address `0x01FFF4`) → `ISCP` → `SCB` → `CBL` (`NOP`, `IA-SETUP`, `CONFIGURE`, `MC-SETUP`, `TRANSMIT` with chained `TBD`s, `TDR`, `DUMP` 170B, `DIAGNOSE`) and `RFA` (`RFD`/`RBD` chains).
 - **Address Filtering & Loopback**: Implements unicast (`IA`), broadcast, 64-bit Ethernet CRC-32 multicast hash filtering, promiscuous mode, and internal/external loopback (`ETH_82586_CTRL_INHIBIT_LOOPBACK` + `CONFIGURE` byte 3).
 - **Host Callback Bridge (`EthHostCallbacks`)**: All wire TX/RX goes exclusively through `on_tx_frame(ctx, frame, len)` and `poll_rx_frame(ctx, dst, cap)`.
 
-### 5.2 User-Mode NAT Backend ([`emu/src/eth_slirp.c`](../../emu/src/eth_slirp.c))
+### 5.2 User-Mode NAT Backend ([`emu/src/net/eth_slirp.c`](../../emu/src/net/eth_slirp.c))
 
 - Wraps `libslirp` inside the shell (compiled when `HAVE_LIBSLIRP` is enabled), providing zero-privilege TCP/UDP/ICMP NAT networking for Genera (e.g., Chaos-over-IP, Telnet, FTP, DNS) without root or TAP configuration.
 - Portable across POSIX (`poll`) and Windows/MinGW-w64 (`Winsock2` + `WSAPoll`, omitting `POLLPRI` which triggers `WSAEINVAL` on Windows).
 - Uses an `EmuMutex`-guarded 64-slot RX ring (`2,048` bytes/frame) and up to 16 `libslirp` monotonic timers backed by `emu_mono_ns()`.
 
-### 5.3 Linux TAP & Raw `AF_PACKET` Backend ([`emu/src/eth_tap_linux.c`](../../emu/src/eth_tap_linux.c))
+### 5.3 Linux/Windows TAP, `AF_PACKET`, Dynamic PCAP/Npcap & Chaosnet UDP (`CHUDP` + `eth_mux`)
 
-- **`eth_tap_linux_open_tap(ifname, ...)`**: Opens `/dev/net/tun` with `IFF_TAP | IFF_NO_PI` in non-blocking mode for bridged L2 host networking (ideal for native Chaosnet or local LAN access).
-- **`eth_tap_linux_open_packet(ifname, ...)`**: Opens a raw `AF_PACKET` / `SOCK_RAW` (`ETH_P_ALL`) socket bound to a host NIC, filtering out `PACKET_OUTGOING` echoes on RX.
-- Compiled only on Linux (`#ifdef __linux__`); cleanly stubbed on non-Linux hosts so `libivory_core` remains 100% portable.
+- **Linux TAP & `AF_PACKET` ([`eth_tap_linux.c`](../../emu/src/net/eth_tap_linux.c))**: Opens `/dev/net/tun` (`IFF_TAP | IFF_NO_PI`, including pre-existing user-owned persistent TAPs) or raw `AF_PACKET` / `SOCK_RAW` (`ETH_P_ALL`) bound to a `veth` or host NIC, filtering out `PACKET_OUTGOING` echoes on RX.
+- **Windows TAP ([`eth_tap_win.c`](../../emu/src/net/eth_tap_win.c))**: Native TAP-Windows6 adapter attachment on Windows hosts.
+- **Dynamic `libpcap` / Npcap ([`eth_pcap.c`](../../emu/src/net/eth_pcap.c))**: Dynamically loads `libpcap.so` (Linux) or `wpcap.dll` (Windows Npcap) via `emu_dlopen` so there is no mandatory runtime DLL dependency.
+- **Chaosnet UDP (`CHUDP`) & EtherType Mux ([`eth_chaos_udp.c`](../../emu/src/net/eth_chaos_udp.c), [`eth_mux.c`](../../emu/src/net/eth_mux.c))**: Connects EtherType `0x0804` Chaosnet frames to an external `cbridge` or [`tools/gns/`](../../tools/gns/) server over UDP (default port `42042`), and optionally multiplexes IPv4/ARP (`0x0800`/`0x0806` → `libslirp`) with Chaosnet (`0x0804` → `CHUDP`) in a single zero-privilege hybrid interface.
 
 ---
 
 ## 6. Console, DUSCC/8237A Serial & Host Serial Backends
 
-### 6.1 Console Hardware ([`emu/src/console_hw.c`](../../emu/src/console_hw.c))
+### 6.1 Console Hardware ([`emu/src/merlin/console_hw.c`](../../emu/src/merlin/console_hw.c))
 
 `Xl1200Console` implements:
-- **Monochrome VRAM (`0x48000000..0x4807FFFF`)**: 512 KWords (`1152×880` visible, 64-word stride, LSB-leftmost; classified as non-syncing memory in `cpu_pma_needs_mmio_sync()` so framebuffer blits stay off the timer-sync slow path), `VIDEO_VPOS` (`0x44024000`), `VIDEO_CTRL` (`0x4402C000`, BOW/WOB polarity, enable, forced black, audio enable `<3>` and pitch `<4>`), and Signetics SCN2674 AVDC (`0x4402D000..1`). Default GUI overscan crop trims to `1084×812` at `(34, 34)`.
-- **Signetics SCN26562/68562 DUSCC** (`0x44017000/7100`) and **Intel 8237A 4-Channel DMAC** (`0x44017200/7300`), plus `MERLIN_SERIAL_CTRL_PMA` (`0x44014800`).
-- **SLB Keyboard/Mouse Serializer**: `slb_enqueue_wire_bytes()` encodes 16-bit SLB logical events into authentic 1-byte (`MOUSE-SWITCH`, `MOUSE-MOVE`, `SERIAL-WINDOW`) and 2-byte (`KEY-DOWN`, `KEY-UP`, `ALL-KEYS-UP`, `STATUS`, `SERIAL-IN`) wire frames onto DUSCC Channel A RX / DMAC Channel 0, and decodes host-bound `0x92` (`%CONSOLE-SET-VOLUME`, 6-bit attenuation) commands for `sdl_audio.c`.
+- **Monochrome VRAM (`0x48000000..0x4807FFFF`)**: 512 KWords (`1152×880` visible, 64-word stride, LSB-leftmost; classified as non-syncing memory in `cpu_pma_needs_mmio_sync()` so framebuffer blits stay off the timer-sync slow path), `VIDEO_VPOS` (`0x44024000`), `VIDEO_CTRL` (`0x4402C000`, BOW/WOB polarity, enable, forced black, audio enable `<3>` and pitch `<4>`), and Signetics SCN2674 AVDC (`0x4402D000..1`). Default GUI overscan crop trims to `1024×846` at `(61, 18)` (`1024×874` with the 28 px LED bezel), matching Genera's `tv:main-screen` and `tv:who-line-screen`.
+- **Signetics SCN26562/68562 DUSCC** (`0x44017000/7100`, including synchronous HDLC/modem framing) and **Intel 8237A 4-Channel DMAC** (`0x44017200/7300`), plus `MERLIN_SERIAL_CTRL_PMA` (`0x44014800`).
+- **SLB Keyboard/Mouse/Brightness Serializer**: `slb_enqueue_wire_bytes()` encodes 16-bit SLB logical events into authentic 1-byte (`MOUSE-SWITCH`, `MOUSE-MOVE`, `SERIAL-WINDOW`) and 2-byte (`KEY-DOWN`, `KEY-UP`, `ALL-KEYS-UP`, `STATUS`, `SERIAL-IN`) wire frames onto DUSCC Channel A RX / DMAC Channel 0, and decodes host-bound `0x92` (`%CONSOLE-SET-VOLUME`, 6-bit attenuation), brightness, and SLB serial commands.
 - **Serial Host Callback Interface**: Routes Channel A/B TX bytes, RX polling, and live modem status (`ICTSR<3:0>`: DCD/CTS/DSR) through `Xl1200SerialCallbacks` (`console_hw_set_serial_callbacks()`).
 
-### 6.2 Portable 2-Channel Host Serial Backend ([`emu/include/ivory_serial_host.h`](../../emu/include/ivory_serial_host.h), [`emu/src/serial_host.c`](../../emu/src/serial_host.c))
+### 6.2 Portable 2-Channel Host Serial Backend ([`emu/include/ivory_serial_host.h`](../../emu/include/ivory_serial_host.h), [`emu/src/shell/serial_host.c`](../../emu/src/shell/serial_host.c))
 
 `Xl1200SerialHost` bridges `console_hw.c`'s `Xl1200SerialCallbacks` (called from `emu_thread`) to Main-Thread non-blocking host I/O via lock-free 16,384-byte SPSC rings (`XL1200_SERIAL_RING_SIZE = 16384U`, `Xl1200SerialRing` `tx_ring`/`rx_ring`) and `emu_ipc.h`. Channel 0 (DUSCC Ch.A) and Channel 1 (DUSCC Ch.B) are configured independently via `--serial-a <spec>` / `--serial-b <spec>` or `s7` `:serial-a` / `:serial-b`:
 
@@ -119,7 +120,7 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
 
 ## 7. Shared Merlin-II VMEbus & Expansion Cards
 
-### 7.1 VMEbus & Cypress VIC068 Bridge ([`emu/src/vme_bus.c`](../../emu/src/vme_bus.c))
+### 7.1 VMEbus & Cypress VIC068 Bridge ([`emu/src/vme/vme_bus.c`](../../emu/src/vme/vme_bus.c))
 `VmeBus` implements the shared Merlin-II VMEbus and Cypress VIC068A bridge inside `libivory_core` with zero writable static globals:
 - **8-Slot Card Registry & Fast Bus Masks**: Up to `VME_MAX_DEVICES` (8) cards attach via `vme_bus_register()` with A16/A24/A32 address-space masks, base/size windows, and `VmeDeviceOps` callbacks (`read`, `write`, `tick`, `reset`, `destroy`, `pending_irq_mask`, `ack_irq`, `get_display_info`, `render_rgba`, and optional `is_nosync_vram`). `irq_slot_mask` and `tick_slot_mask` give `vme_bus_pending_merlin_irqs()` and `vme_bus_tick()` O(1) fast returns when no IRQ-capable or ticked cards are present.
 - **Non-Syncing VRAM Query (`VmeDeviceOps::is_nosync_vram`)**: Cards with pure linear framebuffer or drawing-processor VRAM apertures implement `is_nosync_vram(ctx, vme_addr)`, queried through `vme_bus_is_nosync_vram()` and `vme_bus_direct_pma_is_nosync_vram()` from `cpu_pma_needs_mmio_sync()`. Direct VME writes/reads inside these VRAM windows avoid unnecessary timer flushes and ASM/JIT exits, while control, cursor, doorbell, and IRQ registers continue to force full MMIO synchronization.
@@ -127,17 +128,17 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
 - **BERR, IRQ1–7 & IACK**: Unmapped VME addresses assert VIC068 `BESR` bus errors (`BERR`). Cards raise VME IRQ1–7 lines routed through VIC068 `ICR1..ICR7` masks and release-on-acknowledge (`IACK`) vector readback (vector `0x5F` is reserved/forbidden).
 - **Hot-Reload & Snapshots**: `vme_bus_rebind_ops()` restores stateless card `VmeDeviceOps` pointers across `dlopen`/`LoadLibraryA` core reloads; `.snap` v2 archives serialize every attached card inside `VME0` chunks.
 
-### 7.2 Univision UDC-3400 Color Graphics Board ([`emu/src/vme_univision.c`](../../emu/src/vme_univision.c))
+### 7.2 Univision UDC-3400 Color Graphics Board ([`emu/src/vme/vme_univision.c`](../../emu/src/vme/vme_univision.c))
 - **Address & CLI/Config**: Default VME A32 base `0x90000000` (16 MiB window, IRQ4 vector `0x90`); enabled via `--color univision[:<hex>]` or `--vme-univision` (`--univision-size <WxH>`, default `1280×1024`; `s7` `:color :univision`, `:univision-size '(w h)`).
 - **Hardware Model**: Board ID `0xC000`, 3× Brooktree Bt458 RAMDACs (`256`-entry RGB palettes + overlay palettes + blink/read masks), 2× 256 KiB 1bpp overlays (`+0x100000`, `+0x140000`), 512 KiB display-list SRAM (`+0x180000`), 8 MiB main framebuffer (`+0x800000`, 8bpp indexed or 24/32bpp truecolor), full Intel 82786 Graphics Processor (GP) & Display Processor (DP) command/display-list engine, and 60 Hz VBLANK interrupts.
 
-### 7.3 Symbolics FrameThrower Color Board ([`emu/src/vme_framethrower.c`](../../emu/src/vme_framethrower.c), [`ft_asq_lle.c`](../../emu/src/ft_asq_lle.c), [`ft_asq_jit_x64.c`](../../emu/src/ft_asq_jit_x64.c), [`ft_dp_simd.c`](../../emu/src/ft_dp_simd.c), [`ft_fpu_34082.c`](../../emu/src/ft_fpu_34082.c), [`ft_fpu_jit_x64.inc`](../../emu/src/ft_fpu_jit_x64.inc), [`ft_avp.c`](../../emu/src/ft_avp.c), [`ft_video_in.c`](../../emu/src/ft_video_in.c), [`ft_hle.c`](../../emu/src/ft_hle.c), [`ft_snapshot.c`](../../emu/src/ft_snapshot.c), [`emu/include/ivory_framethrower.h`](../../emu/include/ivory_framethrower.h))
+### 7.3 Symbolics FrameThrower Color Board ([`emu/src/ft/vme_framethrower.c`](../../emu/src/ft/vme_framethrower.c), [`ft_asq_lle.c`](../../emu/src/ft/ft_asq_lle.c), [`ft_asq_jit_x64.c`](../../emu/src/ft/ft_asq_jit_x64.c), [`ft_dp_simd.c`](../../emu/src/ft/ft_dp_simd.c), [`ft_fpu_34082.c`](../../emu/src/ft/ft_fpu_34082.c), [`ft_fpu_jit_x64.inc`](../../emu/src/ft/ft_fpu_jit_x64.inc), [`ft_avp.c`](../../emu/src/ft/ft_avp.c), [`ft_video_in.c`](../../emu/src/ft/ft_video_in.c), [`ft_hle.c`](../../emu/src/ft/ft_hle.c), [`ft_snapshot.c`](../../emu/src/ft/ft_snapshot.c), [`emu/include/ivory_framethrower.h`](../../emu/include/ivory_framethrower.h))
 - **Address & Board Topologies (`--framethrower-boards <auto|1|4>`)**: Configurable **4-board (`:FOUR-BOARD`, 4 × 8 MiB = 32 MiB planar per-board VRAM in slots `0..3`, `MAIN-CONTROL.BABY-BACKPLANE = 1`, per-board 10-bit RAMDACs/scratchpads/microcode banks/8× DPs, global broadcast `+0x00700000`)** or **1-board (`:SINGLE-BOARD`, slot `0`, 8 MiB VRAM, 8bpp unfolded / 32bpp folded)** Photon Rev 2 (`512 MiB` window = 8× 64 MiB mode segments, IRQ4 vector `0x91`).
   - Secondary dual-head mode (`--color framethrower[:<base>][:1b|:4b]`, default base `0x20000000`) defaults to **4-board (`:FOUR-BOARD`)**.
   - Primary CCU console mode (`--color framethrower --color-primary`, base **`0x00000000`**, moving the top menu bar and passive LED bezel onto the FrameThrower window and hiding the B&W window by default) defaults to **1-board (`:SINGLE-BOARD`)** because Genera 8.3's `framethrower-ccu-console` hardcodes 8bpp on Color load while `FT:SPAN-FOR-WIDTH`/`FT:INITIALIZE-FRAMEBUFFER` rejects 8bpp on multi-board systems. Override explicitly via `:1b`/`:4b`, `--framethrower-boards <auto|1|4>`, `.scm` `:framethrower-boards`, or the Machine Setup UI toggle.
   - **S-Graphics / S-Geometry dual-head requirement**: S-Geometry (and the wider S-Graphics suite in Genera 8.1.1's `animation-mac-6-2*.ilod`) assumes a **1-bit monochrome (`ART-1B`) primary console** for its editor frame (`3D::TEMP-SHEET` and `3D::OVERLAY-SHEET` are hardcoded `ART-1B` arrays blitted directly to `TV:SCREEN-ARRAY`) and a **separate color screen** for `Output → Shade / Render`. Running S-Geometry on an 8-bit `--color-primary` CCU console (`MANAGED-PHOTON-FB-SCREEN`) causes raw `ART-1B`→`ART-8B` `BITBLT` 1:8 horizontal squashing + 128-pixel tiling in the View Window, `TV:SHEET-GET-LOCK` traps on `Camera → Overlays`, and blank white 8-bit `Geometry Color Window` output. Run S-Graphics in secondary dual-head mode (monochrome console primary + `--color framethrower --framethrower-boards 4 --framethrower-mode lle --framethrower-fpu`).
-- **Execution Modes (`--framethrower-mode <auto|hle|lle>`, `--framethrower-fpu`, `--framethrower-strict`)**:
-  - **`auto` (default)**: Computes region-aware FNV-1a microcode hashes at `ASQ-RESET_N` / `RUN` `0→1` boundaries. Unmodified stock Main+Sync microcode (and all-zero unit-test banks) latches the **41-opcode `*MAIN-QUEUE*` HLE** (`ft_hle.c`); any modified or custom microcode automatically switches to **pure 56-bit ASQ LLE** (`ft_asq_lle.c`). Unimplemented stock opcodes (`> 41`) in HLE log a non-hanging `*ERROR-FLAG*` diagnostic with a `--framethrower-mode lle` hint.
+- **Execution Modes (`--framethrower-mode <auto|lle|hle>`, `--framethrower-fpu`, `--framethrower-strict`)**:
+  - **`auto` (default)**: Defaults directly to **56-bit ASQ LLE** (`ft_asq_lle.c`). Legacy 41-opcode `*MAIN-QUEUE*` HLE (`ft_hle.c`) remains available explicitly via `--framethrower-mode hle`.
   - **`lle` (Full-Fidelity 56-bit ASQ LLE, `ft_asq_lle.c`, `ft_asq_jit_x64.c`, `ft_dp_simd.c`)**: Independent per-board Weitek `XL-8136` PSU (branch delay slots, `ovneut`/`revneut`, 32-deep stack) + `XL-8137` 32-bit IPU (`mul`/`div` `.am`/`.al` steps) + `PHOTON ASQ` ASIC (dual `CA<31>`-indexed 3-word read FIFOs, Diff Engine, Address Gen, DP Addr Gen, Pixel Pipe, `uNO-PREEMPT`) + 8× `L1A3686` Drawing Processors over 32-byte-aligned native planar VRAM (`vram_is_planar`, transposed `[slot][8]` DP FIFOs, pre-cached DP contexts, isolated `-fno-lto` AVX2 leaf TU `ft_dp_simd.c` + portable C11 fallback) + P3 interboard FIFOs & incremental wired-OR handshakes + per-scanline `EXT1` sync engine. Includes `PHOTON-MAIN` / `bsrstk` / idle-FPU `FT_RUN_IDLE_PARK` O(1) fast-forward, opportunistic 4-board lockstep execution with instant divergence split (`COMPONENT<4:3>` / P3), and a baseline-compiled **strict-W^X x86-64 superblock/trace JIT** (`ft_asq_jit_x64.c`, SysV & Win64 ABI, portable no-op fallback, `0` live RWX VMAs) with runtime-gated inline 256-bit EVEX (`AVX-512VL`/`DQ`/`BW`/`VBMI2`) DP CAS-write (`vpternlogd 0xCA`, `vpmovm2d`, `vpbroadcastd {k}{z}`), 2 KiB 256-entry `vpternlogd` universal ALU stub table, `vpshldvd` funnel shift, and P3 pixel-path stubs. Runs every active workload faster than real 12 MHz Photon Rev 2 hardware on Ryzen 9 7940HS (`1B Active Draw` **`131.4 Mcyc/s`** / `10.9×` RT, `4B Active Draw` **`32.1 Mcyc/s`/board** / `2.67×` RT, `4B Draw+IB-Move` **`18.2 Mcyc/s`/board** / `1.51×` RT, `4B` 1280×1024 scanout `0.33 ms/fr` / `2,998 fps`). Passes **`86/86`** strict zero-error Rev-2 `PHOTON-DIAGNOSTICS:*`, **`39/39`** non-VSYNC HLE↔LLE lockstep, 3-way bit-exact differential tests (`AVX-512VL` vs `IVORY_ACCEL=avx2` vs `portable`), and **`7/7`** live Genera 8.3 Color LLE checks.
   - **Opt-In TI `TMS34082` FPU (`--framethrower-fpu`, `ft_fpu_34082.c`, `ft_fpu_jit_x64.inc`)**: Off by default so Genera's `CHECK-FOR-FPU` probe reports absent; when enabled, executes 32-bit `TMS34082` programs in host-independent mode out of shared 32 KW Scratchpad (`0x0000..0x0FFF`) with `FPU-CONTROL.FPU-RESET<20>` and `FPCN` (`cop #xF80000`, `uCBUS<20:19>=3`) handshaking. Features a 4096-entry decoded uop cache, flat register file, normal/zero IEEE fast path, and a strict-W^X x86-64 JIT (`ft_fpu_jit_x64.inc`, baseline SSE2 + runtime-gated 22-register volatile EVEX `AVX-512VL`/`DQ` `xmm0..5`+`xmm16..31` cache and `vfpclassss`/`sd` guards, keeping separate `vmul`+`vadd` rounding without FMA for exact IEEE fidelity — **`7.06 µs/call`** on 8×8 `Fpu-Routine` / `11.4×` vs initial LLE, **`5.14 µs/call`** on 20×20 tiles). Passes `CHECK-FOR-FPU`, **`9/9`** `PHOTON-FPU:*` diagnostics, and ASQ `Fpu-Routine [86]`.
   - **Fused AVX2 Scanout & Zero-Copy SDL3 Present (`ft_dp_simd.c`, `vme_framethrower.c`, `sdl_console.c`, `main.c`)**: Fused AVX2 planar→chunky transpose + linear RGB packing (`ft_dp_scan_row_{8b,4b,1b_folded}_fast`, with 4×-unrolled L1 scalar LUT shading and bit-exact scalar fallback) renders directly into the SDL3 color-head buffer via `sdl_console_acquire_color_head_buf()`, eliminating per-frame 9.2 MB host copies (`3.8×` faster on `1B 1280×1024` 32bpp folded planar scanout).
@@ -145,7 +146,7 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
   - **Snapshots, COW Rewind & Live Debug (`ft_snapshot.c`, `debug_ctl.c`, `bug_report.c`)**: Tagged **`VFT0` v3** sparse snapshots (with read-only v2 de-interleaving upgrade and Pass-1 dry-run validation), opaque `IvoryCheckpoint` (`Ctrl+F5`) COW rewind bridge, side-effect-free `VmeDeviceOps.peek`, `debug_ctl ft {status|regs|disasm|step|bp|hazards|mode}` commands, and 4-board ASQ/hazard sections in `Bug Dump`.
 - **Non-Syncing VRAM Aperture (`ft_is_nosync_vram`)**: Segments `1..7` and Segment `0` display/DP offsets below `FT_WORD_GLOBAL_BASE` (`0x00700000`) return `true` from `VmeDeviceOps::is_nosync_vram` so framebuffer/DP traffic avoids timer syncs; global broadcast and local device space (`>= 0x00700000`) stays synchronized for `*MAIN-QUEUE*` doorbells and VBLANK/IRQ registers.
 
-### 7.4 Paravirtual Board `IVPV` & Host RPC Engine ([`emu/src/vme_ivpv.c`](../../emu/src/vme_ivpv.c), [`emu/src/pv_rpc_host.c`](../../emu/src/pv_rpc_host.c), [`emu/include/ivory_pv_host.h`](../../emu/include/ivory_pv_host.h))
+### 7.4 Paravirtual Board `IVPV` & Host RPC Engine ([`emu/src/vme/vme_ivpv.c`](../../emu/src/vme/vme_ivpv.c), [`emu/src/shell/pv_rpc_host.c`](../../emu/src/shell/pv_rpc_host.c), [`emu/include/ivory_pv_host.h`](../../emu/include/ivory_pv_host.h))
 - **Core Card (`vme_ivpv.c`, VME A32 `0xFE000000`, IRQ4 vector `0x60`)**: Enabled via `--vme-ivpv` (or automatically when `--pv-host-dir` is set). Placed in upper VME A32 Quadrant 3 (above XL1200 `0xFAC00000` and Solstice `0xFD000000` VME slave buffers, below System 63 FrameThrower probe `0xFE100000` and A24/A16 `0xFF000000`) so FrameThrower CCU at `0x00000000` coexists simultaneously with zero overlap. All wired Lisp-visible registers obey the 29-bit positive fixnum rule (`0..0x1FFFFFFF`):
   - **Wave 1B (Idle Yield)**: Deterministic guest idle-yield MMIO register (`PV_REG_IDLE_YIELD` / monotonic yield counter) that parks `emu_thread` cleanly until the next IRQ/timer/input event.
   - **Wave 2 (Uncaptured Multi-Head Mouse)**: `PV_REG_MOUSE_XY` (`in_window`, `screen_id`, `x`, `y`) and `PV_REG_MOUSE_BTN` (3 buttons, biased scroll wheel, 12-bit sequence) with VME IRQ4 delivery so host cursors move directly across monochrome and color heads without relative capture.
@@ -155,14 +156,14 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
   - **`PV_RPC_MOD_GUEST_CONTROL` (`0x50560002`)**: Allows the host shell (`debug_ctl` `rpc-ping`, `rpc-eval`, `rpc-compile-load`) or external sidecars to invoke Lisp procedures inside Genera.
   - **External RPC Sidecar Proxy (`--pv-rpc-socket <spec>`)**: Non-blocking `"PVRP"` framed binary protocol over `AF_UNIX`, Win32 Named Pipe, or dual-stack TCP allowing external processes to register custom module IDs (`0x50561000..0x5056FFFF`) and exchange bidirectional RPC calls with Genera.
 
-### 7.5 Decoupled Linear Color Card `IVFB` ([`emu/src/vme_ivfb.c`](../../emu/src/vme_ivfb.c))
+### 7.5 Decoupled Linear Color Card `IVFB` ([`emu/src/vme/vme_ivfb.c`](../../emu/src/vme/vme_ivfb.c))
 - **Address & CLI/Config**: Optional decoupled VME A32 linear color card at `0xF8000000` (`0x02010000` window = 32 MiB VRAM `0xF8000000..0xF9FFFFFF` + 64 KiB control/cursor SRAM at `0xFA000000..0xFA00FFFF`, cleanly below System 62 FrameThrower probe `0xFA100000` and XL1200 VME slave buffer `0xFAC00000`); enabled via `--vme-ivfb[:1..4]` / `--ivfb-heads <1..4>` (`s7` `:vme-ivfb`, `:ivfb-heads`).
 - **Capabilities**: 1–4 independent heads (`screen_id` `1..4`, lazy 8 MiB VRAM per head, `64×64` to `2048×2048`, default `1152×900`), per-head 8-bpp `256`-entry RGB CLUT and 32-bpp truecolor (`0x00RRGGBB`), per-head `32×32` ARGB32 alpha-blended hardware cursor sprite SRAM (`+0x1000` per head), and sparse 4 KiB page-encoded `IVFB` snapshot persistence.
 - **Fast Framebuffer Paths (`ivfb_is_nosync_vram` & `bswap32`)**: `ivfb_is_nosync_vram()` returns `true` across the 32 MiB linear VRAM aperture (`off < VME_IVFB_VRAM_TOTAL_SIZE = 0x02000000`, `0xF8000000..0xF9FFFFFF`) while keeping the 64 KiB control/cursor SRAM (`0xFA000000..0xFA00FFFF`) fully synced; big-endian 32-bit pixel loads/stores (`ivfb_load_be32` / `ivfb_store_be32`) use `__builtin_bswap32` on little-endian GCC/Clang hosts instead of byte-by-byte assembly.
 
 ---
 
-## 8. Console Beeper Synthesizer & WAV Sidecar ([`emu/src/sdl_audio.c`](../../emu/src/sdl_audio.c), [`emu/include/ivory_audio.h`](../../emu/include/ivory_audio.h))
+## 8. Console Beeper Synthesizer & WAV Sidecar ([`emu/src/ui/sdl_audio.c`](../../emu/src/ui/sdl_audio.c), [`emu/include/ivory_audio.h`](../../emu/include/ivory_audio.h))
 
 - **Hardware-Driven Synthesis**: Synthesizes authentic XL1200 console beeps from `VIDEO_CTRL<3>` (enable), `VIDEO_CTRL<4>` (`880 Hz` low / `1320 Hz` high pitch), and SLB `0x92` 6-bit inverted attenuation (`0/1` = max, `63` = mute) at `48 kHz` mono with 2 ms (`96`-sample) raised-cosine ramps and a `-12 dBFS` soft-clipped peak cap.
 - **Lock-Free Playback & Controls**: Guest hardware transitions push onto a 64-entry lock-free SPSC event ring consumed by the SDL3 playback stream. Controlled via `--no-audio`, `--audio-volume <0..100>` (default `60`), `View -> Mute Console Audio`, `Machine Setup` audio presets + `Test Beep`, `debug_ctl` `audio ...`, and `s7` `emu/audio-*` primitives; automatically silenced while powered off, paused, or halted.
@@ -170,7 +171,7 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
 
 ---
 
-## 9. Firmware Boot PROM Loader ([`emu/src/loader.c`](../../emu/src/loader.c))
+## 9. Firmware Boot PROM Loader ([`emu/src/shell/loader.c`](../../emu/src/shell/loader.c))
 
 `loader.c` loads authentic `"IFEP prom"` (`v330` / FEP Boot PROM) binary images into `IfepImage` and installs them into `IvoryMem` without injecting synthetic guest code:
 
@@ -182,7 +183,7 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
 
 ---
 
-## 10. Disk & Tape Media Tooling ([`emu/src/fep_convert.c`](../../emu/src/fep_convert.c), [`emu/include/ivory_fep_tools.h`](../../emu/include/ivory_fep_tools.h))
+## 10. Disk & Tape Media Tooling ([`emu/src/shell/fep_convert.c`](../../emu/src/shell/fep_convert.c), [`emu/include/ivory_fep_tools.h`](../../emu/include/ivory_fep_tools.h))
 
 Compiled both as the standalone CLI **`ivory-fep-convert`** and linked into the emulator shell (`ivory_fep_tools.h`) for GUI/s7/debug-IPC media creation without spawning subprocesses:
 

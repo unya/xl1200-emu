@@ -24,7 +24,7 @@ This plan accelerates the from-scratch C11 Ivory/XL1200 emulator on **AMD Ryzen 
 | Component | Target Phase & Tier | Expected Impact |
 | :--- | :--- | :--- |
 | **1. 512-Slot Strided Decoded Page Cache (256 pp) + Direct Threading** | **Phase 1** (`portable64`, pure C11/GNU C `goto *`) | **~3–4× over current double-switch** — eliminates per-insn fetch, `Even/Odd` extraction, `CDR` branches, and two-level `k_opcode_router` -> `isa_*` switch dispatch. |
-| **2. Capped 256-µs Event-Horizon Timer Batching + Fast `DATA_READ`** | **Phase 1** (`portable64`, all hosts) | **Cuts `merlin_tick()` calls by 99.6%** in deterministic mode ([cpu.c](../../emu/src/cpu.c)) and inlines non-forwarding RAM `DATA_READ` / `CDR_READ`. |
+| **2. Capped 256-µs Event-Horizon Timer Batching + Fast `DATA_READ`** | **Phase 1** (`portable64`, all hosts) | **Cuts `merlin_tick()` calls by 99.6%** in deterministic mode ([cpu.c](../../emu/src/cpu/cpu.c)) and inlines non-forwarding RAM `DATA_READ` / `CDR_READ`. |
 | **3. Stateless Runtime Dispatch + `<immintrin.h>` AVX-512 Kernels** | **Phase 2** (`zen4_avx512` C intrinsics — Linux & Windows) | **~45–70 ns per 256-word page decode** (`vpermi2b` + `vpsrlvq`), **4-insn `vpshufbitqmb` PHT hash**, and **1-cache-line `ZMM` 4-way PHT bucket probe**. |
 | **4. OS-Independent x86-64 Assembly Fast-Loop (~28 Hot Opcodes)** | **Phase 3** (`zen4_avx512` `.S` — SysV + Win64 ABI shim) | **Additional ~1.4–1.7× (~150–250+ MIPS total)** — pins hot state in universal non-volatile GPRs (`rbx`, `rbp`, `r12..r15`) with relocation-free `.rodata` per-handler dispatch. |
 
@@ -64,7 +64,7 @@ flowchart LR
   - `TIER_AVX512_C` (`1`, Phase 2) / `TIER_AVX512_ASM` (`2`, Phase 3): Compiled under `#if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)`. Requires OS-enabled `XMM`/`YMM`/`ZMM`/`opmask` state (`(xgetbv(0) & 0xE6) == 0xE6`) + `AVX512F/DQ/BW/VL` + `VBMI` + `VBMI2` + `BITALG` + `BMI1/2`.
 - **Cross-Compiler Intrinsics Portability**: `cpu_zen4_avx512.c` uses standard `<immintrin.h>` intrinsics (`-march=znver4` on GCC/Clang across Linux/MinGW-w64/macOS/BSD, or `/arch:AVX512` on `clang-cl`/MSVC).
 - **Hot-Reload & Snapshot State Placement**:
-  - In [snapshot.c](../../emu/src/snapshot.c), checkpoint save/restore performs whole-struct assignment (`*dst = *src`) on `IvoryCpu` and `MerlinBoard`, whereas `IvoryMem` copies only `boot_comm`, `map_cache`, `io_sram`, `ram`, and `vram`.
+  - In [snapshot.c](../../emu/src/shell/snapshot.c), checkpoint save/restore performs whole-struct assignment (`*dst = *src`) on `IvoryCpu` and `MerlinBoard`, whereas `IvoryMem` copies only `boot_comm`, `map_cache`, `io_sram`, `ram`, and `vram`.
   - Therefore, **`IvoryMem` owns `IvoryDcache *dcache`** by carving 1 `uint64_t` slot from `IvoryMem._reserved[938]` -> `_reserved[937]` in [ivory_emu.h](../../emu/include/ivory_emu.h) (`sizeof(IvoryMem)` stays `32768U`), allocated in `ivory_mem_init` and freed in `ivory_mem_destroy`.
   - **Never store raw function pointers in `IvoryDcache`**: `IvoryDcache` stores only `uint8_t accel_tier` and `uintptr_t core_cookie = (uintptr_t)&ivory_core_get_api`, indexing a read-only `.data.rel.ro.local` vtable inside the currently mapped `libivory_core`. When `core_cookie` changes after a live `reload`, `dcache` flushes its decoded pages and refreshes `accel_tier` + `core_cookie`.
 
@@ -96,10 +96,10 @@ static inline uint32_t ivory_dcache_set_idx(uint32_t ppn) {
 - **1 KiB L1d-Resident Tag Array**: `uint64_t ppn_pair[128]` (`1,024` bytes = 16 cache lines) packs `{ uint32_t way0_ppn, uint32_t way1_ppn }` (`0xFFFFFFFFU` = empty; Boot PROM pages use sentinel `0x80000000U | prom_page` outside the 24-bit RAM PPN space).
 - **Universal Write-Coherence Hook (`ivory_mem_note_ram_write_pma`)**:
   > [!WARNING]
-  > In [mem.c](../../emu/src/mem.c), `write_word_with_translation()` writes Zone 31 and Map-Cache hits directly into `mem->ram[pma]` and `mc->host_page[off]` **without** calling `ivory_mem_raw_write_pma()`, and `ifep_install()` ([loader.c](../../emu/src/loader.c)) writes `mem->ram` directly during boot and `power-reset`.
+  > In [mem.c](../../emu/src/cpu/mem.c), `write_word_with_translation()` writes Zone 31 and Map-Cache hits directly into `mem->ram[pma]` and `mc->host_page[off]` **without** calling `ivory_mem_raw_write_pma()`, and `ifep_install()` ([loader.c](../../emu/src/shell/loader.c)) writes `mem->ram` directly during boot and `power-reset`.
   - Route RAM dirty-marking + code-cache invalidation through a single inline `ivory_mem_note_ram_write_pma(mem, pma)` called by `write_word_with_translation()`, `ivory_mem_raw_write_pma()`, and `ivory_mem_mark_ram_dirty()` (and call `ivory_mem_mark_ram_dirty()` from `ifep_install()`).
   - On each write, `ppn = pma >> 8` loads `uint64_t pair = dcache->ppn_pair[set]` and invalidates any matching way (`(uint32_t)pair == ppn || (uint32_t)(pair >> 32) == ppn`) in 1 L1d load with **0% false positives** and **zero scaling cost up to 4 GW**.
-  - Flush `memset(dcache->ppn_pair, 0xFF, sizeof(dcache->ppn_pair))` (~8 ns) in `ivory_mem_reset()`, `ivory_mem_invalidate_map_cache()` (also called on checkpoint restore in [snapshot.c](../../emu/src/snapshot.c)), and `ivory_cpu_reset()`.
+  - Flush `memset(dcache->ppn_pair, 0xFF, sizeof(dcache->ppn_pair))` (~8 ns) in `ivory_mem_reset()`, `ivory_mem_invalidate_map_cache()` (also called on checkpoint restore in [snapshot.c](../../emu/src/shell/snapshot.c)), and `ivory_cpu_reset()`.
   - Virtual-to-physical entry still validates `CpuIcache64` against `mem->map_epoch`, so single-VPN remaps (`ivory_mem_invalidate_map_entry` / `ivory_mem_load_map_entry`) take effect immediately.
   - Ensure all `mem->ram` pointer indexing uses `(size_t)pma` so `pma >= 512 MW` (`>= 4 GiB` byte offset) never truncates on Linux LP64 or Windows LLP64.
 
@@ -122,7 +122,7 @@ typedef struct IvoryDecodedPage {
 
 #define DPAGE_SLOTS(dp) (&(dp)->raw_slots[1])
 ```
-- **Exact stride parity with [cpu.c](../../emu/src/cpu.c)**:
+- **Exact stride parity with [cpu.c](../../emu/src/cpu/cpu.c)**:
   - `CDR=0`: `+1` (packed) / `+2` (fullword).
   - `CDR=1` (`IVORY_SEQ_FENCE`): both Even and Odd emit `HANDLER_TRAP_FENCE` (`IVORY_REV4_USTATE_I_STAGE_ERROR`).
   - `CDR=2` (`IVORY_SEQ_PC_MINUS_1`): `-1` (`slot == 0` steps cleanly into `DPAGE_SLOTS(dp)[-1]`, avoiding C11 negative-index UB).
@@ -139,15 +139,15 @@ typedef struct IvoryDecodedPage {
 1. **Direct-Threaded Loop (`cpu_decode.c` / `cpu.c`)**:
    - Single-function GNU C computed-goto interpreter (`goto *k_portable_disp[slot.handler_id]`, `#else` fallback to `cpu_step_internal()` for non-GNU compilers).
    - Falls back to `cpu_step_internal()` whenever `trace_enabled`, `has_break`, `num_watchpoints > 0`, `(cr.raw & 0x38000000U) != 0` (`trace_pending | call_trace | instruction_trace`), or `ivory_mem_resolve_icache_page()` returns `NULL` (`stack_cache` overlap or first 64-word `boot_comm` PROM page).
-2. **Capped 256-µs Event-Horizon Timer Batching ([cpu.c](../../emu/src/cpu.c))**:
-   - In deterministic `!cpu->external_clock` mode, batch `merlin_tick()` up to `min(merlin_us_until_next_timer_irq(board), 256U)` µs (`<= 1,024` insns, preserving `eth_82586_poll_rx`'s 256-µs divider in [merlin.c](../../emu/src/merlin.c) even when PIT channels are disarmed and return `UINT64_MAX`).
+2. **Capped 256-µs Event-Horizon Timer Batching ([cpu.c](../../emu/src/cpu/cpu.c))**:
+   - In deterministic `!cpu->external_clock` mode, batch `merlin_tick()` up to `min(merlin_us_until_next_timer_irq(board), 256U)` µs (`<= 1,024` insns, preserving `eth_82586_poll_rx`'s 256-µs divider in [merlin.c](../../emu/src/merlin/merlin.c) even when PIT channels are disarmed and return `UINT64_MAX`).
    - Flush accrued cycles (`delta_us = accrued >> 2`) lazily before `OP_READ/WRITE_INTERNAL_REGISTER` (`0047` clock, `0023` preempt), `OP_COPROCESSOR_READ/WRITE` (`01002`), and **any** `merlin_io_read/write` (including PIT Counter Latch *writes* to `0x08000003`), and service `board->dma_service_pending` immediately when non-zero after MMIO.
    - Check deferred async interrupts at backward branches, calls, page exits, and immediately after `OP_RETURN_*` (which restores `cr.raw` and can drop `trap_mode` to `EMULATOR`, unmasking pending sequence breaks/preempt!), `OP_WRITE_INTERNAL_REGISTER`, `OP_CHECK_PREEMPT_REQUEST`, `OP_UNBIND_N`, `OP_RESTORE_BINDING_STACK`, and `OP_CATCH_CLOSE`.
 3. **Portable Micro-Optimizations**:
    - 15-op grouped bit-run `ivory_pht_hash()` fallback (replacing ~130 scalar ops in [ivory_hw.h](../../emu/include/ivory_hw.h)).
-   - Unified `pht_probe_bucket()` in [mem.c](../../emu/src/mem.c) shared by `pht_search()` and `pht_sync_write_attributes()`.
+   - Unified `pht_probe_bucket()` in [mem.c](../../emu/src/cpu/mem.c) shared by `pht_search()` and `pht_sync_write_attributes()`.
    - Inline non-forwarding `ivory_fast_data_read()` for `isa_lisp.c` (preserving `cpu->memory_data = word` and `transport_trap && is_oldspace_pointer` checks).
-   - Host-shell pure-C11 wins: O(1) `(vram_write_count, video_ctrl)` caching in `debug_ctl_compute_vram_metrics()` ([debug_ctl.c](../../emu/src/debug_ctl.c)) and `__builtin_ctzll(dirty_bm[w])` clean-page skipping in [snapshot.c](../../emu/src/snapshot.c).
+   - Host-shell pure-C11 wins: O(1) `(vram_write_count, video_ctrl)` caching in `debug_ctl_compute_vram_metrics()` ([debug_ctl.c](../../emu/src/shell/debug_ctl.c)) and `__builtin_ctzll(dirty_bm[w])` clean-page skipping in [snapshot.c](../../emu/src/shell/snapshot.c).
 
 ---
 
@@ -201,7 +201,7 @@ flowchart TD
      jmp     *%rcx                   # per-handler indirect jmp -> Zen 4 ITTAGE friendly
      ```
 4. **Slow-Path State Materialization & LP64/LLP64 Offset Guards**:
-   - Before calling `ivory_cpu_slow_trampoline`, materialize `cpu->pc`, `cpu->d_pc`, `cpu->sp`, `cpu->macro_sp = pre_insn_sp` (required for pre-trap `SP` rollback in [cpu.c](../../emu/src/cpu.c)), `cpu->fp`, `cpu->scratchpad[0] = tos`, and `cpu->current_instruction = dpage->raw_page[slot >> 1] & IVORY_WORD_MASK` (required for `post_trap`, `FINISH_CALL`, `CATCH_CLOSE`, and `%REGISTER-INSTRUCTION` `0040..0042`). Note that `ivory_isa_exec_fullword_call()` ([isa_call.c](../../emu/src/isa_call.c)) advances `cpu->pc` internally — do not double-advance!
+   - Before calling `ivory_cpu_slow_trampoline`, materialize `cpu->pc`, `cpu->d_pc`, `cpu->sp`, `cpu->macro_sp = pre_insn_sp` (required for pre-trap `SP` rollback in [cpu.c](../../emu/src/cpu/cpu.c)), `cpu->fp`, `cpu->scratchpad[0] = tos`, and `cpu->current_instruction = dpage->raw_page[slot >> 1] & IVORY_WORD_MASK` (required for `post_trap`, `FINISH_CALL`, `CATCH_CLOSE`, and `%REGISTER-INSTRUCTION` `0040..0042`). Note that `ivory_isa_exec_fullword_call()` ([isa_call.c](../../emu/src/cpu/isa_call.c)) advances `cpu->pc` internally — do not double-advance!
    - Guard all assembly struct offsets via `ivory_asm_offsets.h` with C `_Static_assert(offsetof(...) == ...)` checks across LP64 and LLP64, and pair `__declspec(dllexport)` / `LoadLibraryA` shims in `ivory_core_api.h` and `core_loader.c` for Windows DLL builds.
 5. **Top ~28 Inlined Hot Opcodes**:
    - *Stack & Constants*: Fullword `PUSH_CONST`, `OP_PUSH` (`FP`/`LP`/`SP-pop`/`SP-idx`/`IMM`), `OP_POP`, `OP_MOVEM`, `OP_PUSH_ADDRESS`, `OP_SET_SP_TO_ADDRESS`, `OP_SET_SP_TO_ADDRESS_SAVE_TOS`.
@@ -216,9 +216,9 @@ flowchart TD
 
 | Phase | Scope & Files | Verification & Gate Criteria |
 | :--- | :--- | :--- |
-| **Phase 1: Portable Threaded Engine, 4 GW-Ready `IvoryDcache` & Timer Batching** | [Makefile](../../emu/Makefile) (`ISA_MODE ?= runtime`), [ivory_emu.h](../../emu/include/ivory_emu.h), [ivory_hw.h](../../emu/include/ivory_hw.h), [mem.c](../../emu/src/mem.c), [cpu.c](../../emu/src/cpu.c), [isa_lisp.c](../../emu/src/isa_lisp.c), [loader.c](../../emu/src/loader.c), [debug_ctl.c](../../emu/src/debug_ctl.c), [snapshot.c](../../emu/src/snapshot.c), new `emu/src/cpu_decode.c` (+ update `test_cpu_core` / `test_mem` link rules in `Makefile`) | • `ISA_MODE=portable` & `ISA_MODE=runtime` pass `make -C emu clean all test test-e2e`.<br>• `sizeof` (`4096`, `32768`, `278528`) & `readelf -WS` (`0` `.data`/`.bss` in `core/*.o`) pass.<br>• Record Phase 1 MIPS baseline vs current switch interpreter. |
+| **Phase 1: Portable Threaded Engine, 4 GW-Ready `IvoryDcache` & Timer Batching** | [Makefile](../../emu/Makefile) (`ISA_MODE ?= runtime`), [ivory_emu.h](../../emu/include/ivory_emu.h), [ivory_hw.h](../../emu/include/ivory_hw.h), [mem.c](../../emu/src/cpu/mem.c), [cpu.c](../../emu/src/cpu/cpu.c), [isa_lisp.c](../../emu/src/cpu/isa_lisp.c), [loader.c](../../emu/src/shell/loader.c), [debug_ctl.c](../../emu/src/shell/debug_ctl.c), [snapshot.c](../../emu/src/shell/snapshot.c), new `emu/src/cpu/cpu_decode.c` (+ update `test_cpu_core` / `test_mem` link rules in `Makefile`) | • `ISA_MODE=portable` & `ISA_MODE=runtime` pass `make -C emu clean all test test-e2e`.<br>• `sizeof` (`4096`, `32768`, `278528`) & `readelf -WS` (`0` `.data`/`.bss` in `core/*.o`) pass.<br>• Record Phase 1 MIPS baseline vs current switch interpreter. |
 | **Phase 2: Runtime Dispatch + `<immintrin.h>` AVX-512 Kernels (Pre-ASM Gate)** | New `emu/src/cpu_zen4_avx512.c` (`-march=znver4` / `/arch:AVX512`), [test_cpu_core.c](../../emu/tests/test_cpu_core.c), [test_mem.c](../../emu/tests/test_mem.c) | • Bit-exact `memcmp` parity of `IvoryDecodedSlot[516]` (scalar vs AVX-512) across `rom.dump` + `IFEP-Kernel` + edge-case `CDR`/DTP words.<br>• 1M-VMA randomized `ivory_pht_hash` & PHT bucket parity tests.<br>• **Profiling checkpoint**: Measure MIPS & hot-opcode histogram before starting Phase 3. |
-| **Phase 3: OS-Independent x86-64 Assembly Hot Loop (Linux + Windows x64)** | New `emu/include/ivory_asm_offsets.h`, `emu/src/asm_abi.h`, `emu/src/cpu_zen4_loop.S` (~320–380 LOC), Windows DLL export/loader shims in [ivory_core_api.h](../../emu/include/ivory_core_api.h) & [core_loader.c](../../emu/src/core_loader.c) | • `readelf -lW` (`RW` `GNU_STACK`), `readelf -WS` (`0` `.data`/`.bss`), and cross-target `clang -target x86_64-pc-windows-msvc -c cpu_zen4_loop.S` object check.<br>• **10M+ insn lockstep gate**: `IVORY_ACCEL=portable` vs `IVORY_ACCEL=avx512` match `instr_count`, `pc`, `sp`, `fp`, `lp`, `cr`, `vram_hash` + mid-run live `reload` swap test. |
+| **Phase 3: OS-Independent x86-64 Assembly Hot Loop (Linux + Windows x64)** | New `emu/include/ivory_asm_offsets.h`, `emu/src/cpu/asm_abi.h`, `emu/src/cpu/cpu_zen4_loop.S` (~320–380 LOC), Windows DLL export/loader shims in [ivory_core_api.h](../../emu/include/ivory_core_api.h) & [core_loader.c](../../emu/src/shell/core_loader.c) | • `readelf -lW` (`RW` `GNU_STACK`), `readelf -WS` (`0` `.data`/`.bss`), and cross-target `clang -target x86_64-pc-windows-msvc -c cpu_zen4_loop.S` object check.<br>• **10M+ insn lockstep gate**: `IVORY_ACCEL=portable` vs `IVORY_ACCEL=avx512` match `instr_count`, `pc`, `sp`, `fp`, `lp`, `cr`, `vram_hash` + mid-run live `reload` swap test. |
 | **Phase 4: Profile-Guided Tuning & Optional Stretch Goals** | Tune ~28 ASM opcode set against live Genera 8.3 profiles; optional AVX-512 `.y4m` 1bpp->ARGB8888 blitter; optional sparse `mmap`/`VirtualAlloc` backing if >127.875 MW / Merlin expansion RAM is enabled | • Final `perf stat` report (MIPS, L1i/µop-cache hit rate, ITTAGE indirect branch miss rate). |
 
 ---

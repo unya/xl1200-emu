@@ -1,6 +1,6 @@
 # Ivory Processor Traps, Interrupts & Exception Handling
 
-This document specifies the hardware trap mechanism, trap mode escalation, vector dispatch table, Ivory Rev 4 / Rev 4A error microstate codes, and pre/post-trap stack frame semantics implemented by the from-scratch C11 emulator (`emu/src/cpu.c`, `emu/src/isa_stack.c`, `emu/src/isa_arith.c`, `emu/include/ivory_hw.h`).
+This document specifies the hardware trap mechanism, trap mode escalation, vector dispatch table, Ivory Rev 4 / Rev 4A error microstate codes, and pre/post-trap stack frame semantics implemented by the from-scratch C11 emulator (`emu/src/cpu/cpu.c`, `emu/src/cpu/isa_stack.c`, `emu/src/cpu/isa_arith.c`, `emu/include/ivory_hw.h`).
 
 For complete ISA instruction semantics see [Volume 2: ISA & Execution Semantics](hardware-reference/02-isa-and-execution-semantics.md); for the emulator's hot-path and slow-path trap dispatch architecture see [Emulator Core & Acceleration](emulator/core-and-acceleration.md).
 
@@ -77,7 +77,7 @@ All offsets are in octal relative to `vector_base` (`0xF8040000` in modes `0..2`
 
 ## 3. Pre-Trap vs. Post-Trap Stack Frame Semantics
 
-Ivory distinguishes two fundamental trap classes (`ivory_cpu_take_trap` / `ivory_cpu_take_trap_args` in `emu/src/cpu.c`):
+Ivory distinguishes two fundamental trap classes (`ivory_cpu_take_trap` / `ivory_cpu_take_trap_args` in `emu/src/cpu/cpu.c`):
 
 ### Pre-Traps (Restartable Faults)
 Used for memory faults (`#o5120..#o5124`), GC transport (`#o5106`), hardware interrupts (`#o5110..#o5111`), stack overflow (`#o5103`), and hardware errors (`#o5100`).
@@ -99,7 +99,7 @@ Used for arithmetic exceptions (`#o0000..#o3777`), instruction exceptions (`#o40
 
 ### `-NO-POP` Binary Predicate Trap Rule (`iarithdefs.lisp:221-252`)
 The five `-NO-POP` binary numeric/bitwise predicates (`EQUAL-NUMBER-NO-POP` `#o264`, `LESSP-NO-POP` `#o265`, `GREATERP-NO-POP` `#o266`, `EQL-NO-POP` `#o267`, `LOGTEST-NO-POP` `#o277`, plus `UNSIGNED-LESSP-NO-POP` `#o335`) normally leave `arg1` on the stack and push the boolean result above it.
-When one of these instructions takes an **arithmetic post-trap** (e.g., mixed bignum/ratio/complex comparison), Genera's software trap handlers execute `(VALUES arg1 result)` (returning **2 values**). Therefore, hardware (`take_pred_arith_trap2` in `emu/src/isa_stack.c`) **pops `arg1` before pushing the trap frame** so the trap frame starts at `arg1`'s stack slot; returning 2 values overwrites `arg1` and pushes `result` at the exact expected stack depth without leaking an extra word.
+When one of these instructions takes an **arithmetic post-trap** (e.g., mixed bignum/ratio/complex comparison), Genera's software trap handlers execute `(VALUES arg1 result)` (returning **2 values**). Therefore, hardware (`take_pred_arith_trap2` in `emu/src/cpu/isa_stack.c`) **pops `arg1` before pushing the trap frame** so the trap frame starts at `arg1`'s stack slot; returning 2 values overwrites `arg1` and pushes `result` at the exact expected stack depth without leaking an extra word.
 
 ---
 
@@ -148,4 +148,4 @@ Merlin-II aggregates motherboard and I/O Board 0 interrupt sources in `MERLIN_IR
 3. **Explicit Preempt Polling (`CHECK-PREEMPT-REQUEST`, `#o054`)**:
    - Allows tight loops to poll pending preempt requests and enter `#o5105` (`IVORY_TRAP_PREEMPT_REQUEST`) cleanly.
 
-In the emulator (`emu/src/cpu.c`), deterministic pacing runs at `IVORY_INSTRS_PER_US = 4` macroinstructions per microsecond (~4 MIPS XL1200 clock) with a capped **256-µs event-horizon timer batching** window (`merlin_us_until_next_timer_irq`), ensuring bit-exact interrupt delivery at identical instruction counts across all three execution tiers (`portable`, `avx512_c`, `avx512`).
+In the emulator (`emu/src/cpu/cpu.c`), deterministic pacing runs at `IVORY_INSTRS_PER_US = 4` macroinstructions per microsecond (~4 MIPS XL1200 clock) with a capped **256-µs event-horizon timer batching** window (`merlin_us_until_next_timer_irq`), ensuring bit-exact interrupt delivery at identical instruction counts across all three execution tiers (`portable`, `avx512_c`, `avx512`).
