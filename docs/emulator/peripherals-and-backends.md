@@ -152,8 +152,7 @@ Live modem status (`XL1200_SERIAL_MODEM_DCD`, `CTS`, `DSR` in atomic `modem_bits
   - **Wave 3 (Bidirectional RPC, `HOST:` DMA, Clipboard & Host Time)**: Atomic 56-bit UTC wall-clock + timezone latch (`PV_REG_HOST_TIME_*`), MMIO clipboard fast path (`PV_REG_CLIP_*`), and a bidirectional 4-ring shared-memory RPC channel (`PV_REG_RPC_*`, wired VMA or raw PMA addressing).
 - **Host Shell Engine (`pv_rpc_host.c`)**:
   - **`PV_RPC_MOD_HOST_SERVICES` (`0x50560001`)**: Serves guest-to-host info, UTC time, SDL3 clipboard get/set, and a path-jailed zero-copy **`HOST:` DMA filesystem** (`--pv-host-dir <dir>`, up to 64 open handles, 4 DMA translation modes: raw 4B/word, 16-bit LE, Lisp text with Unix translation table, and 1-char/word `DTP-CHARACTER`).
-  - **`PV_RPC_MOD_GUEST_CONTROL` (`0x50560002`)**: Allows the host shell (`debug_ctl` `rpc-ping`, `rpc-eval`, `rpc-compile-load`) or external sidecars to invoke Lisp procedures inside Genera.
-  - **External RPC Sidecar Proxy (`--pv-rpc-socket <spec>`)**: Non-blocking `"PVRP"` framed binary protocol over `AF_UNIX`, Win32 Named Pipe, or dual-stack TCP allowing external processes to register custom module IDs (`0x50561000..0x5056FFFF`) and exchange bidirectional RPC calls with Genera.
+  - **`PV_RPC_MOD_GUEST_CONTROL` (`0x50560002`)**: Allows the host shell to invoke Lisp procedures inside Genera.
 
 ### 7.5 Decoupled Linear Color Card `IVFB` ([`emu/src/vme/vme_ivfb.c`](../../emu/src/vme/vme_ivfb.c))
 - **Address & CLI/Config**: Optional decoupled VME A32 linear color card at `0xF8000000` (`0x02010000` window = 32 MiB VRAM `0xF8000000..0xF9FFFFFF` + 64 KiB control/cursor SRAM at `0xFA000000..0xFA00FFFF`, cleanly below System 62 FrameThrower probe `0xFA100000` and XL1200 VME slave buffer `0xFAC00000`); enabled via `--vme-ivfb[:1..4]` / `--ivfb-heads <1..4>` (`s7` `:vme-ivfb`, `:ivfb-heads`).

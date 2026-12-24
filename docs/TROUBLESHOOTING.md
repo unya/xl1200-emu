@@ -6,15 +6,16 @@ This guide is designed for both **human beta testers** and **AI coding assistant
 
 ## 1. One-Click Bug Reporting (`Bug Dump`)
 
-When reporting a crash, hang, graphics glitch, or Genera error, capture a self-contained diagnostic archive:
+When reporting a crash, hang, graphics glitch, or Genera error, capture a self-contained diagnostic directory bundle:
 
-- **GUI**: Click **`Bug Dump`** in the top menu bar, open **Debug → Save Bug Dump (.zip)...**, or open **Debug → Debug & Snapshots** and click **`Save Bug Dump (.zip)...`**.
+- **GUI**: Click **`Bug Dump`** in the top menu bar.
 - **Live IPC**:
-  - Unix: `python3 scripts/xl1200-ctl.py bug-report /tmp/xl1200-bug.zip`
-  - Windows / TCP: `python3 scripts/xl1200-ctl.py bug-report C:\Temp\xl1200-bug.zip`
+  - Unix: `python3 scripts/xl1200-ctl.py bug-report /tmp/xl1200-bug`
+  - Windows / TCP: `python3 scripts/xl1200-ctl.py bug-report C:\Temp\xl1200-bug`
+- **`s7` Listener**: `(emu/export-bug-report "/tmp/xl1200-bug")`
 
 ### Privacy Guarantees
-`ivory-bug-report-*.zip` contains **only** diagnostic state:
+`ivory-bug-report-YYYYMMDD-HHMMSS/` contains **only** diagnostic state:
 - `README.txt` — manifest and privacy notice.
 - `report.txt` — CPU/FPA registers, active trap context (mode, vector, handler, Rev 4 microstate), **symbolic disassembly around `PC`**, top 32 control-stack words with Genera object summaries, **16-frame symbolic backtrace**, and Merlin-II/Memory-Banks/SCSI/Ethernet/VMEbus/Color/FrameThrower/`IVPV`/Audio/Serial status.
 - `config.scm` — privacy-sanitized machine configuration (basenames only; host directory prefixes stripped).
@@ -92,11 +93,11 @@ python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
 
 ---
 
-## 4. Inspecting an Attached `ivory-bug-report-*.zip`
+## 4. Inspecting an Attached `ivory-bug-report-*` Directory
 
 ```bash
-unzip -l ivory-bug-report-*.zip
-unzip -p ivory-bug-report-*.zip '*/report.txt' | less
+ls -la ivory-bug-report-*/
+less ivory-bug-report-*/report.txt
 ```
 
 Check in order:

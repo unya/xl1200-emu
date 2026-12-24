@@ -14,19 +14,19 @@
 
 ## 1. System Architecture (`emu/` — C11 XL1200 Emulator)
 
-`emu/` implements a standalone, hardware-level **Symbolics XL1200** emulator split cleanly into a **2-thread host shell** (`ivory-xl1200`) and a **stateless, hot-reloadable core library** (`libivory_core.so` / `libivory_core.dll`, ABI v6):
+`emu/` implements a standalone, hardware-level **Symbolics XL1200** emulator split cleanly into a **2-thread host shell** (`ivory-xl1200`) and a **stateless, hot-reloadable core library** (`libivory_core.so` / `libivory_core.dll`, ABI v7):
 
 ```mermaid
 graph TD
     subgraph "Host Shell (ivory-xl1200 — 2 Threads)"
-        MAIN["Main Thread: SDL3 Window + microui Workbench<br/>s7 Scheme Engine + debug_ctl IPC + libslirp / serial_host"]
+        MAIN["Main Thread: SDL3 Window + microui 4-Window Workbench<br/>s7 Scheme Engine (prelude.scm) + debug_ctl IPC + libslirp / serial_host"]
         EMU["CPU Thread (emu_thread): Execution Slices<br/>Mode-0 Event-Horizon Timers + DMA Service"]
         MAIN <-->|"state_mu + lock-free SPSC rings"| EMU
     end
 
-    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v6, 43 x86-64 / 44 ARM64 CORE_OBJS)"
+    subgraph "Hot-Reloadable Core (libivory_core.so / .dll — ABI v7, 41 C11 / 43 ARM64 CORE_OBJS)"
         API["ivory_core_get_api() — sole dynamic export<br/>0 bytes writable .data / .bss"]
-        CPU["Ivory Rev 4/4A CPU + Weitek W3x64 FPA<br/>Portable C / x86-64-v3 AVX2+ASM+JIT / ARMv8.0-A NEON+ASM"]
+        CPU["Ivory Rev 4/4A CPU + Weitek W3x64 FPA<br/>Portable C11 / strict-W^X x86-64 JIT / ARMv8.0-A ASM"]
         MEM["IvoryMem: 8+ MW RAM, Inlined Scalar PHT + 2048-page IvoryDcache<br/>Split I/D Map Cache + Zone 31 VMA=PMA + Boot Comm Area (0xFFFE0000)"]
         MERLIN["Merlin-II Motherboard (MerlinBoard = 278528 B)<br/>82C54 PIT, MK48T02 NVRAM, WD33C93A SCSI, DP8466 ESDI, 1–3 I/O Boards,<br/>Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMAC, VRAM"]
         API --> CPU
@@ -38,9 +38,9 @@ graph TD
 ```
 
 ### Key Architectural Invariants
-- **Strict ABI v6 Separation**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, `sizeof(IvoryAsmLoopCtx) == 112U`, `sizeof(IvoryJitLoopCtx) == 136U`, zero writable `.data`/`.bss` across all `core/*.o` objects (`42` C11 + `1` x86-64 ASM = `43` on x86-64, or `+2` ARM64 ASM = `44` on ARM64), sole dynamic export `ivory_core_get_api`, and non-executable `GNU_STACK RW`. Core objects never link SDL3 or `libslirp`.
-- **Powered-Off GUI Startup**: Launching `ivory-xl1200` in GUI mode starts **powered off** (`POWER OFF` on the passive LED bezel). Configure the Boot PROM in **Machine → Configure Machine...** (**Firmware & Memory** tab) or the **Machine Setup Wizard** and click **Save & Power On** (or pass `--autostart` / `:autostart #t`). Headless, `--puppet`, and `--script` invocations power on immediately.
-- **Multi-Architecture Runtime Acceleration (`ISA_MODE=runtime|portable`)**: Selectable via `IVORY_ACCEL=auto|jit|avx2|v3|avx2_c|v3_c|arm64_asm|neon_c|portable` (with legacy `avx512`/`avx512_c` aliases; `IvoryAccelTier` enum values `PORTABLE64=0`, `AVX2_C=1`, `AVX2_ASM=2`, `3..4` reserved, `JIT_X64=5`, `ARM64_NEON_C=6`, `ARM64_ASM=7`). Combines a `512×4` `IvoryDcache`, split I/D map cache, 13 decode-time superinstructions, inlined scalar PHT probing, pure-GPR x86-64-v3 ASM, ARMv8.0-A + NEON ASM, and a strict-W^X basic-block x86-64 JIT (`128 MiB` `2 MiB`-THP arena, `jit_l0[2048]`, `0` RWX mappings), reaching `~118–122 MIPS` (`5.8×–6.0×` vs pre-Waves baseline) on full Genera 8.3 Boot+Load and Full GC with 100% bit-exact lockstep across `test_diff_lockstep` (see [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md) and [`docs/avx512.md`](avx512.md)).
+- **Strict ABI v7 Separation**: `sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, `sizeof(IvoryAsmLoopCtx) == 112U`, `sizeof(IvoryJitLoopCtx) == 136U`, zero writable `.data`/`.bss` across all `core/*.o` objects (`41` C11 on x86-64/portable, or `43` on ARM64 with `cpu_arm64_loop.o` + `ft_asq_arm64.o`), sole dynamic export `ivory_core_get_api`, and non-executable `GNU_STACK RW`. Core objects never link SDL3 or `libslirp`.
+- **Powered-Off GUI Startup**: Launching `ivory-xl1200` in GUI mode starts **powered off** (`POWER OFF` on the passive LED bezel). Configure the Boot PROM in **Machine → Machine Setup...** (**Firmware & Memory** tab) and click **Save & Power On** (or pass `--autostart` / `:autostart #t`). Headless, `--cmd`, and `--script` invocations power on immediately.
+- **Multi-Architecture Runtime Acceleration (`ISA_MODE=runtime|portable`)**: Selectable via `IVORY_ACCEL=auto|jit|arm64_asm|portable` (with legacy aliases; `IvoryAccelTier` enum values `PORTABLE64=0`, `1..4` reserved, `JIT_X64=5`, `6` reserved, `ARM64_ASM=7`). Combines a `512×4` `IvoryDcache`, split I/D map cache, addressing-mode specialization (`272..282`), inlined scalar PHT probing, ARMv8.0-A ASM (`cpu_arm64_loop.S`), and a strict-W^X basic-block x86-64 JIT (`128 MiB` `2 MiB`-THP arena, `jit_l0[2048]`, `0` RWX mappings), verified with 100% bit-exact lockstep across `test_diff_lockstep` (see [`docs/emulator/core-and-acceleration.md`](emulator/core-and-acceleration.md) and [`docs/avx512.md`](avx512.md)).
 
 ---
 
@@ -132,9 +132,9 @@ For cross-platform platform maps (UX1200, NXP1000 Domino, MacIvory), see [`docs/
 ## 5. GUI, `s7` Scripting & Host Backends
 
 - **SDL3 Console & `microui` Workbench** (`emu/src/ui/sdl_console.c`, `emu/src/ui/ui_workbench.c`):
-  - Pure hardware capture framebuffer (`1084×840` overscan-trimmed or `1152×908` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
-  - Window-space 28px `microui` top menu bar (`Machine`, `Media`, `Net & Serial`, `Actions`, `Debug`, `View`, right-side task spinner, `Stop REC`, `Bug Dump`, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
-  - 6 floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers, Disks & SCSI), **Disk & Image Tools** (overlay commit/reset, FEPFS creator/inspector, automatic multi-volume MacIvory raw/APM/HFS converter), **Network & Serial** (`libslirp` / Linux TAP / `hostfwd`, Ch.A/Ch.B TCP/pipe/file), **Debug & Snapshots** (4-tab `Overview & Controls` / `Registers & State` / `Disassembly & Stack` / `Memory`, `.snap`, BP/WP, hot-reload), **Video Recording** (`.y4m`), and **`s7` Lisp REPL**.
+  - Pure hardware capture framebuffer (`1024×874` overscan-trimmed or `1152×908` full) combining 1bpp VRAM + passive 28px XL1200 LED bezel (`PWR`, `FAULT`, `RUN`, `U1`, `U0`, `+12V`, `RCV`, `CD`, `XMT`, `SCSI`, plus passive `POWER OFF` / `PAUSED` / `HALT` / `CAP` / `KM` / `DISK` / `CD` / `TAPE` / `NET` pills).
+  - Window-space 28px `microui` top menu bar (`Machine`, `Actions`, `View`, right-side task spinner, `Stop REC`, `Bug Dump`, `Power On`/`Pause`/`Resume`, `KM:<TAG>`, capture hint; auto-hidden in fullscreen via `F11`).
+  - 4 floating windows: **Machine Setup** (Identity & NVRAM, Firmware & Memory w/ split PROM pickers, Disks & Storage with 4-bus ESDI/multi-IO tabs, `Clone / Save As...`), **Serial Console**, **Keyboard Reference** (interactive 88-key pad + `s7` soft-keys), and **`s7` Listener** (Tab completion via `(emu/complete ...)`, history, paren-balance pill, copy/clear, discoverability chips).
 - **9 Switchable Keymap Profiles** (`emu/src/ui/keymap.c`): See [`docs/KEYBOARD_REFERENCE.md`](KEYBOARD_REFERENCE.md).
 - **Historical Coprocessor Life-Support Protocol**: Described for reference in [`docs/hardware-reference/06-ux1200s-embedded-life-support.md`](hardware-reference/06-ux1200s-embedded-life-support.md) (`embCommunicationArea` and its 7 virtual channels); not used by standalone XL1200 `emu/`.
 
@@ -148,7 +148,7 @@ ivory/
 │   ├── include/
 │   │   ├── ivory_hw.h             # Architectural registers, opcodes, Rev 4/4A microstates, Merlin-II PMAs
 │   │   ├── ivory_emu.h            # Core state structs (4096/32768/278528 B) & shell APIs
-│   │   ├── ivory_core_api.h       # Hot-reload ABI v6 function table (IvoryCoreApi)
+│   │   ├── ivory_core_api.h       # Hot-reload ABI v7 function table (IvoryCoreApi)
 │   │   ├── ivory_asm_offsets.h    # C11 _Static_assert verified ASM/JIT struct offsets
 │   │   ├── ivory_jit_x64.h        # Strict-W^X basic-block x86-64 JIT contract, arena & emitter
 │   │   ├── emu_os.h, emu_io.h, emu_ipc.h  # Portable POSIX & Win32/MinGW-w64 shims
@@ -157,20 +157,20 @@ ivory/
 │   │   ├── ivory_fep_tools.h      # Embedded FEPFS / SIMH .tap / MacIvory APM/HFS converter API
 │   │   ├── ivory_serial_host.h    # Portable 2-channel SPSC serial host adapter (incl. sync HDLC/modem)
 │   │   ├── ivory_snapshot.h       # Sparse .snap & COW checkpoint store
-│   │   ├── ivory_disasm.h, ivory_sym_walk.h, ivory_bug_report.h  # Disasm, symbol walker, Bug Dump .zip
-│   │   ├── ivory_audio.h, ivory_framethrower.h, ivory_pv_host.h  # Console audio, FrameThrower, IVPV host RPC/FS
-│   │   └── ivory_ui*.h            # SDL3 overlay bridge, microui workbench, wizard, keymap pad, serial term, AVP panel, prefs
+│   │   ├── ivory_disasm.h, ivory_sym_walk.h, ivory_bug_report.h  # Disasm, symbol walker, Bug Dump dir
+│   │   ├── ivory_audio.h, ivory_framethrower.h, ivory_pv_host.h  # Console audio, FrameThrower, IVPV host FS/clipboard
+│   │   └── ivory_ui*.h            # SDL3 overlay bridge, 4-window microui workbench, keymap pad, serial term, s7 Listener
 │   ├── src/
-│   │   ├── cpu/                   # core_api.c, cpu.c, cpu_decode.c, cpu_v3_avx2.c, cpu_zen4_loop.S, cpu_arm64_{neon.c,loop.S}, cpu_jit_x64*.c, isa_*.c, fpa_w3x64.c, mem.c, ivory_disasm.c, ivory_sym_walk.c
-│   │   ├── merlin/                # merlin.c, merlin_io_board.c, esdi_dp8466.c, nvram_mk48t02.c, scsi_wd33c93.c, eth_82586.c, console_hw.c
+│   │   ├── cpu/                   # core_api.c, cpu.c, cpu_decode.c, jit_x64_arena.c, cpu_arm64_loop.S, cpu_jit_x64*.c, isa_*.c, fpa_w3x64.c, mem.c, ivory_disasm.c, ivory_sym_walk.c
+│   │   ├── merlin/                # merlin.c, merlin_io_board.c, block_overlay.c, esdi_dp8466.c, nvram_mk48t02.c, scsi_wd33c93.c, eth_82586.c, console_hw.c
 │   │   ├── vme/                   # vme_bus.c, vme_univision.c, vme_ivpv.c, vme_ivfb.c
-│   │   ├── ft/                    # vme_framethrower.c, ft_{vme_regs,scanout,hle,asq_lle,asq_dp,asq_ipu,asq_jit_*,asq_arm64.S,dp_simd,fpu_34082,fpu_jit_x64.inc,avp,video_in,snapshot}.c
+│   │   ├── ft/                    # vme_framethrower.c, ft_{vme_regs,scanout,asq_lle,asq_dp,asq_ipu,asq_jit_*,asq_arm64.S,dp_simd,fpu_34082,fpu_jit_x64.inc,avp,snapshot}.c
 │   │   ├── net/                   # eth_slirp.c, eth_tap_linux.c, eth_tap_win.c, eth_chaos_udp.c, eth_mux.c, eth_pcap.c
-│   │   ├── ui/                    # sdl_console.c, sdl_audio.c, keymap.c, ui_workbench.c, ui_wb_{menus,render,windows}.c, ui_{font_atlas,prefs,machine_wizard,kbd_sheet,serial_term,ft_panel}.c
-│   │   └── shell/                 # main.c, main_{cli,machine}.c, core_loader.c, loader.c, snapshot.c, debug_ctl*.c, emu_ipc.c, emu_script*.c, pv_rpc_host.c, serial_host.c, bug_report.c, fep_convert.c
-│   ├── tests/                     # 27 C11 unit suites + fixtures/diag-prom.dump + test_e2e_puppet.sh + e2e_suite.scm
+│   │   ├── ui/                    # sdl_console.c, sdl_audio.c, keymap.c, ui_workbench.c, ui_wb_{menus,render,windows}.c, ui_{font_atlas,kbd_sheet,serial_term,repl}.c
+│   │   └── shell/                 # main.c, main_{cli,machine}.c, core_loader.c, loader.c, snapshot.c, debug_ctl*.c, emu_ipc.c, emu_script*.c, prelude.scm, pv_rpc_host.c, serial_host.c, bug_report.c, video_in.c, fep_convert.c
+│   ├── tests/                     # 27 C11 unit suites + fixtures/diag-prom.dump + e2e_suite.scm
 │   ├── vendor/                    # microui 2.02 (MIT), s7 11.9 (0BSD)
-│   ├── Makefile                   # Linux/macOS native (runtime/portable) & MinGW-w64 + Wine targets (43 x86-64 / 44 ARM64 CORE_OBJS)
+│   ├── Makefile                   # Linux/macOS native (runtime/portable) & MinGW-w64 + Wine targets (41 C11 / 43 ARM64 CORE_OBJS)
 │   └── xl1200.scm.example         # Sample s7 machine profile & custom actions
 ├── lisp/xl1200-emu/               # MIT-licensed Genera 8.3 XL1200-EMU system (10 files, 124 exports: IVPV & IVFB)
 ├── prom/                          # Clean-room XL1200 Boot PROM v1.2 (src/), IFEP 328 overlay SDK (overlays/), diagnostic PROM (diag/)
@@ -187,7 +187,7 @@ ivory/
 ├── scripts/                       # Build, release, auto-install, snapshot-eval (xl1200-test-eval.sh), and debug helpers (see scripts/README.md)
 ├── .github/workflows/             # pages.yml (Hugo site), macos-ci.yml (macOS arm64 + x86_64 CI), release.yml (tag Release CI)
 ├── Makefile                       # Top-level entry point for all builds, tests, and Hugo dev server (`make help`)
-└── flake.nix                      # Nix packages v0.12.3 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; nixos-26.11 / mingw-msvcrt-x86_64) & devShells
+└── flake.nix                      # Nix packages v0.13 (.#default, .#boot-prom, .#windows, .#linux-bundle, .#site; version from VERSION) & devShells
 ```
 
 ---
@@ -224,7 +224,7 @@ nix develop --command make -C emu ISA_MODE=portable clean all test
 make -C prom clean prom overlay check-diag inspect
 make -C tools/ivasm test-all
 
-# Nix packaged builds (0.12.3 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
+# Nix packaged builds (0.13.0 on nixpkgs/nixos-26.11; Windows via pkgsCross.mingw-msvcrt-x86_64)
 nix build .#default
 nix build .#boot-prom
 nix build .#windows
@@ -286,11 +286,11 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 ## 9. Implemented Status (`emu/`)
 
 - [x] **Ivory Rev 4/4A CPU & FPA**: Full 40-bit tagged CPU, 256-entry macroinstruction ISA, fullword calls, `CDR-JUMP`, Rev 4/4A 2048-entry error-trap microstates, and Weitek W3x64 FPA.
-- [x] **Multi-Architecture Execution & Hot-Reload Core**: Portable C11, x86-64-v3 AVX2 + pure-GPR ASM + strict-W^X basic-block JIT (`~118–122 MIPS` on Genera 8.3 Boot+Load and Full GC), and ARMv8.0-A + NEON ASM (`neon_c`, `arm64_asm`) inside stateless `libivory_core` (ABI v6, `43` x86-64 / `44` ARM64 `CORE_OBJS`, zero writable `.data`/`.bss`).
+- [x] **Multi-Architecture Execution & Hot-Reload Core**: Portable C11, strict-W^X basic-block x86-64 JIT (`~118–122 MIPS` on Genera 8.3 Boot+Load and Full GC), and ARMv8.0-A ASM (`arm64_asm`) inside stateless `libivory_core` (ABI v7, `41` C11 / `43` ARM64 `CORE_OBJS`, zero writable `.data`/`.bss`).
 - [x] **Merlin-II Platform & Storage**: Sparse RAM expansion up to 776 MW (`Mem0..2`), `"IFEP prom"` split/combined ROM loader, 82C54 PIT, MK48T02 NVRAM/TOD, WD33C93A SCSI-2 (disks, sparse `.ovl` overlays, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape), DP8466 ESDI controller, 1–3 multi-IO boards, SCN68562 DUSCC serial (incl. sync HDLC/modem & SLB serial/brightness), 8237A DMAC, 1152×880 monochrome console, and authentic console beeper audio.
 - [x] **Networking & Genera Network Server**: Intel 82586 Ethernet with `libslirp` NAT, Linux/Windows TAP, dynamic `libpcap`/Npcap, `eth_mux` EtherType splitter, and `CHUDP` (`cbridge`) Chaosnet UDP client (verified across IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`), plus the portable Common Lisp Genera Network Server framework (`tools/gns/`).
 - [x] **VMEbus, Multi-Head Color Graphics & Paravirtualization**: Shared VMEbus/VIC068 bridge (incl. VME slave buffer) supporting simultaneous SDL3 color windows for **Univision UDC-3400**, **Symbolics FrameThrower** (Photon Rev 2 1-board CCU / 4-board secondary, default accelerated 56-bit ASQ LLE with AVX2/NEON DP & strict-W^X ASQ/FPU JITs, opt-in TI `TMS34082` FPU, all 3 AVP boards with live SDL3 camera & TCP Y4M I/O), and **`IVPV`/`IVFB`** paravirtualization paired with `lisp/xl1200-emu/` (10 files, 124 exports).
-- [x] **SDL3 + `microui` Workbench & Tooling**: Powered-off GUI startup, 2× HiDPI antialiased Inter font & icon atlases, scaling & B&W CRT modes, 6 floating windows (incl. 4-bus ESDI/multi-IO tabs & XL1200 drive presets), setup wizard, interactive keymap pad, serial terminal, AVP control panel, one-click `Bug Dump` `.zip`, `s7` Scheme automation, unattended Genera 8.3 builders, fast snapshot-preload Lisp test harness (`scripts/xl1200-test-eval.sh`), sparse `.snap` v2 + COW rewind, live debug IPC (`xl1200-ctl.{sh,py}`), and `ivory-fep-convert`.
+- [x] **SDL3 + `microui` 4-Window Workbench & Tooling**: Powered-off GUI startup, PackBits-RLE 2× HiDPI antialiased Inter font & icon atlases, scaling & B&W CRT modes, 4 floating windows (`Machine Setup` with 4-bus ESDI/multi-IO tabs & `Clone / Save As...`, `Serial Console`, `Keyboard Reference`, and upgraded `s7 Listener`), directory-based `Bug Dump`, Emacs-style `s7` API ownership (`prelude.scm` + `$CONFIG_DIR/action-scripts/*.scm`), unattended Genera 8.3 builders, fast snapshot-preload Lisp test harness (`scripts/xl1200-test-eval.sh`), sparse `.snap` v2 + COW rewind, live debug IPC (`xl1200-ctl.py`), and `ivory-fep-convert`.
 - [x] **Clean-Room Boot PROM v1.2, `ivasm` & Companion CL Tools**: Open-source `"IFEP prom"` (`prom/`, `19,075 B`, ESDI + SCSI `0..6` + ISO-9660 CD-ROM boot, interactive FEPFS formatter, full 88-key SLB decode, FrameThrower CCU support), IFEP 328 `.flod` overlay SDK, diagnostic PROM (`prom/diag/`), portable ANSI CL + native Genera 8.3 `tools/ivasm/` (Ivory + FrameThrower ASQ/TMS34082/Am2910A), `tools/doc-convert/`, and `tools/doc-examiner/`.
 - [x] **Cross-Platform Builds & Verification**: Native Linux x86-64/ARM64, Windows MinGW-w64 + Wine & MSYS2 CI, macOS `arm64`/`x86_64` CI, and tag-triggered Release CI (`.github/workflows/release.yml`), with **27** unit test suites, 7-volume Hardware Reference, and 20 verified component datasheets.
 

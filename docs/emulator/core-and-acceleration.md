@@ -8,21 +8,20 @@ For peripheral hardware models (Merlin-II motherboard, VMEbus & Univision/FrameT
 
 ## 1. Core Module Map (`emu/`)
 
-Every file in `libivory_core` (`42` C11 `CORE_SRCS` — 16 CPU + 7 Merlin + 4 VME + 14 FrameThrower + `core_api.c` — plus `1` x86-64 ASM unit when `ASM_ENABLED=1` = **`43` `CORE_OBJS`**, or `+2` ARM64 ASM units when `ARM64_ASM_ENABLED=1` = **`44` `CORE_OBJS`**) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
+Every file in `libivory_core` (`41` C11 `CORE_SRCS` — 15 CPU + 8 Merlin + 4 VME + 13 FrameThrower + `core_api.c` — or `+2` ARM64 ASM units when `ARM64_ASM_ENABLED=1` = **`43` `CORE_OBJS`**) compiles cleanly with `-std=c11 -Wall -Wextra -Werror` and carries **zero bytes** of writable `.data` or `.bss`:
 
 | File | Responsibility |
 | :--- | :--- |
 | `emu/include/ivory_hw.h` | Architectural 40-bit `IvoryWord`, opcodes, trap vectors, Rev 4 microstates, `IvoryPhtEntry`, grouped bit-run `ivory_pht_hash()`, Merlin-II PMA constants (synced 1:1 with [docs/hardware-reference/ivory_hw.h](../hardware-reference/ivory_hw.h)) |
 | `emu/include/ivory_emu.h` | Frozen page-aligned state structs (`IvoryCpu`, `IvoryMem`, `MerlinBoard`), `IvoryDcache` (`512×4` pages + split I-TLB), `IvoryDecodedSlot`, `IvoryAccelTier`, `IvoryHandlerId` (`0..295`), and internal APIs |
-| `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 6`) |
+| `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 7`, `FT_CTX_VERSION = 2`) |
 | `emu/include/ivory_asm_offsets.h` | Single source of truth for struct field offsets shared by C (`_Static_assert` verified in `cpu.c`), `cpu_arm64_loop.S`, and `cpu_jit_x64*.c` |
 | `emu/include/ivory_jit_x64.h` | Stage 3 / Wave 2 strict-W^X x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitPage`, `IvoryJitLoopCtx`, GPR ABI, and x86-64 emitter helpers) |
-| `emu/src/cpu/asm_abi.h` | OS-independent x86-64 GAS macros (`ABI_FUNC_BEGIN`, SysV CFI + Win64 `.seh_*` `.xdata`/`.pdata`, universal callee-saved GPR mapping) |
 | `emu/src/cpu/core_api.c` | Exports read-only `k_ivory_core_api` via sole dynamic symbol `ivory_core_get_api()` |
 | `emu/src/shell/core_loader.c` | Host shell `dlopen`/`LoadLibraryA` loader with temp-copy hot reload and ABI validation |
 | `emu/src/cpu/mem.c` | Sparse multi-bank RAM (`IvoryMemBanks`, up to 776 MW across Main + Mem0..2), Zone 31 / PHT / `DTP_PHYSICAL_ADDRESS` translation, inlined scalar `ivory_pht_hash()` & 4-lane `pht_probe_bucket()`, Table-13 cycle LUTs, split I/D Map Cache (`code_map_epoch`, `used_for_icache`), resident `mc_miss` / `TT_FLAG` I-cache page resolution, single-translation `ivory_mem_cycle_write()`, `ivory_mem_is_ram_pma()`, dirty bitmaps, hardware watchpoints |
-| `emu/src/cpu/cpu.c` | Reset/init, 128-word stack cache, internal registers `#o000..#o1077`, pre/post-trap dispatcher, persistent 512-entry `ic_l0`/`asm_l0`, `inval_epoch`/`code_map_epoch` & non-MMIO `SYS`/`LISP` sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 event-horizon timer batching (`cpu_compute_horizon_us()`), direct-threaded C loop (`cpu_run_threaded`), slow-path trampoline, and `AVX2_ASM` / `JIT_X64` dispatch |
-| `emu/src/cpu/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 2,048 pages, `512×4`-way 3-bit tree-PLRU, `8 KiB` tag directory, `tt_fw_flags`, embedded split `ic_map_cache`), scalar 256-word decoder, `TT_FLAG` oldspace fullword classification (`HANDLER_TRAP_FETCH_TRANSPORT`), Wave 3.2 addressing-mode specialization (`272..282`), 13 Option B superinstructions (`283..295`), and 2-way decode dispatch (`avx2 -> scalar`) |
+| `emu/src/cpu/cpu.c` | Reset/init, 128-word stack cache, internal registers `#o000..#o1077`, pre/post-trap dispatcher, persistent 512-entry `ic_l0`/`asm_l0`, `inval_epoch`/`code_map_epoch` & non-MMIO `SYS`/`LISP` sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 event-horizon timer batching (`cpu_compute_horizon_us()`), direct-threaded C loop (`cpu_run_threaded`), slow-path trampoline, and `JIT_X64` / `ARM64_ASM` dispatch |
+| `emu/src/cpu/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 2,048 pages, `512×4`-way 3-bit tree-PLRU, `8 KiB` tag directory, `tt_fw_flags`, embedded split `ic_map_cache`), scalar 256-word decoder, `TT_FLAG` oldspace fullword classification (`HANDLER_TRAP_FETCH_TRANSPORT`), and Wave 3.2 addressing-mode specialization (`272..282`) |
 | `emu/include/jit_x64_common.h`, `emu/src/cpu/jit_x64_arena.c` | Shared baseline-compiled x86-64 `CPUID`/`XGETBV` probes (`ivory_host_has_x64_v3`, `ivory_host_probe_avx512`), W^X probe, `2 MiB` THP slab allocator, and runtime tier selector shared by the CPU JIT and FrameThrower ASQ/FPU JITs |
 | `emu/src/cpu/cpu_jit_x64.c` (+ `_arena.c`, `_stubs.c`, `_analysis.c`, `_emit.c`) | Pure baseline-compiled C11 3-pass whole-page basic-block x86-64-v3 JIT compiler, strict-W^X `128 MiB` THP arena, `64 KiB` shared RX stub table, `jit_l0[2048]`, and execution driver |
 | `emu/src/cpu/cpu_arm64_loop.S`, `asm_abi_arm64.h` | 64-bit ARMv8.0-A assembly hot loop (`arm64_asm`) |
@@ -35,16 +34,16 @@ Every file in `libivory_core` (`42` C11 `CORE_SRCS` — 16 CPU + 7 Merlin + 4 VM
 
 *(Note: `emu/src/cpu_zen4_avx512.c`, `cpu_zen4_loop.S`, `cpu_v3_avx2.c`, `cpu_arm64_neon.c`, and the 13 `HANDLER_SUPER_*` superinstructions were retired in favor of one portable C11 engine and one optimized engine per supported architecture: `JIT_X64` on x86-64-v3 and `ARM64_ASM` on ARM64; see [AVX-512 Historical Note](../avx512.md).)*
 
-Peripheral, VMEbus, and FrameThrower core modules (`merlin/*.c`, `vme/*.c`, `ft/*.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to `43` on x86-64 / `44` on ARM64 / `42` portable) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
+Peripheral, VMEbus, and FrameThrower core modules (`merlin/*.c`, `vme/*.c`, `ft/*.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to `41` C11 on x86-64/portable, or `43` on ARM64) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
 
 ---
 
-## 2. Hot-Reloadable `libivory_core` ABI (v6)
+## 2. Hot-Reloadable `libivory_core` ABI (v7)
 
 The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, snapshot persistence, media loaders) owns all guest state in heap/mmap buffers and invokes the core exclusively through `const IvoryCoreApi *api` returned by `ivory_core_get_api()`. This allows live rebuilding and hot-reloading of `libivory_core.so` (Linux) or `libivory_core.dll` (Windows) mid-session without rebooting Genera.
 
 ### ABI Invariants (`_Static_assert` Enforced)
-- **ABI Version**: `IVORY_CORE_ABI_VERSION == 6U` (extends v5 with FrameThrower LLE/FPU `FrameThrowerConfig`, `ft_ctx_version`/`ft_ctx_size` pre-unload guard, `VmeDeviceOps.peek`/`.on_rebind`, and opaque `IvoryCheckpoint` COW rewind hooks in [ivory_core_api.h](../../emu/include/ivory_core_api.h), with `0` `_reserved` slots carved).
+- **ABI Version**: `IVORY_CORE_ABI_VERSION == 7U` (`FT_CTX_VERSION == 2`; retires FrameThrower HLE/chunky/switchover hooks in favor of always-LLE planar VRAM while preserving `FrameThrowerConfig`, `ft_ctx_version`/`ft_ctx_size` pre-unload guard, `VmeDeviceOps.peek`/`.on_rebind`, and opaque `IvoryCheckpoint` COW rewind hooks in [ivory_core_api.h](../../emu/include/ivory_core_api.h)).
 - **Frozen Page-Aligned & ASM/JIT-Shared State Sizes**:
   - `sizeof(IvoryCpu) == 4096U` (4 KiB)
   - `sizeof(IvoryMem) == 32768U` (32 KiB)

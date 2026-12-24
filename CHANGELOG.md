@@ -2,7 +2,7 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
-## [Unreleased]
+## [v0.13] — 2026-12-24
 
 ### Simplification Campaign: `s7` API Ownership, Always-LLE FrameThrower (Core ABI v7), 4-Window UI & `s7 Listener`
 - **CPU & Core Simplification (`emu/src/cpu/`, `emu/src/ft/`, Core ABI v7)**:
