@@ -9,6 +9,7 @@
 
 #include "emu_io.h"
 #include "emu_os.h"
+#include "ivory_drive_presets.h"
 #include "ivory_fep_tools.h"
 
 #include <assert.h>
@@ -1387,6 +1388,53 @@ static void test_wrap_simh_tap(void) {
     printf("PASS: test_wrap_simh_tap\n");
 }
 
+static void test_create_drive_presets(void) {
+    char xt_path[640], mx_fep_path[640], mx_blk_path[640];
+    make_temp_path(xt_path, sizeof(xt_path), "test_preset_xt8760e.raw");
+    make_temp_path(mx_fep_path, sizeof(mx_fep_path), "test_preset_maxtor_fep.raw");
+    make_temp_path(mx_blk_path, sizeof(mx_blk_path), "test_preset_maxtor_blk.raw");
+
+    char err[256] = "";
+    /* Unknown preset id must fail cleanly */
+    assert(fep_tools_create_preset(xt_path, "no-such-drive", true, err, sizeof(err))
+           == IVORY_ERR_INVALID_ARG);
+    assert(err[0] != '\0');
+
+    /* ESDI preset: xt8760e (1632 x 15 x 23 = 563,040 pages) */
+    assert(fep_tools_create_preset(xt_path, "xt8760e", true, err, sizeof(err)) == IVORY_OK);
+    FepImageInfo info;
+    assert(fep_tools_probe(xt_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.cylinders == 1632U && info.heads == 15U && info.pages_per_track == 23U);
+    assert(info.total_pages == UINT64_C(563040));
+    assert(info.file_bytes == UINT64_C(563040) * (uint64_t)PAGE_BYTES);
+
+    FILE *fp = fopen(xt_path, "rb");
+    assert(fp != NULL);
+    uint8_t labl[PAGE_BYTES];
+    assert(fread(labl, 1U, sizeof(labl), fp) == sizeof(labl));
+    assert(fclose(fp) == 0);
+    assert(strcmp((const char *)(labl + 16U * 4U), "MAXTOR XT-8760E") == 0);
+
+    /* SCSI preset: maxtor4000s (984,672 pages) — FEPFS & blank */
+    assert(fep_tools_create_preset(mx_fep_path, "maxtor4000s", true, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(mx_fep_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_XL1200_FEPFS);
+    assert(info.total_pages == UINT64_C(984672));
+    assert(info.file_bytes == UINT64_C(984672) * (uint64_t)PAGE_BYTES);
+
+    assert(fep_tools_create_preset(mx_blk_path, "maxtor4000s", false, err, sizeof(err)) == IVORY_OK);
+    assert(fep_tools_probe(mx_blk_path, &info, err, sizeof(err)) == IVORY_OK);
+    assert(info.format == FEP_IMG_BLANK_1280B);
+    assert(info.total_pages == UINT64_C(984672));
+    assert(info.file_bytes == UINT64_C(984672) * (uint64_t)PAGE_BYTES);
+
+    (void)remove(xt_path);
+    (void)remove(mx_fep_path);
+    (void)remove(mx_blk_path);
+    printf("PASS: test_create_drive_presets\n");
+}
+
 int main(void) {
     test_macivory_conversion();
     test_create_blank_disk();
@@ -1394,6 +1442,7 @@ int main(void) {
     test_create_blank_tape_and_info();
     test_8gb_sparse_fepfs_and_info();
     test_fep_tools_api();
+    test_create_drive_presets();
     test_inject_and_extract_roundtrip();
     test_inject_extract_lispm_text();
     test_create_dist_tape();

@@ -348,6 +348,45 @@ int main(void) {
         printf("PASS: split ROM config list form + autostart round-trip\n");
     }
 
+    /* 1c. Drive presets, preset FEPFS/blank creation, and SIMH tape creation from s7 */
+    {
+        char p_xt[512], p_mx[512], p_tap[512];
+        snprintf(p_xt, sizeof(p_xt), "%s/ivory_s7_xt_%u.raw", tmp_dir, pid);
+        snprintf(p_mx, sizeof(p_mx), "%s/ivory_s7_mx_%u.raw", tmp_dir, pid);
+        snprintf(p_tap, sizeof(p_tap), "%s/ivory_s7_tp_%u.tap", tmp_dir, pid);
+        for (char *ch = p_xt; *ch; ch++) { if (*ch == '\\') *ch = '/'; }
+        for (char *ch = p_mx; *ch; ch++) { if (*ch == '\\') *ch = '/'; }
+        for (char *ch = p_tap; *ch; ch++) { if (*ch == '\\') *ch = '/'; }
+        (void)emu_unlink_file(p_xt);
+        (void)emu_unlink_file(p_mx);
+        (void)emu_unlink_file(p_tap);
+
+        char expr[4096];
+        snprintf(expr, sizeof(expr),
+                 "(let ((ps (emu/drive-presets)))"
+                 "  (and (= (length ps) 10)"
+                 "       (emu/fep-create \"%s\" \"xt8760e\")"
+                 "       (emu/disk-create-blank \"%s\" \"maxtor4000s\")"
+                 "       (emu/tape-create \"%s\")"
+                 "       (let ((xi (emu/fep-info \"%s\"))"
+                 "             (mi (emu/fep-info \"%s\"))"
+                 "             (ti (emu/fep-info \"%s\")))"
+                 "         (and (eq? (cadr (memq :format xi)) :xl1200-fepfs)"
+                 "              (= (cadr (memq :total-pages xi)) 563040)"
+                 "              (eq? (cadr (memq :format mi)) :blank-1280b)"
+                 "              (= (cadr (memq :total-pages mi)) 984672)"
+                 "              (eq? (cadr (memq :format ti)) :simh-tap)))))",
+                 p_xt, p_mx, p_tap, p_xt, p_mx, p_tap);
+        ASSERT_TRUE(emu_script_eval_string(sc, expr, NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strcmp(out, "#t") == 0,
+                    "s7 emu/drive-presets / fep-create / disk-create-blank / tape-create failed");
+
+        (void)emu_unlink_file(p_xt);
+        (void)emu_unlink_file(p_mx);
+        (void)emu_unlink_file(p_tap);
+        printf("PASS: s7 drive presets, preset disk creation, and tape creation\n");
+    }
+
     if (!have_rom) {
         TEST_SKIP_NO_ROM("test_s7_config ROM boot / power-reset / scheduler sections");
         ASSERT_TRUE(emu_script_eval_string(sc, "(emu/rtc-shift-28y)", NULL, out, sizeof(out), err, sizeof(err)),

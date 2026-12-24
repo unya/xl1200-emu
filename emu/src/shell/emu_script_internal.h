@@ -13,6 +13,7 @@
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
+#include "ivory_drive_presets.h"
 #include "ivory_fep_tools.h"
 #include "ivory_framethrower.h"
 #include "ivory_pv_host.h"
@@ -97,6 +98,9 @@ s7_pointer scm_emu_reg(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_register_action_c(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_resume(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_rtc_shift_28y(s7_scheme *sc, s7_pointer args);
+s7_pointer scm_emu_disk_create_blank(s7_scheme *sc, s7_pointer args);
+s7_pointer scm_emu_drive_presets(s7_scheme *sc, s7_pointer args);
+s7_pointer scm_emu_tape_create(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_rtc_year(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_serial_read(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_serial_set(s7_scheme *sc, s7_pointer args);

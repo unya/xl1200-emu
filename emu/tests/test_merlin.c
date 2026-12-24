@@ -8,7 +8,9 @@
  * streaming 1,280-byte sector I/O, VIC068/VME routing, and Board 1 bus faults.
  */
 
+#include "emu_io.h"
 #include "emu_os.h"
+#include "ivory_drive_presets.h"
 #include "ivory_emu.h"
 
 #include <assert.h>
@@ -1546,9 +1548,9 @@ static void test_scsi_tape_simh_and_multi_device(void) {
         inq[i] = wd_read_reg(&board, 0x19U);
     }
     assert(inq[0] == 0x01U && inq[1] == 0x80U);
-    assert(memcmp(&inq[8], "SYMBOLIC", 8U) == 0);
-    assert(memcmp(&inq[16], "EXABYTE-8200    ", 16U) == 0);
-    assert(memcmp(&inq[32], "1.0 ", 4U) == 0);
+    assert(memcmp(&inq[8], IVORY_SCSI_TAPE_VENDOR, 8U) == 0);
+    assert(memcmp(&inq[16], IVORY_SCSI_TAPE_PRODUCT, 16U) == 0);
+    assert(memcmp(&inq[32], IVORY_SCSI_TAPE_REV, 4U) == 0);
 
     /* Target 5: READ_BLOCK_LIMITS (0x05) -> max=65536, min=1 */
     wd_write_reg(&board, 0x15U, 0x45U);
@@ -3437,6 +3439,83 @@ static void test_phase_a_vme_fastpath_and_irq_cache_coherence(void) {
     printf("PASS: test_phase_a_vme_fastpath_and_irq_cache_coherence\n");
 }
 
+static void test_scsi_preset_inquiry_ids(void) {
+    char tmp_dir[256];
+    assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
+    char disk_path[384], cd_path[384];
+    snprintf(disk_path, sizeof(disk_path), "%s/ivory_test_maxtor4000s_%u.raw",
+             tmp_dir, (unsigned)emu_pid());
+    snprintf(cd_path, sizeof(cd_path), "%s/ivory_test_cd_id_%u.iso",
+             tmp_dir, (unsigned)emu_pid());
+    (void)emu_unlink_file(disk_path);
+    (void)emu_unlink_file(cd_path);
+
+    const IvoryDrivePreset *mx = ivory_drive_preset_by_id("maxtor4000s");
+    assert(mx != NULL);
+    uint64_t disk_bytes = mx->total_pages * IVORY_DRIVE_SECTOR_BYTES;
+    FILE *fp = fopen(disk_path, "wb");
+    assert(fp != NULL);
+    assert(emu_fseek64(fp, disk_bytes - 1U, SEEK_SET) == 0 && fputc(0, fp) != EOF);
+    assert(fclose(fp) == 0);
+
+    fp = fopen(cd_path, "wb");
+    assert(fp != NULL);
+    uint8_t cd_sec[2048] = {0};
+    assert(fwrite(cd_sec, 1U, sizeof(cd_sec), fp) == sizeof(cd_sec));
+    assert(fclose(fp) == 0);
+
+    MerlinBoard board;
+    merlin_init(&board, true);
+    assert(scsi_wd33c93_attach_disk(&board.scsi, 0U, disk_path, true) == IVORY_OK);
+    assert(scsi_wd33c93_attach_cdrom(&board.scsi, 4U, cd_path) == IVORY_OK);
+
+    /* Target 0: maxtor4000s -> MAXTOR / PANTHER P0-12S / 1.00 */
+    wd_write_reg(&board, 0x15U, 0x40U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 36U);
+    wd_write_reg(&board, 0x03U, 0x12U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 36U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    uint8_t inq[36];
+    for (int i = 0; i < 36; i++) {
+        inq[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(inq[0] == 0x00U && inq[1] == 0x00U);
+    assert(memcmp(&inq[8],  "MAXTOR  ", 8U) == 0);
+    assert(memcmp(&inq[16], "PANTHER P0-12S  ", 16U) == 0);
+    assert(memcmp(&inq[32], "1.00", 4U) == 0);
+
+    /* Target 4: CD-ROM -> TOSHIBA / CD-ROM XM-3301TA / 0272 */
+    wd_write_reg(&board, 0x15U, 0x44U);
+    wd_write_reg(&board, 0x12U, 0U);
+    wd_write_reg(&board, 0x13U, 0U);
+    wd_write_reg(&board, 0x14U, 36U);
+    wd_write_reg(&board, 0x03U, 0x12U);
+    wd_write_reg(&board, 0x04U, 0U);
+    wd_write_reg(&board, 0x05U, 0U);
+    wd_write_reg(&board, 0x06U, 0U);
+    wd_write_reg(&board, 0x07U, 36U);
+    wd_write_reg(&board, 0x18U, 0x08U);
+    assert(wd_read_reg(&board, 0x17U) == 0x16U && wd_read_reg(&board, 0x0FU) == 0x00U);
+    for (int i = 0; i < 36; i++) {
+        inq[i] = wd_read_reg(&board, 0x19U);
+    }
+    assert(inq[0] == 0x05U && inq[1] == 0x80U);
+    assert(memcmp(&inq[8],  IVORY_SCSI_CDROM_VENDOR, 8U) == 0);
+    assert(memcmp(&inq[16], IVORY_SCSI_CDROM_PRODUCT, 16U) == 0);
+    assert(memcmp(&inq[32], IVORY_SCSI_CDROM_REV, 4U) == 0);
+
+    merlin_destroy(&board);
+    (void)emu_unlink_file(disk_path);
+    (void)emu_unlink_file(cd_path);
+    printf("PASS: test_scsi_preset_inquiry_ids\n");
+}
+
 int main(void) {
     test_nvram_and_tod();
     test_timers_and_irq_aggregation();
@@ -3454,6 +3533,7 @@ int main(void) {
     test_polled_latch_and_scsi_ua_and_empty_tray();
     test_merlin_eco_expansion_synthesis();
     test_phase_a_vme_fastpath_and_irq_cache_coherence();
+    test_scsi_preset_inquiry_ids();
     printf("ALL MERLIN TESTS PASSED\n");
     return 0;
 }

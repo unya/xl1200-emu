@@ -159,6 +159,7 @@ HEADERS := \
 	include/ivory_snapshot.h \
 	include/ivory_keymap.h \
 	include/ivory_script.h \
+	include/ivory_drive_presets.h \
 	include/ivory_fep_tools.h \
 	include/ivory_serial_host.h \
 	include/ivory_ui.h \

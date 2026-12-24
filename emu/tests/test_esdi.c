@@ -14,7 +14,9 @@
  */
 
 #include "../src/merlin/block_overlay.h"
+#include "emu_io.h"
 #include "emu_os.h"
+#include "ivory_drive_presets.h"
 #include "ivory_emu.h"
 
 #include <assert.h>
@@ -457,6 +459,45 @@ static void test_block_overlay_tombstone_reuse(void) {
     printf("PASS: test_block_overlay_tombstone_reuse\n");
 }
 
+static void test_esdi_preset_request_config(const char *tmp_dir) {
+    char xt_path[320];
+    snprintf(xt_path, sizeof(xt_path), "%s/ivory-esdi-xt8760e-%u.img", tmp_dir, (unsigned)emu_pid());
+    (void)emu_unlink_file(xt_path);
+
+    const IvoryDrivePreset *xt = ivory_drive_preset_by_id("xt8760e");
+    assert(xt != NULL);
+    uint64_t disk_bytes = xt->total_pages * IVORY_DRIVE_SECTOR_BYTES;
+    FILE *fp = fopen(xt_path, "wb");
+    assert(fp != NULL);
+    assert(emu_fseek64(fp, disk_bytes - 1U, SEEK_SET) == 0 && fputc(0, fp) != EOF);
+    assert(fclose(fp) == 0);
+
+    MerlinBoard *board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(board != NULL);
+    merlin_init(board, true);
+    assert(merlin_esdi_attach_disk(board, 0U, 0U, 1U, xt_path, true) == IVORY_OK);
+
+    uint8_t sel = twiddle3(1U);
+    esdi_send_cmd(board, sel, (uint16_t)((0x3U << 12) | (0U << 8)));
+    uint16_t cfg0 = esdi_recv_status(board, sel);
+    esdi_send_cmd(board, sel, (uint16_t)((0x3U << 12) | (1U << 8)));
+    uint16_t cyl = esdi_recv_status(board, sel);
+    esdi_send_cmd(board, sel, (uint16_t)((0x3U << 12) | (3U << 8)));
+    uint16_t heads = esdi_recv_status(board, sel);
+    esdi_send_cmd(board, sel, (uint16_t)((0x3U << 12) | (4U << 8)));
+    uint16_t unfmt_bpt = esdi_recv_status(board, sel);
+
+    assert(cfg0 == UINT16_C(0x4040));
+    assert(cyl == 1632U);
+    assert((heads & 0xFFU) == 15U);
+    assert(unfmt_bpt == 31096U); /* 23 sectors/track * 1352 unformatted B/sec */
+
+    merlin_destroy(board);
+    free(board);
+    (void)emu_unlink_file(xt_path);
+    printf("PASS: test_esdi_preset_request_config\n");
+}
+
 int main(void) {
     char tmp[200];
     assert(emu_temp_dir(tmp, sizeof(tmp)));
@@ -478,6 +519,7 @@ int main(void) {
     test_serial_handshake_and_eco_twiddle(rw_path);
     test_dp8466_dma_ring_and_persistence(ro_path, rw_path, ovl_path);
     test_block_overlay_tombstone_reuse();
+    test_esdi_preset_request_config(tmp);
 
     emu_unlink_file(ro_path);
     emu_unlink_file(rw_path);

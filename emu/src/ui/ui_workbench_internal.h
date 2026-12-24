@@ -17,6 +17,8 @@
 #include "ivory_video_in.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
+#include "ivory_drive_presets.h"
+#include "ivory_fep_tools.h"
 #include "ivory_framethrower.h"
 #include "ivory_keymap.h"
 #include "ivory_script.h"
@@ -56,6 +58,9 @@ typedef enum UiDialogPurpose {
     DLG_BROWSE_NVRAM,
     DLG_SETUP_SCSI_PATH,
     DLG_SETUP_SCSI_OVERLAY,
+    DLG_CREATE_FEPFS,
+    DLG_CREATE_BLANK,
+    DLG_CREATE_TAPE,
     DLG_LOAD_SCRIPT,
     DLG_SAVE_SNAP,
     DLG_LOAD_SNAP,
@@ -80,7 +85,7 @@ typedef struct UiDialogRequest {
     uint8_t          target_id;
 } UiDialogRequest;
 
-#define UI_LABEL_RECT_CAP 128U
+#define UI_LABEL_RECT_CAP 192U
 
 typedef struct UiLabelRect {
     char    label[80];
@@ -154,6 +159,8 @@ struct UiWorkbench {
     int              setup_disk_bus; /* 0=IO0 SCSI, 1=IO0 ESDI, 2=IO1 SCSI, 3=IO1 ESDI */
     int              confirm_commit_tid;
     int              confirm_reset_tid;
+    char             buf_create_mb[32];
+    int              create_preset_idx; /* -1 = custom MiB, 0..IVORY_DRIVE_PRESET_COUNT-1 = preset */
     EmuMachineScsiCfg setup_scsi[EMU_MACHINE_MAX_SCSI];
     EmuMachineScsiCfg setup_esdi[EMU_MACHINE_MAX_ESDI];
     EmuMachineScsiCfg setup_io1_scsi[EMU_MACHINE_MAX_SCSI];

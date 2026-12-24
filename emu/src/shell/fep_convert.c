@@ -17,6 +17,7 @@
  */
 
 #include "emu_io.h"
+#include "ivory_drive_presets.h"
 #include "ivory_fep_tools.h"
 
 #include <ctype.h>
@@ -222,20 +223,15 @@ typedef struct TapStats {
     bool     has_eom;
 } TapStats;
 
-static IvoryStatus create_blank_disk_impl(const char *out_path, uint64_t size_mb,
-                                          uint64_t *out_pages, uint64_t *out_bytes,
-                                          char *err, size_t err_cap) {
+static IvoryStatus create_blank_pages_impl(const char *out_path, uint64_t total_pages,
+                                           uint64_t *out_pages, uint64_t *out_bytes,
+                                           char *err, size_t err_cap) {
     clear_err(err, err_cap);
-    if (!out_path || out_path[0] == '\0' || size_mb == 0U || size_mb > 16384U) {
+    if (!out_path || out_path[0] == '\0' || total_pages < FEP_LABEL_COPIES) {
         set_err(err, err_cap,
-                "invalid blank disk args (size_mb=%" PRIu64 ", expected 1..16384)", size_mb);
+                "invalid blank disk args (total_pages=%" PRIu64 ", expected >= %u)",
+                total_pages, (unsigned)FEP_LABEL_COPIES);
         return IVORY_ERR_INVALID_ARG;
-    }
-
-    uint64_t raw_bytes = size_mb * UINT64_C(1024) * UINT64_C(1024);
-    uint64_t total_pages = raw_bytes / (uint64_t)FEP_PAGE_BYTES;
-    if (total_pages < FEP_LABEL_COPIES) {
-        total_pages = FEP_LABEL_COPIES;
     }
     uint64_t aligned_bytes = total_pages * (uint64_t)FEP_PAGE_BYTES;
 
@@ -260,6 +256,29 @@ static IvoryStatus create_blank_disk_impl(const char *out_path, uint64_t size_mb
     if (out_pages) { *out_pages = total_pages; }
     if (out_bytes) { *out_bytes = aligned_bytes; }
     return IVORY_OK;
+}
+
+static IvoryStatus create_blank_disk_impl(const char *out_path, uint64_t size_mb,
+                                          uint64_t *out_pages, uint64_t *out_bytes,
+                                          char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!out_path || out_path[0] == '\0' || size_mb == 0U || size_mb > 16384U) {
+        set_err(err, err_cap,
+                "invalid blank disk args (size_mb=%" PRIu64 ", expected 1..16384)", size_mb);
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    uint64_t raw_bytes = size_mb * UINT64_C(1024) * UINT64_C(1024);
+    uint64_t total_pages = raw_bytes / (uint64_t)FEP_PAGE_BYTES;
+    if (total_pages < FEP_LABEL_COPIES) {
+        total_pages = FEP_LABEL_COPIES;
+    }
+    return create_blank_pages_impl(out_path, total_pages, out_pages, out_bytes, err, err_cap);
+}
+
+IvoryStatus fep_tools_create_blank_pages(const char *path, uint64_t total_pages,
+                                         char *err, size_t err_cap) {
+    return create_blank_pages_impl(path, total_pages, NULL, NULL, err, err_cap);
 }
 
 IvoryStatus fep_tools_create_blank(const char *path, uint64_t size_mb, char *err, size_t err_cap) {
@@ -292,32 +311,24 @@ typedef struct FepfsCreateSummary {
     uint32_t alloc_end;
 } FepfsCreateSummary;
 
-static IvoryStatus create_initial_fepfs_impl(const char *out_path, uint64_t size_mb,
-                                             FepfsCreateSummary *sum,
-                                             char *err, size_t err_cap) {
+static IvoryStatus create_initial_fepfs_geom_impl(const char *out_path,
+                                                  uint32_t ncylinders, uint32_t nheads, uint32_t nppt,
+                                                  const char *drive_type_or_null,
+                                                  FepfsCreateSummary *sum,
+                                                  char *err, size_t err_cap) {
     clear_err(err, err_cap);
-    if (!out_path || out_path[0] == '\0' || size_mb == 0U || size_mb > 16384U) {
-        set_err(err, err_cap,
-                "invalid --create-fepfs args (size_mb=%" PRIu64 ", expected 1..16384)", size_mb);
+    if (!out_path || out_path[0] == '\0' ||
+        ncylinders == 0U || nheads == 0U || nppt == 0U) {
+        set_err(err, err_cap, "invalid FEPFS geometry (%ux%ux%u)", ncylinders, nheads, nppt);
         return IVORY_ERR_INVALID_ARG;
     }
-
-    uint64_t raw_bytes = size_mb * UINT64_C(1024) * UINT64_C(1024);
-    uint64_t total_pages = raw_bytes / (uint64_t)FEP_PAGE_BYTES;
-    /* Align to FEP_SECTORS_PER_TRK (16) for clean cyl * heads * ppt geometry */
-    total_pages = (total_pages / (uint64_t)FEP_SECTORS_PER_TRK) * (uint64_t)FEP_SECTORS_PER_TRK;
-    if (total_pages < 256U) {
-        total_pages = 256U;
-    }
-    if (total_pages > UINT32_MAX) {
-        set_err(err, err_cap, "disk page count %" PRIu64 " exceeds 32-bit FEPFS limit", total_pages);
+    uint64_t total_pages = (uint64_t)ncylinders * (uint64_t)nheads * (uint64_t)nppt;
+    if (total_pages < 256U || total_pages > UINT32_MAX) {
+        set_err(err, err_cap, "disk page count %" PRIu64 " out of FEPFS range", total_pages);
         return IVORY_ERR_INVALID_ARG;
     }
 
     uint32_t disk_pages = (uint32_t)total_pages;
-    uint32_t ncylinders = disk_pages / FEP_SECTORS_PER_TRK;
-    uint32_t nheads = 1U;
-    uint32_t nppt = FEP_SECTORS_PER_TRK;
     uint64_t aligned_bytes = (uint64_t)disk_pages * (uint64_t)FEP_PAGE_BYTES;
 
     /* Canonical allocation order from genera-original/sun/sun-ux-support/src/fepfs.c:1757-1768 */
@@ -436,7 +447,8 @@ static IvoryStatus create_initial_fepfs_impl(const char *out_path, uint64_t size
     write_le32(block + 7U * 4U, nppt);         /* npages_per_track */
     write_le32(block + 8U * 4U, now_ut);       /* creation_date */
     write_fep_str(block + 9U * 4U, 28U, "Benson");
-    write_fep_str(block + 16U * 4U, 32U, "XL1200");
+    write_fep_str(block + 16U * 4U, 32U,
+                  (drive_type_or_null && drive_type_or_null[0] != '\0') ? drive_type_or_null : "XL1200");
     write_fep_str(block + 24U * 4U, 96U, "Don't tread on me");
     write_le32(block + 48U * 4U, root_hdr);    /* root_directory_dpn */
     write_le32(block + 52U * 4U, diag_hdr);    /* diagnostic_dpn */
@@ -469,8 +481,64 @@ write_err:
     return IVORY_ERR_IO;
 }
 
+static IvoryStatus create_initial_fepfs_impl(const char *out_path, uint64_t size_mb,
+                                             FepfsCreateSummary *sum,
+                                             char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    if (!out_path || out_path[0] == '\0' || size_mb == 0U || size_mb > 16384U) {
+        set_err(err, err_cap,
+                "invalid --create-fepfs args (size_mb=%" PRIu64 ", expected 1..16384)", size_mb);
+        return IVORY_ERR_INVALID_ARG;
+    }
+
+    uint64_t raw_bytes = size_mb * UINT64_C(1024) * UINT64_C(1024);
+    uint64_t total_pages = raw_bytes / (uint64_t)FEP_PAGE_BYTES;
+    /* Align to FEP_SECTORS_PER_TRK (16) for clean cyl * heads * ppt geometry */
+    total_pages = (total_pages / (uint64_t)FEP_SECTORS_PER_TRK) * (uint64_t)FEP_SECTORS_PER_TRK;
+    if (total_pages < 256U) {
+        total_pages = 256U;
+    }
+    if (total_pages > UINT32_MAX) {
+        set_err(err, err_cap, "disk page count %" PRIu64 " exceeds 32-bit FEPFS limit", total_pages);
+        return IVORY_ERR_INVALID_ARG;
+    }
+    return create_initial_fepfs_geom_impl(out_path,
+                                          (uint32_t)(total_pages / FEP_SECTORS_PER_TRK),
+                                          1U, FEP_SECTORS_PER_TRK, NULL, sum, err, err_cap);
+}
+
 IvoryStatus fep_tools_create_fepfs(const char *path, uint64_t size_mb, char *err, size_t err_cap) {
     return create_initial_fepfs_impl(path, size_mb, NULL, err, err_cap);
+}
+
+IvoryStatus fep_tools_create_fepfs_geom(const char *path,
+                                        uint32_t ncylinders, uint32_t nheads, uint32_t nppt,
+                                        const char *drive_type_or_null,
+                                        char *err, size_t err_cap) {
+    return create_initial_fepfs_geom_impl(path, ncylinders, nheads, nppt,
+                                          drive_type_or_null, NULL, err, err_cap);
+}
+
+IvoryStatus fep_tools_create_preset(const char *path, const char *preset_id,
+                                    bool format_fepfs, char *err, size_t err_cap) {
+    clear_err(err, err_cap);
+    const IvoryDrivePreset *p = ivory_drive_preset_by_id(preset_id);
+    if (!p) {
+        set_err(err, err_cap, "unknown drive preset '%s'", preset_id ? preset_id : "");
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (!format_fepfs) {
+        return create_blank_pages_impl(path, p->total_pages, NULL, NULL, err, err_cap);
+    }
+    uint32_t cyl = p->cylinders;
+    uint32_t heads = p->heads;
+    uint32_t spt = p->sectors_per_track;
+    if (cyl == 0U || heads == 0U || spt == 0U) {
+        cyl = (uint32_t)(p->total_pages / FEP_SECTORS_PER_TRK);
+        heads = 1U;
+        spt = FEP_SECTORS_PER_TRK;
+    }
+    return create_initial_fepfs_geom_impl(path, cyl, heads, spt, p->labl_drive_type, NULL, err, err_cap);
 }
 
 int fep_create_initial_fepfs(const char *out_path, uint64_t size_mb) {
@@ -3940,8 +4008,8 @@ static void print_usage(const char *prog) {
             "  %s <input_macivory_or_mister_vhd> <output_xl1200.raw> [--volume <idx|name>]\n"
             "  %s --convert-all <input_macivory_apm_or_hfs.img> <output_prefix>\n"
             "  %s --to-mister-vhd <input_xl1200.raw> <output_mister.vhd>\n"
-            "  %s --create-blank <output_blank.raw> --size-mb <N>\n"
-            "  %s --create-fepfs <output_fepfs.raw> --size-mb <N>\n"
+            "  %s --create-blank <output_blank.raw> --size-mb <N> | --preset <id>\n"
+            "  %s --create-fepfs <output_fepfs.raw> --size-mb <N> | --preset <id>\n"
             "  %s --create-tape <output.tap>\n"
             "  %s --create-dist-tape <manifest.tsv> <output.tape> [--title <title>]\n"
             "  %s --wrap-simh-tap <input.tape> <output.tap> [--record-bytes <N>]\n"
@@ -4118,6 +4186,15 @@ int main(int argc, char **argv) {
         }
         return fep_create_blank_disk(argv[2], size_mb);
     }
+    if (argc == 5 && strcmp(argv[1], "--create-blank") == 0 && strcmp(argv[3], "--preset") == 0) {
+        char err[512];
+        if (fep_tools_create_preset(argv[2], argv[4], false, err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Created blank XL1200 preset disk '%s' (%s)\n", argv[2], argv[4]);
+        return 0;
+    }
     if (argc == 5 && strcmp(argv[1], "--create-fepfs") == 0 && strcmp(argv[3], "--size-mb") == 0) {
         uint64_t size_mb = 0U;
         if (!parse_u64_strict(argv[4], &size_mb)) {
@@ -4125,6 +4202,15 @@ int main(int argc, char **argv) {
             return 1;
         }
         return fep_create_initial_fepfs(argv[2], size_mb);
+    }
+    if (argc == 5 && strcmp(argv[1], "--create-fepfs") == 0 && strcmp(argv[3], "--preset") == 0) {
+        char err[512];
+        if (fep_tools_create_preset(argv[2], argv[4], true, err, sizeof(err)) != IVORY_OK) {
+            fprintf(stderr, "error: %s\n", err);
+            return 1;
+        }
+        printf("Created Initial XL1200 FEPFS preset disk '%s' (%s)\n", argv[2], argv[4]);
+        return 0;
     }
     if (argc == 4 && strcmp(argv[1], "--to-mister-vhd") == 0) {
         char err[512];

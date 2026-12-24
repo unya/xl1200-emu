@@ -53,7 +53,7 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
     const int rh_lbl = wb->large_font ? 25 : 22;
     const int rh_inp = wb->large_font ? 28 : 25;
     const int rh_btn = wb->large_font ? 31 : 27;
-    const mu_Rect def_rect = mu_rect(52, 42, wb->large_font ? 920 : 840, wb->large_font ? 810 : 760);
+    const mu_Rect def_rect = mu_rect(52, 42, wb->large_font ? 920 : 840, wb->large_font ? 860 : 820);
     ui_prepare_window_open(wb, &wb->reopen_machine_setup, "Machine Setup", def_rect);
 
     if (mu_begin_window(ctx, "Machine Setup", def_rect)) {
@@ -766,6 +766,103 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
                     mu_pop_id(ctx);
                 }
                 mu_pop_id(ctx);
+            }
+
+            if (mu_header_ex(ctx, "Create Disk / Tape Image", MU_OPT_EXPANDED)) {
+                uint32_t cur_mb = 0U;
+                (void)parse_u32_auto(wb->buf_create_mb, &cur_mb);
+
+                mu_layout_row(ctx, 5, (int[]){ 104, 64, 64, 72, -1 }, rh_btn);
+                mu_label(ctx, "Size (MiB):");
+                if (mu_button(ctx, "256")) {
+                    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
+                    wb->create_preset_idx = -1;
+                }
+                if (mu_button(ctx, "512")) {
+                    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "512");
+                    wb->create_preset_idx = -1;
+                }
+                if (mu_button(ctx, "1024")) {
+                    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "1024");
+                    wb->create_preset_idx = -1;
+                }
+                int mb_res = mu_textbox(ctx, wb->buf_create_mb, (int)sizeof(wb->buf_create_mb));
+                if ((mb_res & MU_RES_CHANGE) != 0) {
+                    wb->create_preset_idx = -1;
+                }
+
+                int w_plbl = wb->large_font ? 148 : 132;
+                mu_layout_row(ctx, 6, (int[]){ 104, w_plbl, w_plbl, w_plbl, w_plbl, -1 }, rh_btn);
+                mu_label(ctx, "ESDI:");
+                for (size_t pi = 0U; pi < IVORY_DRIVE_PRESET_COUNT; pi++) {
+                    const IvoryDrivePreset *p = ivory_drive_preset_at(pi);
+                    if (!p || p->bus != IVORY_DRIVE_BUS_ESDI) {
+                        continue;
+                    }
+                    bool sel = (wb->create_preset_idx == (int)pi);
+                    char plbl[40];
+                    snprintf(plbl, sizeof(plbl), sel ? "[%s]" : "%s", p->btn_label);
+                    mu_push_id(ctx, p, (int)sizeof(*p));
+                    if (mu_button(ctx, plbl)) {
+                        wb->create_preset_idx = (int)pi;
+                        snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "%u",
+                                 (unsigned)p->size_mib);
+                    }
+                    mu_pop_id(ctx);
+                }
+
+                mu_layout_row(ctx, 6, (int[]){ 104, w_plbl, w_plbl, w_plbl, w_plbl, -1 }, rh_btn);
+                mu_label(ctx, "SCSI:");
+                for (size_t pi = 0U; pi < IVORY_DRIVE_PRESET_COUNT; pi++) {
+                    const IvoryDrivePreset *p = ivory_drive_preset_at(pi);
+                    if (!p || p->bus != IVORY_DRIVE_BUS_SCSI) {
+                        continue;
+                    }
+                    bool sel = (wb->create_preset_idx == (int)pi);
+                    char plbl[40];
+                    snprintf(plbl, sizeof(plbl), sel ? "[%s]" : "%s", p->btn_label);
+                    mu_push_id(ctx, p, (int)sizeof(*p));
+                    if (mu_button(ctx, plbl)) {
+                        wb->create_preset_idx = (int)pi;
+                        snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "%u",
+                                 (unsigned)p->size_mib);
+                    }
+                    mu_pop_id(ctx);
+                }
+
+                const IvoryDrivePreset *sel_p = (wb->create_preset_idx >= 0)
+                                                    ? ivory_drive_preset_at((size_t)wb->create_preset_idx)
+                                                    : NULL;
+                if (sel_p != NULL) {
+                    char info[220];
+                    if (sel_p->bus == IVORY_DRIVE_BUS_ESDI) {
+                        snprintf(info, sizeof(info),
+                                 "Preset [ESDI]: %s -- %uc x %uh x %us (%u MiB)",
+                                 sel_p->labl_drive_type,
+                                 (unsigned)sel_p->cylinders,
+                                 (unsigned)sel_p->heads,
+                                 (unsigned)sel_p->sectors_per_track,
+                                 (unsigned)sel_p->size_mib);
+                    } else {
+                        snprintf(info, sizeof(info),
+                                 "Preset [SCSI]: %.8s %.16s (Rev %.4s) -- %u MiB",
+                                 sel_p->scsi_vendor, sel_p->scsi_product,
+                                 sel_p->scsi_rev, (unsigned)sel_p->size_mib);
+                    }
+                    mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+                    mu_label(ctx, info);
+                }
+
+                mu_layout_row(ctx, 3, (int[]){ 250, 250, -1 }, rh_btn);
+                if (mu_button(ctx, "Create FEPFS Disk...")) {
+                    ui_launch_dialog(wb, DLG_CREATE_FEPFS, 0U, true, k_disk_filters, 2);
+                }
+                if (mu_button(ctx, "Create Blank Disk...")) {
+                    ui_launch_dialog(wb, DLG_CREATE_BLANK, 0U, true, k_disk_filters, 2);
+                }
+                if (mu_button(ctx, "Create Blank Tape...")) {
+                    ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
+                }
             }
         }
 

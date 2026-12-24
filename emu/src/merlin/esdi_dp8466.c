@@ -13,6 +13,7 @@
 
 #include "block_overlay.h"
 #include "emu_io.h"
+#include "ivory_drive_presets.h"
 #include "ivory_emu.h"
 
 #include <stdlib.h>
@@ -194,6 +195,21 @@ static void esdi_compute_geometry(EsdiDrive *d) {
         total = 1U;
     }
     d->total_sectors = total;
+
+    const IvoryDrivePreset *preset =
+        ivory_drive_preset_by_bytes(d->size_bytes, IVORY_DRIVE_BUS_ESDI);
+    if (preset != NULL) {
+        d->cylinders = preset->cylinders;
+        d->heads = preset->heads;
+        d->sectors_per_track = preset->sectors_per_track;
+        d->plo_sync_bytes = ESDI_DEFAULT_PLO_SYNC_BYTES;
+        d->isg_after_index = ESDI_DEFAULT_ISG_AFTER_IDX;
+        d->isg_bytes = ESDI_DEFAULT_ISG_BYTES;
+        d->unformatted_bpt = (uint16_t)((uint32_t)preset->sectors_per_track *
+                                        ESDI_UNFORMATTED_B_PER_SEC);
+        d->unformatted_sector_size = (uint16_t)ESDI_UNFORMATTED_B_PER_SEC;
+        return;
+    }
 
     uint16_t spt = 32U;
     uint16_t heads = 8U;

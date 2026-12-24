@@ -514,6 +514,67 @@ void ui_drain_dialog_result(UiWorkbench *wb) {
         }
         break;
     }
+    case DLG_CREATE_FEPFS:
+    case DLG_CREATE_BLANK: {
+        bool is_fepfs = (purpose == DLG_CREATE_FEPFS);
+        const IvoryDrivePreset *preset = (wb->create_preset_idx >= 0)
+                                             ? ivory_drive_preset_at((size_t)wb->create_preset_idx)
+                                             : NULL;
+        IvoryStatus st = IVORY_ERR_INVALID_ARG;
+        if (preset != NULL) {
+            st = fep_tools_create_preset(path, preset->id, is_fepfs, err, sizeof(err));
+        } else {
+            uint32_t mb = 256U;
+            (void)parse_u32_auto(wb->buf_create_mb, &mb);
+            if (mb < (is_fepfs ? 8U : 1U)) {
+                mb = 256U;
+            }
+            st = is_fepfs ? fep_tools_create_fepfs(path, (uint64_t)mb, err, sizeof(err))
+                          : fep_tools_create_blank(path, (uint64_t)mb, err, sizeof(err));
+        }
+        if (st == IVORY_OK) {
+            /* Auto-assign into the first empty slot of the active disk bus */
+            int bus = wb->setup_disk_bus;
+            EmuMachineScsiCfg *arr = (bus == 0) ? wb->setup_scsi
+                                   : (bus == 1) ? wb->setup_esdi
+                                   : (bus == 2) ? wb->setup_io1_scsi
+                                                : wb->setup_io1_esdi;
+            uint32_t lim = (bus == 1 || bus == 3) ? EMU_MACHINE_MAX_ESDI : EMU_MACHINE_MAX_SCSI;
+            for (uint32_t i = 0U; i < lim; i++) {
+                if (arr[i].kind == SCSI_DEV_NONE || arr[i].path[0] == '\0') {
+                    arr[i].kind = SCSI_DEV_DISK;
+                    snprintf(arr[i].path, sizeof(arr[i].path), "%.511s", path);
+                    arr[i].read_only = false;
+                    arr[i].overlay_enabled = false;
+                    arr[i].overlay_path[0] = '\0';
+                    if ((bus == 2 || bus == 3) && wb->setup_io_boards < 2) {
+                        wb->setup_io_boards = 2;
+                    }
+                    break;
+                }
+            }
+            wb_set_status(wb, is_fepfs ? "Created FEPFS disk image" : "Created blank raw disk image");
+        } else {
+            wb_set_status(wb, err[0] ? err
+                                     : (is_fepfs ? "Failed to create FEPFS disk"
+                                                 : "Failed to create blank disk"));
+        }
+        break;
+    }
+    case DLG_CREATE_TAPE:
+        if (fep_tools_create_tape(path, err, sizeof(err)) == IVORY_OK) {
+            if (wb->setup_scsi[5].kind == SCSI_DEV_NONE || wb->setup_scsi[5].path[0] == '\0') {
+                wb->setup_scsi[5].kind = SCSI_DEV_TAPE;
+                snprintf(wb->setup_scsi[5].path, sizeof(wb->setup_scsi[5].path), "%.511s", path);
+                wb->setup_scsi[5].read_only = false;
+                wb->setup_scsi[5].overlay_enabled = false;
+                wb->setup_scsi[5].overlay_path[0] = '\0';
+            }
+            wb_set_status(wb, "Created blank SIMH tape image");
+        } else {
+            wb_set_status(wb, err[0] ? err : "Failed to create tape");
+        }
+        break;
     case DLG_LOAD_SCRIPT: {
         EmuScriptCtx *sc = (wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
         if (sc && emu_script_eval_file(sc, path, err, sizeof(err))) {

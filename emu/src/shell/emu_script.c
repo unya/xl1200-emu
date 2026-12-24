@@ -2483,7 +2483,13 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
     s7_define_function(sc, "emu/%format-machine-config", scm_emu_format_machine_config, 0, 1, false,
                        "internal canonical define-machine formatter");
     s7_define_function(sc, "emu/fep-create", scm_emu_fep_create, 2, 0, false,
-                       "(emu/fep-create path size-mb) create Initial FEPFS disk image");
+                       "(emu/fep-create path size-or-preset) create Initial FEPFS disk image");
+    s7_define_function(sc, "emu/disk-create-blank", scm_emu_disk_create_blank, 2, 0, false,
+                       "(emu/disk-create-blank path size-or-preset) create blank raw 1280B-sector disk");
+    s7_define_function(sc, "emu/tape-create", scm_emu_tape_create, 1, 0, false,
+                       "(emu/tape-create path) create blank SIMH .tap tape image");
+    s7_define_function(sc, "emu/drive-presets", scm_emu_drive_presets, 0, 0, false,
+                       "(emu/drive-presets) list period-correct XL1200 ESDI & SCSI drive presets");
     s7_define_function(sc, "emu/fep-info", scm_emu_fep_info, 1, 0, false,
                        "(emu/fep-info path) probe disk/tape image and FEPFS directory");
     s7_define_function(sc, "emu/overlay-commit", scm_emu_overlay_commit, 1, 0, false,

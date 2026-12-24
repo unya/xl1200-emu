@@ -140,23 +140,101 @@ static const char *fep_format_kw_name(FepImageFormat fmt) {
     }
 }
 
+static IvoryStatus create_disk_from_arg(s7_scheme *sc, const char *fn, s7_pointer arg,
+                                        const char *path, bool format_fepfs,
+                                        char *err, size_t err_cap, s7_pointer *out_err) {
+    if (s7_is_integer(arg)) {
+        if (s7_integer(arg) <= 0) {
+            *out_err = s7_wrong_type_arg_error(sc, fn, 2, arg, "positive integer MiB or preset id");
+            return IVORY_ERR_INVALID_ARG;
+        }
+        return format_fepfs
+                   ? fep_tools_create_fepfs(path, (uint64_t)s7_integer(arg), err, err_cap)
+                   : fep_tools_create_blank(path, (uint64_t)s7_integer(arg), err, err_cap);
+    }
+    const char *preset = sym_or_kw_name(sc, arg);
+    if (!preset || preset[0] == '\0') {
+        *out_err = s7_wrong_type_arg_error(sc, fn, 2, arg, "positive integer MiB or preset id");
+        return IVORY_ERR_INVALID_ARG;
+    }
+    return fep_tools_create_preset(path, preset, format_fepfs, err, err_cap);
+}
+
 s7_pointer scm_emu_fep_create(s7_scheme *sc, s7_pointer args) {
     s7_pointer p_path = s7_car(args);
-    s7_pointer p_mb = s7_cadr(args);
+    s7_pointer p_spec = s7_cadr(args);
     if (!s7_is_string(p_path)) {
         return s7_wrong_type_arg_error(sc, "emu/fep-create", 1, p_path, "string");
     }
-    if (!s7_is_integer(p_mb) || s7_integer(p_mb) <= 0) {
-        return s7_wrong_type_arg_error(sc, "emu/fep-create", 2, p_mb, "positive integer");
-    }
     char err[256] = {0};
-    IvoryStatus st = fep_tools_create_fepfs(s7_string(p_path), (uint64_t)s7_integer(p_mb),
-                                            err, sizeof(err));
+    s7_pointer arg_err = NULL;
+    IvoryStatus st = create_disk_from_arg(sc, "emu/fep-create", p_spec,
+                                          s7_string(p_path), true, err, sizeof(err), &arg_err);
+    if (arg_err) {
+        return arg_err;
+    }
     if (st != IVORY_OK) {
         return s7_error(sc, s7_make_symbol(sc, "emu-error"),
                         s7_list(sc, 1, s7_make_string(sc, err[0] ? err : debug_ctl_status_name(st))));
     }
     return s7_t(sc);
+}
+
+s7_pointer scm_emu_disk_create_blank(s7_scheme *sc, s7_pointer args) {
+    s7_pointer p_path = s7_car(args);
+    s7_pointer p_spec = s7_cadr(args);
+    if (!s7_is_string(p_path)) {
+        return s7_wrong_type_arg_error(sc, "emu/disk-create-blank", 1, p_path, "string");
+    }
+    char err[256] = {0};
+    s7_pointer arg_err = NULL;
+    IvoryStatus st = create_disk_from_arg(sc, "emu/disk-create-blank", p_spec,
+                                          s7_string(p_path), false, err, sizeof(err), &arg_err);
+    if (arg_err) {
+        return arg_err;
+    }
+    if (st != IVORY_OK) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, err[0] ? err : debug_ctl_status_name(st))));
+    }
+    return s7_t(sc);
+}
+
+s7_pointer scm_emu_tape_create(s7_scheme *sc, s7_pointer args) {
+    s7_pointer p_path = s7_car(args);
+    if (!s7_is_string(p_path)) {
+        return s7_wrong_type_arg_error(sc, "emu/tape-create", 1, p_path, "string");
+    }
+    char err[256] = {0};
+    IvoryStatus st = fep_tools_create_tape(s7_string(p_path), err, sizeof(err));
+    if (st != IVORY_OK) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, err[0] ? err : debug_ctl_status_name(st))));
+    }
+    return s7_t(sc);
+}
+
+s7_pointer scm_emu_drive_presets(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    s7_pointer acc = s7_nil(sc);
+    for (size_t i = IVORY_DRIVE_PRESET_COUNT; i > 0U; i--) {
+        const IvoryDrivePreset *p = ivory_drive_preset_at(i - 1U);
+        s7_pointer bus = s7_make_keyword(sc, (p->bus == IVORY_DRIVE_BUS_ESDI) ? "esdi" : "scsi");
+        s7_pointer entry = s7_list(
+            sc, 10,
+            s7_make_string(sc, p->id),
+            bus,
+            s7_make_string(sc, p->btn_label),
+            s7_make_integer(sc, (s7_int)p->size_mib),
+            s7_make_integer(sc, (s7_int)p->cylinders),
+            s7_make_integer(sc, (s7_int)p->heads),
+            s7_make_integer(sc, (s7_int)p->sectors_per_track),
+            s7_make_string(sc, p->scsi_vendor ? p->scsi_vendor : ""),
+            s7_make_string(sc, p->scsi_product ? p->scsi_product : ""),
+            s7_make_string(sc, p->scsi_rev ? p->scsi_rev : ""));
+        acc = s7_cons(sc, entry, acc);
+    }
+    return acc;
 }
 
 s7_pointer scm_emu_fep_info(s7_scheme *sc, s7_pointer args) {

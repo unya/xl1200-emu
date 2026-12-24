@@ -82,7 +82,15 @@ typedef struct FepConvertResult {
 
 IvoryStatus fep_tools_probe(const char *path, FepImageInfo *out, char *err, size_t err_cap);
 IvoryStatus fep_tools_create_fepfs(const char *path, uint64_t size_mb, char *err, size_t err_cap);
+IvoryStatus fep_tools_create_fepfs_geom(const char *path,
+                                        uint32_t ncylinders, uint32_t nheads, uint32_t nppt,
+                                        const char *drive_type_or_null,
+                                        char *err, size_t err_cap);
 IvoryStatus fep_tools_create_blank(const char *path, uint64_t size_mb, char *err, size_t err_cap);
+IvoryStatus fep_tools_create_blank_pages(const char *path, uint64_t total_pages,
+                                         char *err, size_t err_cap);
+IvoryStatus fep_tools_create_preset(const char *path, const char *preset_id,
+                                    bool format_fepfs, char *err, size_t err_cap);
 IvoryStatus fep_tools_create_tape(const char *path, char *err, size_t err_cap);
 IvoryStatus fep_tools_convert_macivory(const char *src_path, const char *dst_path,
                                        char *err, size_t err_cap);

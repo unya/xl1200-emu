@@ -1034,6 +1034,8 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->dlg_mb->active_gen = 1U;
     wb->confirm_commit_tid = -1;
     wb->confirm_reset_tid = -1;
+    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
+    wb->create_preset_idx = -1;
     wb->setup_ram_mw = 8;
     wb->setup_ivfb_heads = 1;
     wb->chk_audio_enabled = 1;

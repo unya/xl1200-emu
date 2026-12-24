@@ -897,6 +897,20 @@ int main(void) {
     sdl_console_poll_events(&board->console);
     sdl_console_present(&board->console, mem);
 
+    /* Verify built-in Create Disk / Tape section and hardware-ID presets */
+    assert(ui_workbench_find_label_rect(wb, "Create FEPFS Disk...", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "Create Blank Disk...", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "Create Blank Tape...", NULL, NULL, NULL, NULL));
+    ui_click_label(wb, &board->console, mem, "XT-8760E 687M");
+    assert(ui_workbench_find_label_rect(wb, "[XT-8760E 687M]", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "Preset [ESDI]: MAXTOR XT-8760E -- 1632c x 15h x 23s (687 MiB)",
+                                        NULL, NULL, NULL, NULL));
+    ui_click_label(wb, &board->console, mem, "Maxtor 4000S");
+    assert(ui_workbench_find_label_rect(wb, "[Maxtor 4000S]", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "Preset [SCSI]: MAXTOR   PANTHER P0-12S   (Rev 1.00) -- 1202 MiB",
+                                        NULL, NULL, NULL, NULL));
+    printf("PASS: test_create_disk_tape_presets_ui\n");
+
     snprintf(active_cfg_path, sizeof(active_cfg_path),
              "%s/ivory_ui_test_cfg_%u.scm", main_tmp_dir, (unsigned)emu_pid());
     ui_click_label(wb, &board->console, mem, "Save");

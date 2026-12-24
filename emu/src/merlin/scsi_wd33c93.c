@@ -13,6 +13,7 @@
 
 #include "block_overlay.h"
 #include "emu_io.h"
+#include "ivory_drive_presets.h"
 #include "ivory_emu.h"
 
 #include <stdlib.h>
@@ -724,13 +725,16 @@ static uint8_t wd_execute_tape_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target,
     }
 
     case SCSI_OP_INQUIRY: {
-        static const uint8_t tape_inquiry[36] = {
+        uint8_t tape_inquiry[36] = {
             0x01U, 0x80U, 0x02U, 0x02U, 31U, 0x00U, 0x00U, 0x00U,
-            'S', 'Y', 'M', 'B', 'O', 'L', 'I', 'C',
-            'E', 'X', 'A', 'B', 'Y', 'T', 'E', '-',
-            '8', '2', '0', '0', ' ', ' ', ' ', ' ',
-            '1', '.', '0', ' '
+            ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+            ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+            ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ',
+            ' ', ' ', ' ', ' '
         };
+        memcpy(&tape_inquiry[8],  IVORY_SCSI_TAPE_VENDOR,  8U);
+        memcpy(&tape_inquiry[16], IVORY_SCSI_TAPE_PRODUCT, 16U);
+        memcpy(&tape_inquiry[32], IVORY_SCSI_TAPE_REV,     4U);
         uint32_t len = cdb[4];
         if (xfer_req > 0U && xfer_req < len) {
             len = xfer_req;
@@ -1388,10 +1392,20 @@ static void wd_execute_cdb(Wd33c93Scsi *scsi, ScsiDiskTarget *target) {
             '0', '0', '0', '1'
         };
         if (target->kind == SCSI_DEV_CDROM || target->is_cdrom) {
-            static const char cdrom_prod[] = "XL1200 CD-ROM   ";
             inquiry_data[0] = 0x05U; /* CD-ROM peripheral device type */
             inquiry_data[1] = 0x80U; /* RMB = removable medium */
-            memcpy(&inquiry_data[16], cdrom_prod, 16U);
+            memcpy(&inquiry_data[8],  IVORY_SCSI_CDROM_VENDOR,  8U);
+            memcpy(&inquiry_data[16], IVORY_SCSI_CDROM_PRODUCT, 16U);
+            memcpy(&inquiry_data[32], IVORY_SCSI_CDROM_REV,     4U);
+        } else {
+            const IvoryDrivePreset *preset =
+                ivory_drive_preset_by_bytes(target->size_bytes, IVORY_DRIVE_BUS_SCSI);
+            if (preset != NULL && preset->scsi_vendor != NULL &&
+                preset->scsi_product != NULL && preset->scsi_rev != NULL) {
+                memcpy(&inquiry_data[8],  preset->scsi_vendor,  8U);
+                memcpy(&inquiry_data[16], preset->scsi_product, 16U);
+                memcpy(&inquiry_data[32], preset->scsi_rev,     4U);
+            }
         }
         uint32_t len = cdb[4];
         if (xfer_req > 0U && xfer_req < len) {
