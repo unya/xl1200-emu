@@ -451,7 +451,6 @@ bool main_sync_pv_rpc_host(const IvoryCoreApi *api, MerlinBoard *board,
     memset(&hcfg, 0, sizeof(hcfg));
     hcfg.mem = mem;
     hcfg.host_fs_root = (mcfg->pv_host_dir[0] != '\0') ? mcfg->pv_host_dir : NULL;
-    hcfg.sidecar_listen = (mcfg->pv_rpc_socket[0] != '\0') ? mcfg->pv_rpc_socket : NULL;
     hcfg.clipboard_main_thread_only = sdl_opened;
     hcfg.cb.ctx = pv_ctx;
     hcfg.cb.resolve_vma = main_pv_resolve_vma;

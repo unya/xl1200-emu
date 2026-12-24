@@ -1,12 +1,11 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_bug_report.h — Single-Archive Beta-Tester Bug Report & Debug Dump (.zip)
+ * ivory_bug_report.h — Directory-Based Beta-Tester Bug Report & Debug Dump
  *
- * From-scratch C11 host-shell module that captures a complete diagnostic bundle
- * (report.txt, sanitized config.scm, screen.ppm, nvram.bin, sparse state.snap,
- * and README.txt) and packages it into a single standard DEFLATE-compressed
- * .zip archive with zero external CLI or compression library dependencies.
+ * From-scratch C11 host-shell module that captures a diagnostic bundle
+ * (README.txt, report.txt, redacted config.scm via s7, screen.ppm, nvram.bin,
+ * and sparse state.snap when powered on) into a target directory.
  */
 
 #ifndef IVORY_BUG_REPORT_H
@@ -38,12 +37,12 @@ typedef struct IvoryBugReportParams {
     bool                           include_snapshot; /* include sparse state.snap when powered on */
 } IvoryBugReportParams;
 
-/* Fill `out` with a timestamped default filename: "ivory-bug-report-YYYYMMDD-HHMMSS.zip". */
+/* Fill `out` with a timestamped default directory name: "ivory-bug-report-YYYYMMDD-HHMMSS". */
 void ivory_bug_report_default_filename(char *out, size_t cap);
 
-/* Capture diagnostic state and write a single standard .zip archive atomically to `zip_path`.
+/* Capture diagnostic state and write the bundle files into `dir_path` (created if needed).
  * All pointers in `params` are optional; caller must hold emulator state lock if concurrent. */
-IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
+IvoryStatus ivory_bug_report_save_dir(const char *dir_path,
                                       const IvoryBugReportParams *params,
                                       char *err_buf, size_t err_cap);
 

@@ -589,7 +589,7 @@ int main(void) {
     ASSERT_TRUE(strstr(resp, "OK serial-rx ch=0 byte=0x41") != NULL,
                 "serial-rx unexpected reply");
 
-    /* 16. COW checkpoints: take, list, config, pin, unpin, rewind, goto, del */
+    /* 16. COW checkpoints: take, list, config, pin, unpin, rewind, del */
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "pause", resp, sizeof(resp)),
                 "pause before ckpt failed");
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "step 10", resp, sizeof(resp)),
@@ -630,19 +630,6 @@ int main(void) {
                 "rewind 1 did not restore instr_count");
     ASSERT_TRUE(mem->ram[ckpt_marker_pma].raw == ckpt_marker_orig,
                 "rewind 1 did not restore RAM word");
-
-    /* goto replays forward deterministically from ckpt #1 */
-    {
-        char goto_cmd[64];
-        snprintf(goto_cmd, sizeof(goto_cmd), "goto %llu", (unsigned long long)(ckpt1_instr + 15U));
-        ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, goto_cmd, resp, sizeof(resp)),
-                    "goto failed");
-        ASSERT_TRUE(strstr(resp, "OK goto ") != NULL &&
-                    strstr(resp, "ckpt=1 ") != NULL &&
-                    strstr(resp, "stopped=target ") != NULL &&
-                    cpu->instr_count == ckpt1_instr + 15U,
-                    "goto did not reach exact target instruction");
-    }
 
     ASSERT_TRUE(send_and_recv_cmd(&srv, cpu, board, mem, &c1, "ckpt unpin 1", resp, sizeof(resp)),
                 "ckpt unpin 1 failed");
@@ -1376,7 +1363,7 @@ int main(void) {
     emu_aligned_free(mem);
     emu_aligned_free(board);
 
-    printf("PASS: test_debug_ctl (local IPC, IPv4/IPv6 TCP, DebugCtlSink, wait-vram, ckpt/rewind/goto/watch/save/load/reload)\n");
+    printf("PASS: test_debug_ctl (local IPC, IPv4/IPv6 TCP, DebugCtlSink, wait-vram, ckpt/rewind/watch/save/load/reload)\n");
     printf("ALL DEBUG_CTL TESTS PASSED\n");
     return 0;
 }

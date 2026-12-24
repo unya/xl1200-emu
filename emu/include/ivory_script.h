@@ -113,7 +113,6 @@ typedef struct EmuMachineConfig {
     bool                 vme_ivfb;          /* Attach decoupled IVFB linear color card  */
     uint32_t             ivfb_heads;        /* IVFB head count 1..4 (default 1)         */
     char                 pv_host_dir[512];  /* IVPV HOST: virtual filesystem root dir   */
-    char                 pv_rpc_socket[256]; /* IVPV External RPC Sidecar proxy socket  */
 } EmuMachineConfig;
 
 typedef struct EmuScriptAction {
@@ -175,8 +174,54 @@ bool          emu_script_trigger_hotkey(EmuScriptCtx *sc, const char *hotkey,
 size_t        emu_script_soft_key_count(const EmuScriptCtx *sc);
 bool          emu_script_soft_key_get(const EmuScriptCtx *sc, size_t idx, UiSoftKeyDef *out);
 
+#define UI_PREFS_MAX_RECENT 10U
+
+typedef struct UiRecentMachine {
+    char path[512];
+    char name[128];
+} UiRecentMachine;
+
+typedef struct UiUserPrefs {
+    /* Display & input preferences */
+    int             scale_mode;         /* 0=nearest, 1=linear, 2=integer (default 0) */
+    int             crt_mode;           /* 0=off, 1=subtle, 2=authentic (default 0)   */
+    int             release_hotkey;     /* 0=rctrl, 1=ralt, 2=ctrl-alt, 3=f12, 4=scrolllock */
+    bool            large_font;         /* default false */
+    bool            overscan_trim;      /* default true  */
+    bool            status_bar;         /* default true  */
+    bool            audio_muted;        /* default false */
+    uint32_t        audio_volume;       /* 0..100 (default 60) */
+    uint32_t        clipboard_delay_ms; /* pacing ms per key transition (default 20) */
+
+    /* Saved ROM library & default machines directory */
+    char            default_rom_low[512];
+    char            default_rom_hi[512];
+    char            default_clean_rom[512];
+    char            default_kernel[512];
+    char            default_machines_dir[512];
+
+    /* Recent machines MRU list (index 0 = most recent) */
+    UiRecentMachine recent[UI_PREFS_MAX_RECENT];
+    size_t          recent_count;
+} UiUserPrefs;
+
+void          emu_prefs_init_defaults(UiUserPrefs *prefs);
+bool          emu_prefs_default_path(char *buf, size_t cap);
+bool          emu_prefs_load(UiUserPrefs *prefs, const char *path_or_null);
+bool          emu_prefs_save(const UiUserPrefs *prefs, const char *path_or_null);
+void          emu_prefs_add_recent(UiUserPrefs *prefs, const char *path, const char *name);
+void          emu_prefs_clear_recent(UiUserPrefs *prefs);
+
+bool          emu_script_format_machine_config(const EmuMachineConfig *cfg,
+                                               bool redact_paths,
+                                               char *out_buf, size_t out_cap);
 bool          emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *path,
                                              char *err_buf, size_t err_cap);
+bool          emu_script_load_action_scripts(EmuScriptCtx *sc, char *err_buf, size_t err_cap);
+bool          emu_script_reload_action_scripts(EmuScriptCtx *sc, char *err_buf, size_t err_cap);
+bool          emu_script_dispatch_ctl(EmuScriptCtx *sc, const char *line,
+                                      char *out_buf, size_t out_cap,
+                                      char *err_buf, size_t err_cap);
 
 #ifdef __cplusplus
 }

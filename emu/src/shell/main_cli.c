@@ -84,7 +84,7 @@ void print_usage(const char *prog) {
             "  --vme-ivfb[:1..4]       Attach optional decoupled IVFB multi-head linear color card (0xF8000000)\n"
             "  --ivfb-heads <1..4>     Number of IVFB heads (default: 1)\n"
             "  --pv-host-dir <dir>     Sandboxed host root directory for IVPV HOST: filesystem (enables IVPV)\n"
-            "  --pv-rpc-socket <spec>  External IVPV RPC sidecar proxy socket (unix/pipe/tcp:host:port)\n"
+            "  --load-user-actions     Auto-load $CONFIG_DIR/action-scripts/*.scm even in headless mode\n"
             "  --dump-pbm <path>       Dump 1152x880 monochrome VRAM to P4 PBM on exit\n"
             "  --dump-panel-ppm <path> Dump composite VRAM + LED status bar to P6 PPM on exit\n"
             "  --no-status-bar         Disable bottom 28px XL1200 hardware LED status strip\n"
@@ -98,9 +98,7 @@ void print_usage(const char *prog) {
             "  --ckpt-interval <N>     Auto-checkpoint every N instructions (0 = disabled)\n"
             "  --ckpt-max <M>          Max retained checkpoints before evicting oldest unpinned (0 = unlimited)\n"
             "  --ckpt-ttl <sec>        Expire unpinned checkpoints older than <sec> seconds (0 = disabled)\n"
-            "  --puppet <commands>     Run semicolon/newline-separated puppet script\n"
-            "  --puppet-file <path>    Run puppet command script from file\n"
-            "  --puppet-stdio          Run interactive line-by-line puppet on stdin/stdout\n"
+            "  --cmd <commands|->      Run semicolon/newline-separated control commands ('-' reads stdin)\n"
             "  --headless              Disable SDL3 console window\n"
             "  --no-audio              Disable SDL3 console beeper audio playback\n"
             "  --audio-volume <0..100> Initial console beeper volume (default: 60)\n"
@@ -109,7 +107,7 @@ void print_usage(const char *prog) {
             "  --break <hex_vma>       Break at VMA (hex, e.g. 0xF8007162)\n"
             "  --clock <realtime|deterministic>\n"
             "                          Timer pacing mode (default: realtime for continuous runs,\n"
-            "                          deterministic for --steps / --puppet)\n"
+            "                          deterministic for --steps / --cmd)\n"
             "  --overscan <trim|full>  Display/capture viewport (default: trim 1024x846; full 1152x880)\n"
             "  --mouse-mode <capture|relative>\n"
             "                          Host pointer mode (default: capture on click; relative uncaptured)\n"
@@ -959,13 +957,8 @@ bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
             }
             cfg->pv_host_dir = argv[++i];
             cfg->vme_ivpv = true;
-        } else if (strcmp(arg, "--pv-rpc-socket") == 0 || strcmp(arg, "--pv-rpc-listen") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "error: %s requires an IPC socket/pipe/tcp spec\n", arg);
-                return false;
-            }
-            cfg->pv_rpc_socket = argv[++i];
-            cfg->vme_ivpv = true;
+        } else if (strcmp(arg, "--load-user-actions") == 0) {
+            cfg->load_user_actions = true;
         } else if (strcmp(arg, "--dump-pbm") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --dump-pbm requires a path\n");
@@ -1042,20 +1035,17 @@ bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
             }
             cfg->has_ckpt_ttl = true;
             cfg->ckpt_ttl = val;
-        } else if (strcmp(arg, "--puppet") == 0) {
+        } else if (strcmp(arg, "--cmd") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "error: --puppet requires a command string\n");
+                fprintf(stderr, "error: --cmd requires a command string or '-'\n");
                 return false;
             }
-            cfg->puppet_inline = argv[++i];
-        } else if (strcmp(arg, "--puppet-file") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "error: --puppet-file requires a path\n");
-                return false;
+            if (strcmp(argv[i + 1], "-") == 0) {
+                cfg->puppet_stdio = true;
+                i++;
+            } else {
+                cfg->puppet_inline = argv[++i];
             }
-            cfg->puppet_file = argv[++i];
-        } else if (strcmp(arg, "--puppet-stdio") == 0) {
-            cfg->puppet_stdio = true;
         } else if (strcmp(arg, "--headless") == 0) {
             cfg->headless = true;
         } else if (strcmp(arg, "--no-audio") == 0) {
@@ -1196,7 +1186,7 @@ bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
                        (cfg->puppet_file != NULL ? 1 : 0) +
                        (cfg->puppet_stdio ? 1 : 0);
     if (puppet_modes > 1) {
-        fprintf(stderr, "error: specify at most one of --puppet, --puppet-file, --puppet-stdio\n");
+        fprintf(stderr, "error: specify at most one --cmd mode\n");
         return false;
     }
 
@@ -1598,9 +1588,6 @@ void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConf
     }
     if (cli->pv_host_dir) {
         snprintf(mcfg->pv_host_dir, sizeof(mcfg->pv_host_dir), "%s", cli->pv_host_dir);
-    }
-    if (cli->pv_rpc_socket) {
-        snprintf(mcfg->pv_rpc_socket, sizeof(mcfg->pv_rpc_socket), "%s", cli->pv_rpc_socket);
     }
     if (cli->has_audio) {
         mcfg->audio_enabled = cli->audio_enabled;

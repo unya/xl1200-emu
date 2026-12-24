@@ -12,7 +12,6 @@
 #define IVORY_UI_WIZARD_H
 
 #include "ivory_script.h"
-#include "ivory_ui_prefs.h"
 
 #include <stdbool.h>
 #include <stddef.h>

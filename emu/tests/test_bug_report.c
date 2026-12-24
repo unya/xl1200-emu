@@ -1,16 +1,15 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * test_bug_report.c — Unit tests for single-archive beta bug report (.zip)
+ * test_bug_report.c — Unit tests for directory-based beta bug report bundle
  *
  * Verifies:
- *   1. Timestamped default filename format ("ivory-bug-report-YYYYMMDD-HHMMSS.zip").
- *   2. Full .zip archive generation with loaded libivory_core (README.txt,
- *      report.txt, config.scm, screen.ppm, nvram.bin, state.snap), valid PKZIP
- *      Local/Central/EOCD headers, and RFC 1951 DEFLATE compression ratios.
- *   3. Powered-off mode gracefully omits state.snap while still packaging the
- *      diagnostic bundle (5 entries).
- *   4. Live debug_ctl "bug-report <path>" command succeeds and emits a valid .zip.
+ *   1. Timestamped default directory name format ("ivory-bug-report-YYYYMMDD-HHMMSS").
+ *   2. Full bundle export with loaded libivory_core (README.txt, report.txt,
+ *      redacted config.scm without host directory prefixes, screen.ppm,
+ *      nvram.bin, state.snap).
+ *   3. Powered-off mode gracefully omits state.snap.
+ *   4. Live debug_ctl "bug-report <dir>" command succeeds.
  */
 
 #include "emu_os.h"
@@ -27,121 +26,37 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint16_t rd_le16(const uint8_t *p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t rd_le32(const uint8_t *p) {
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-typedef struct ZipCheckSummary {
-    uint16_t entry_count;
-    bool     has_readme;
-    bool     has_report;
-    bool     has_config;
-    bool     has_screen;
-    bool     has_nvram;
-    bool     has_snap;
-    bool     screen_deflated;
-    bool     snap_deflated;
-    uint32_t screen_uncomp;
-    uint32_t screen_comp;
-    uint32_t snap_uncomp;
-    uint32_t snap_comp;
-} ZipCheckSummary;
-
-static void verify_zip_structure(const char *path, ZipCheckSummary *out) {
-    memset(out, 0, sizeof(*out));
+static bool file_exists_nonempty(const char *dir, const char *name, size_t *out_sz) {
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
     FILE *fp = fopen(path, "rb");
-    assert(fp != NULL);
-    assert(fseek(fp, 0, SEEK_END) == 0);
-    long fsz = ftell(fp);
-    if (fsz < 22 || (uint64_t)fsz > (uint64_t)SIZE_MAX / 2U) {
-        abort();
+    if (!fp) {
+        return false;
     }
-    assert(fseek(fp, 0, SEEK_SET) == 0);
-
-    size_t sz = (size_t)fsz;
-    uint8_t *buf = (uint8_t *)malloc(sz);
-    assert(buf != NULL);
-    assert(fread(buf, 1U, sz, fp) == sz);
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    long sz = ftell(fp);
     fclose(fp);
-
-    /* EOCD at tail (no archive comment) */
-    const uint8_t *eocd = buf + (sz - 22U);
-    assert(rd_le32(eocd + 0) == UINT32_C(0x06054B50));
-    uint16_t n_entries = rd_le16(eocd + 10);
-    uint32_t cd_size = rd_le32(eocd + 12);
-    uint32_t cd_off = rd_le32(eocd + 16);
-    assert(cd_off + cd_size == sz - 22U);
-    out->entry_count = n_entries;
-
-    size_t pos = cd_off;
-    for (uint16_t i = 0U; i < n_entries; i++) {
-        assert(pos + 46U <= cd_off + cd_size);
-        const uint8_t *cd = buf + pos;
-        assert(rd_le32(cd + 0) == UINT32_C(0x02014B50));
-        uint16_t method = rd_le16(cd + 10);
-        uint32_t comp_sz = rd_le32(cd + 20);
-        uint32_t uncomp_sz = rd_le32(cd + 24);
-        uint16_t name_len = rd_le16(cd + 28);
-        uint16_t extra_len = rd_le16(cd + 30);
-        uint16_t comment_len = rd_le16(cd + 32);
-        uint32_t lfh_off = rd_le32(cd + 42);
-        assert(method == 0U || method == 8U);
-        assert(pos + 46U + name_len <= cd_off + cd_size);
-
-        char name[256];
-        size_t clen = (name_len < sizeof(name) - 1U) ? name_len : (sizeof(name) - 1U);
-        memcpy(name, cd + 46, clen);
-        name[clen] = '\0';
-
-        /* Verify matching Local File Header */
-        assert(lfh_off + 30U + name_len + comp_sz <= cd_off);
-        const uint8_t *lfh = buf + lfh_off;
-        assert(rd_le32(lfh + 0) == UINT32_C(0x04034B50));
-        assert(rd_le16(lfh + 8) == method);
-        assert(rd_le32(lfh + 18) == comp_sz);
-        assert(rd_le32(lfh + 22) == uncomp_sz);
-        assert(rd_le16(lfh + 26) == name_len);
-        assert(memcmp(lfh + 30, cd + 46, name_len) == 0);
-
-        if (strstr(name, "/README.txt")) {
-            out->has_readme = true;
-            assert(uncomp_sz > 100U);
-        } else if (strstr(name, "/report.txt")) {
-            out->has_report = true;
-            assert(uncomp_sz > 500U);
-        } else if (strstr(name, "/config.scm")) {
-            out->has_config = true;
-            assert(uncomp_sz > 100U);
-        } else if (strstr(name, "/screen.ppm")) {
-            out->has_screen = true;
-            out->screen_deflated = (method == 8U);
-            out->screen_uncomp = uncomp_sz;
-            out->screen_comp = comp_sz;
-            assert(uncomp_sz > 100000U);
-            assert(comp_sz < uncomp_sz / 4U);
-        } else if (strstr(name, "/nvram.bin")) {
-            out->has_nvram = true;
-            assert(uncomp_sz == MK48T02_SIZE_BYTES);
-        } else if (strstr(name, "/state.snap")) {
-            out->has_snap = true;
-            out->snap_deflated = (method == 8U);
-            out->snap_uncomp = uncomp_sz;
-            out->snap_comp = comp_sz;
-            assert(uncomp_sz > 1000U);
-            assert(comp_sz < uncomp_sz);
-        }
-
-        pos += 46U + name_len + extra_len + comment_len;
+    if (out_sz) {
+        *out_sz = (sz > 0) ? (size_t)sz : 0U;
     }
-    assert(pos == cd_off + cd_size);
-    free(buf);
+    return sz > 0;
+}
+
+static void remove_bundle_files(const char *dir) {
+    static const char *const names[] = {
+        "README.txt", "report.txt", "config.scm", "screen.ppm", "nvram.bin", "state.snap"
+    };
+    char path[1024];
+    for (size_t i = 0U; i < sizeof(names) / sizeof(names[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        (void)emu_unlink_file(path);
+    }
 }
 
 typedef struct CapSink {
@@ -149,25 +64,24 @@ typedef struct CapSink {
     size_t len;
 } CapSink;
 
-static bool cap_sink_write(void *ctx, const char *s, size_t n) {
+static bool cap_sink_write(void *ctx, const char *data, size_t len) {
     CapSink *cs = (CapSink *)ctx;
-    size_t avail = (cs->len < sizeof(cs->buf) - 1U) ? (sizeof(cs->buf) - 1U - cs->len) : 0U;
-    size_t copy = (n < avail) ? n : avail;
-    if (copy > 0U) {
-        memcpy(cs->buf + cs->len, s, copy);
-        cs->len += copy;
+    if (cs && data && len > 0U) {
+        size_t space = sizeof(cs->buf) - 1U - cs->len;
+        size_t take = (len < space) ? len : space;
+        memcpy(cs->buf + cs->len, data, take);
+        cs->len += take;
         cs->buf[cs->len] = '\0';
     }
     return true;
 }
 
 int main(void) {
-    /* 1. Default filename format */
+    /* 1. Default directory name format */
     char def_name[128];
     ivory_bug_report_default_filename(def_name, sizeof(def_name));
     assert(strncmp(def_name, "ivory-bug-report-", 17) == 0);
-    assert(strlen(def_name) == strlen("ivory-bug-report-YYYYMMDD-HHMMSS.zip"));
-    assert(strcmp(def_name + strlen(def_name) - 4, ".zip") == 0);
+    assert(strlen(def_name) == strlen("ivory-bug-report-YYYYMMDD-HHMMSS"));
     printf("PASS: test_default_filename (%s)\n", def_name);
 
     /* Load real libivory_core so snapshot + peek paths are exercised end-to-end */
@@ -189,7 +103,6 @@ int main(void) {
     api->ivory_cpu_init(cpu, mem);
     api->ivory_cpu_reset(cpu, UINT32_C(0xF8001000));
 
-    /* Paint deterministic state into RAM, VRAM, NVRAM, CPU */
     mem->ram[0x1000].raw = 0U;
     mem->ram[0x1000].q.cdr_code = IVORY_CDR_NEXT;
     mem->ram[0x1000].q.data_type = DTP_FIXNUM;
@@ -198,7 +111,7 @@ int main(void) {
     mem->vram[100].q.cdr_code = IVORY_CDR_NEXT;
     mem->vram[100].q.data_type = DTP_FIXNUM;
     mem->vram[100].q.pointer = UINT32_C(0xAAAA5555);
-    board->console.video_ctrl = 0x02U; /* ENABLE */
+    board->console.video_ctrl = 0x02U;
     board->leds = 0x05U;
     board->nvram.ram[0x20] = 0x08U;
     board->nvram.ram[0x21] = 0x00U;
@@ -223,7 +136,7 @@ int main(void) {
     dbg.boot_rom_path = "/home/secretuser/private-roms/115988-e.bin";
 
     EmuMachineConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
+    emu_machine_config_init_defaults(&cfg);
     cfg.ram_mw = 8U;
     cfg.realtime_clock = true;
     cfg.overscan_trim = true;
@@ -240,14 +153,14 @@ int main(void) {
 
     char tmp_dir[256];
     assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
-    char zip_full[512];
-    char zip_off[512];
-    char zip_ipc[512];
-    snprintf(zip_full, sizeof(zip_full), "%s/ivory_test_br_full_%u.zip", tmp_dir, (unsigned)emu_pid());
-    snprintf(zip_off, sizeof(zip_off), "%s/ivory_test_br_off_%u.zip", tmp_dir, (unsigned)emu_pid());
-    snprintf(zip_ipc, sizeof(zip_ipc), "%s/ivory_test_br_ipc_%u.zip", tmp_dir, (unsigned)emu_pid());
+    char dir_full[512];
+    char dir_off[512];
+    char dir_ipc[512];
+    snprintf(dir_full, sizeof(dir_full), "%s/ivory_test_br_full_%u", tmp_dir, (unsigned)emu_pid());
+    snprintf(dir_off, sizeof(dir_off), "%s/ivory_test_br_off_%u", tmp_dir, (unsigned)emu_pid());
+    snprintf(dir_ipc, sizeof(dir_ipc), "%s/ivory_test_br_ipc_%u", tmp_dir, (unsigned)emu_pid());
 
-    /* 2. Full bug report archive (powered on -> 6 entries including state.snap) */
+    /* 2. Full bug report directory (powered on -> 6 files including state.snap) */
     IvoryBugReportParams brp;
     memset(&brp, 0, sizeof(brp));
     brp.cfg = &cfg;
@@ -262,43 +175,63 @@ int main(void) {
     brp.include_snapshot = true;
 
     char err[256] = "";
-    assert(ivory_bug_report_save_zip(zip_full, &brp, err, sizeof(err)) == IVORY_OK);
+    assert(ivory_bug_report_save_dir(dir_full, &brp, err, sizeof(err)) == IVORY_OK);
 
-    ZipCheckSummary sum;
-    verify_zip_structure(zip_full, &sum);
-    assert(sum.entry_count == 6U);
-    assert(sum.has_readme && sum.has_report && sum.has_config &&
-           sum.has_screen && sum.has_nvram && sum.has_snap);
-    assert(sum.screen_deflated && sum.snap_deflated);
-    printf("PASS: test_full_bug_report_zip (6 entries, screen %u->%uB, snap %u->%uB)\n",
-           sum.screen_uncomp, sum.screen_comp, sum.snap_uncomp, sum.snap_comp);
+    size_t sz_rep = 0U, sz_scr = 0U, sz_snp = 0U;
+    assert(file_exists_nonempty(dir_full, "README.txt", NULL));
+    assert(file_exists_nonempty(dir_full, "report.txt", &sz_rep));
+    assert(file_exists_nonempty(dir_full, "config.scm", NULL));
+    assert(file_exists_nonempty(dir_full, "screen.ppm", &sz_scr));
+    assert(file_exists_nonempty(dir_full, "nvram.bin", NULL));
+    assert(file_exists_nonempty(dir_full, "state.snap", &sz_snp));
 
-    /* 3. Powered-off archive omits state.snap cleanly (5 entries) */
+    /* Verify config.scm redacts local directories (Bug E fix) */
+    {
+        char cpath[600];
+        snprintf(cpath, sizeof(cpath), "%s/config.scm", dir_full);
+        FILE *cf = fopen(cpath, "rb");
+        assert(cf != NULL);
+        char cbuf[8192];
+        size_t got = fread(cbuf, 1U, sizeof(cbuf) - 1U, cf);
+        fclose(cf);
+        cbuf[got] = '\0';
+        assert(strstr(cbuf, "115988-e.bin") != NULL);
+        assert(strstr(cbuf, "genera-sys.dsk") != NULL);
+        assert(strstr(cbuf, "/home/secretuser/") == NULL);
+    }
+    printf("PASS: test_full_bug_report_dir (6 files, report=%zuB, screen=%zuB, snap=%zuB)\n",
+           sz_rep, sz_scr, sz_snp);
+
+    /* 3. Powered-off bundle omits state.snap cleanly (5 files) */
     dbg.powered_off = true;
-    assert(ivory_bug_report_save_zip(zip_off, &brp, err, sizeof(err)) == IVORY_OK);
-    verify_zip_structure(zip_off, &sum);
-    assert(sum.entry_count == 5U);
-    assert(sum.has_readme && sum.has_report && sum.has_config &&
-           sum.has_screen && sum.has_nvram && !sum.has_snap);
-    printf("PASS: test_powered_off_bug_report_zip (5 entries, no state.snap)\n");
+    assert(ivory_bug_report_save_dir(dir_off, &brp, err, sizeof(err)) == IVORY_OK);
+    assert(file_exists_nonempty(dir_off, "README.txt", NULL));
+    assert(file_exists_nonempty(dir_off, "report.txt", NULL));
+    assert(file_exists_nonempty(dir_off, "config.scm", NULL));
+    assert(file_exists_nonempty(dir_off, "screen.ppm", NULL));
+    assert(file_exists_nonempty(dir_off, "nvram.bin", NULL));
+    assert(!file_exists_nonempty(dir_off, "state.snap", NULL));
+    printf("PASS: test_powered_off_bug_report_dir (5 files, no state.snap)\n");
 
-    /* 4. Live debug_ctl "bug-report <path>" command */
+    /* 4. Live debug_ctl "bug-report <dir>" command */
     dbg.powered_off = false;
     CapSink cs;
     memset(&cs, 0, sizeof(cs));
     DebugCtlSink sink = { cap_sink_write, &cs };
     char cmd[600];
-    snprintf(cmd, sizeof(cmd), "bug-report %s", zip_ipc);
+    snprintf(cmd, sizeof(cmd), "bug-report %s", dir_ipc);
     assert(debug_ctl_exec(&dbg, &sink, cmd, cpu, board, mem, false, true));
     assert(strncmp(cs.buf, "OK bug-report path=", 19) == 0);
-    verify_zip_structure(zip_ipc, &sum);
-    assert(sum.entry_count == 5U); /* debug_ctl has no EmuMachineConfig -> no config.scm */
-    assert(sum.has_readme && sum.has_report && sum.has_screen && sum.has_nvram && sum.has_snap);
-    printf("PASS: test_debug_ctl_bug_report_cmd (5 entries)\n");
+    assert(file_exists_nonempty(dir_ipc, "README.txt", NULL));
+    assert(file_exists_nonempty(dir_ipc, "report.txt", NULL));
+    assert(file_exists_nonempty(dir_ipc, "screen.ppm", NULL));
+    assert(file_exists_nonempty(dir_ipc, "nvram.bin", NULL));
+    assert(file_exists_nonempty(dir_ipc, "state.snap", NULL));
+    printf("PASS: test_debug_ctl_bug_report_cmd (5 files)\n");
 
-    (void)emu_unlink_file(zip_full);
-    (void)emu_unlink_file(zip_off);
-    (void)emu_unlink_file(zip_ipc);
+    remove_bundle_files(dir_full);
+    remove_bundle_files(dir_off);
+    remove_bundle_files(dir_ipc);
 
     serial_host_destroy(&serial_host);
     ivory_ckpt_destroy(&ckpts);

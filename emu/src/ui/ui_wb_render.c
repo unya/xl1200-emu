@@ -695,8 +695,8 @@ bool wb_open_machine_config(UiWorkbench *wb, const char *path) {
         wb_sync_setup_from_cfg(wb);
         wb_sync_net_serial_from_cfg(wb);
         const char *mname = (wb->host.cfg && wb->host.cfg->name[0]) ? wb->host.cfg->name : NULL;
-        ui_prefs_add_recent(&wb->prefs, path, mname);
-        (void)ui_prefs_save(&wb->prefs, NULL);
+        emu_prefs_add_recent(&wb->prefs, path, mname);
+        (void)emu_prefs_save(&wb->prefs, NULL);
         char msg[256];
         snprintf(msg, sizeof(msg), "Loaded config: %.200s", path_basename(path));
         wb_set_status(wb, msg);
@@ -744,9 +744,9 @@ void ui_drain_dialog_result(UiWorkbench *wb) {
             if (wb->host.active_config_path && wb->host.active_config_path_cap > 0U) {
                 snprintf(wb->host.active_config_path, wb->host.active_config_path_cap, "%s", path);
             }
-            ui_prefs_add_recent(&wb->prefs, path,
+            emu_prefs_add_recent(&wb->prefs, path,
                                 wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
-            (void)ui_prefs_save(&wb->prefs, NULL);
+            (void)emu_prefs_save(&wb->prefs, NULL);
             wb_set_status(wb, "Saved machine config");
         } else {
             wb_set_status(wb, err[0] ? err : "Failed to save config");

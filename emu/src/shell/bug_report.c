@@ -173,524 +173,9 @@ void ivory_bug_report_default_filename(char *out, size_t cap) {
     }
     struct tm t;
     br_utc_now(&t);
-    snprintf(out, cap, "ivory-bug-report-%04d%02d%02d-%02d%02d%02d.zip",
+    snprintf(out, cap, "ivory-bug-report-%04d%02d%02d-%02d%02d%02d",
              t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
              t.tm_hour, t.tm_min, t.tm_sec);
-}
-
-/* ========================================================================== *
- * 2. IEEE 802.3 CRC-32 & RFC 1951 Fixed-Huffman DEFLATE           *
- * ========================================================================== */
-
-static uint32_t br_crc32(const uint8_t *data, size_t len) {
-    uint32_t crc = UINT32_C(0xFFFFFFFF);
-    for (size_t i = 0U; i < len; i++) {
-        crc ^= (uint32_t)data[i];
-        for (int b = 0; b < 8; b++) {
-            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
-            crc = (crc >> 1) ^ (UINT32_C(0xEDB88320) & mask);
-        }
-    }
-    return ~crc;
-}
-
-typedef struct DeflateWriter {
-    uint8_t *buf;
-    size_t   len;
-    size_t   cap;
-    uint32_t bitbuf;
-    int      bitcnt;
-    bool     oom;
-} DeflateWriter;
-
-static bool dw_grow(DeflateWriter *dw, size_t extra) {
-    if (dw->oom) {
-        return false;
-    }
-    size_t need = dw->len + extra;
-    if (need <= dw->cap) {
-        return true;
-    }
-    size_t ncap = dw->cap ? dw->cap : 4096U;
-    while (ncap < need) {
-        if (ncap > (SIZE_MAX / 2U)) {
-            dw->oom = true;
-            return false;
-        }
-        ncap *= 2U;
-    }
-    uint8_t *p = (uint8_t *)realloc(dw->buf, ncap);
-    if (!p) {
-        dw->oom = true;
-        return false;
-    }
-    dw->buf = p;
-    dw->cap = ncap;
-    return true;
-}
-
-static inline void dw_put_bits(DeflateWriter *dw, uint32_t val, int nbits) {
-    dw->bitbuf |= (val << dw->bitcnt);
-    dw->bitcnt += nbits;
-    while (dw->bitcnt >= 8) {
-        if (dw->len >= dw->cap && !dw_grow(dw, 64U)) {
-            return;
-        }
-        dw->buf[dw->len++] = (uint8_t)(dw->bitbuf & 0xFFU);
-        dw->bitbuf >>= 8;
-        dw->bitcnt -= 8;
-    }
-}
-
-static inline uint32_t rev_bits(uint32_t v, int nbits) {
-    uint32_t r = 0U;
-    for (int i = 0; i < nbits; i++) {
-        r = (r << 1) | (v & 1U);
-        v >>= 1;
-    }
-    return r;
-}
-
-static inline void dw_put_litlen(DeflateWriter *dw, uint32_t sym) {
-    if (sym <= 143U) {
-        dw_put_bits(dw, rev_bits(0x30U + sym, 8), 8);
-    } else if (sym <= 255U) {
-        dw_put_bits(dw, rev_bits(0x190U + (sym - 144U), 9), 9);
-    } else if (sym <= 279U) {
-        dw_put_bits(dw, rev_bits(sym - 256U, 7), 7);
-    } else {
-        dw_put_bits(dw, rev_bits(0xC0U + (sym - 280U), 8), 8);
-    }
-}
-
-static void dw_put_match(DeflateWriter *dw, uint32_t match_len, uint32_t dist) {
-    static const uint16_t k_lbase[29] = {
-        3,4,5,6,7,8,9,10, 11,13,15,17, 19,23,27,31,
-        35,43,51,59, 67,83,99,115, 131,163,195,227, 258
-    };
-    static const uint8_t k_lextra[29] = {
-        0,0,0,0,0,0,0,0, 1,1,1,1, 2,2,2,2,
-        3,3,3,3, 4,4,4,4, 5,5,5,5, 0
-    };
-    static const uint16_t k_dbase[30] = {
-        1,2,3,4, 5,7, 9,13, 17,25, 33,49, 65,97, 129,193,
-        257,385, 513,769, 1025,1537, 2049,3073, 4097,6145,
-        8193,12289, 16385,24577
-    };
-    static const uint8_t k_dextra[30] = {
-        0,0,0,0, 1,1, 2,2, 3,3, 4,4, 5,5, 6,6,
-        7,7, 8,8, 9,9, 10,10, 11,11, 12,12, 13,13
-    };
-
-    uint32_t li = 28U;
-    if (match_len < 258U) {
-        for (uint32_t i = 0U; i < 28U; i++) {
-            if (match_len < k_lbase[i + 1U]) {
-                li = i;
-                break;
-            }
-        }
-    }
-    dw_put_litlen(dw, 257U + li);
-    if (k_lextra[li] > 0U) {
-        dw_put_bits(dw, match_len - k_lbase[li], (int)k_lextra[li]);
-    }
-
-    uint32_t di = 29U;
-    for (uint32_t i = 0U; i < 29U; i++) {
-        if (dist < k_dbase[i + 1U]) {
-            di = i;
-            break;
-        }
-    }
-    dw_put_bits(dw, rev_bits(di, 5), 5);
-    if (k_dextra[di] > 0U) {
-        dw_put_bits(dw, dist - k_dbase[di], (int)k_dextra[di]);
-    }
-}
-
-#define BR_LZ_HASH_BITS 15U
-#define BR_LZ_HASH_SIZE (1U << BR_LZ_HASH_BITS)
-#define BR_LZ_WIN_SIZE  32768U
-#define BR_LZ_WIN_MASK  (BR_LZ_WIN_SIZE - 1U)
-#define BR_LZ_MAX_CHAIN 8
-
-static inline uint32_t lz_hash3(const uint8_t *p) {
-    uint32_t v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
-    return ((v * UINT32_C(0x1E35A7BD)) >> (32U - BR_LZ_HASH_BITS)) & (BR_LZ_HASH_SIZE - 1U);
-}
-
-/* Raw RFC 1951 DEFLATE compression (single fixed-Huffman block).
- * Returns heap buffer in *out_buf / *out_len on success. */
-static bool br_deflate_raw(const uint8_t *src, size_t src_len,
-                           uint8_t **out_buf, size_t *out_len) {
-    *out_buf = NULL;
-    *out_len = 0U;
-
-    int32_t *head = (int32_t *)malloc(BR_LZ_HASH_SIZE * sizeof(int32_t));
-    int32_t *prev = (int32_t *)malloc(BR_LZ_WIN_SIZE * sizeof(int32_t));
-    if (!head || !prev) {
-        free(head);
-        free(prev);
-        return false;
-    }
-    for (size_t i = 0U; i < BR_LZ_HASH_SIZE; i++) {
-        head[i] = -1;
-    }
-    for (size_t i = 0U; i < BR_LZ_WIN_SIZE; i++) {
-        prev[i] = -1;
-    }
-
-    DeflateWriter dw;
-    memset(&dw, 0, sizeof(dw));
-    if (!dw_grow(&dw, (src_len / 2U) + 64U)) {
-        free(head);
-        free(prev);
-        return false;
-    }
-
-    /* BFINAL=1, BTYPE=01 (fixed Huffman) */
-    dw_put_bits(&dw, 1U, 1);
-    dw_put_bits(&dw, 1U, 2);
-
-    size_t pos = 0U;
-    while (pos < src_len && !dw.oom) {
-        uint32_t best_len = 0U;
-        uint32_t best_dist = 0U;
-
-        if (pos + 3U <= src_len) {
-            uint32_t h = lz_hash3(&src[pos]);
-            int32_t cand = head[h];
-            prev[pos & BR_LZ_WIN_MASK] = cand;
-            head[h] = (int32_t)pos;
-
-            int chain = 0;
-            while (cand >= 0 && chain < BR_LZ_MAX_CHAIN) {
-                size_t dist = pos - (size_t)cand;
-                if (dist == 0U || dist > BR_LZ_WIN_SIZE) {
-                    break;
-                }
-                size_t max_l = src_len - pos;
-                if (max_l > 258U) {
-                    max_l = 258U;
-                }
-                if (max_l >= 3U &&
-                    src[(size_t)cand] == src[pos] &&
-                    src[(size_t)cand + 1U] == src[pos + 1U] &&
-                    src[(size_t)cand + 2U] == src[pos + 2U]) {
-                    size_t mlen = 3U;
-                    while (mlen < max_l && src[(size_t)cand + mlen] == src[pos + mlen]) {
-                        mlen++;
-                    }
-                    if ((uint32_t)mlen > best_len) {
-                        best_len = (uint32_t)mlen;
-                        best_dist = (uint32_t)dist;
-                        if (best_len == 258U) {
-                            break;
-                        }
-                    }
-                }
-                int32_t next_cand = prev[(size_t)cand & BR_LZ_WIN_MASK];
-                if (next_cand >= cand) {
-                    break;
-                }
-                cand = next_cand;
-                chain++;
-            }
-        }
-
-        if (best_len >= 3U) {
-            dw_put_match(&dw, best_len, best_dist);
-            size_t end_pos = pos + best_len;
-            pos++;
-            /* Insert skipped interior positions into hash chain for better ratios */
-            while (pos < end_pos) {
-                if (pos + 3U <= src_len) {
-                    uint32_t h = lz_hash3(&src[pos]);
-                    prev[pos & BR_LZ_WIN_MASK] = head[h];
-                    head[h] = (int32_t)pos;
-                }
-                pos++;
-            }
-        } else {
-            dw_put_litlen(&dw, (uint32_t)src[pos]);
-            pos++;
-        }
-    }
-
-    /* End-of-block symbol (256) and flush remaining bits */
-    dw_put_litlen(&dw, 256U);
-    if (dw.bitcnt > 0) {
-        dw_put_bits(&dw, 0U, 8 - dw.bitcnt);
-    }
-
-    free(head);
-    free(prev);
-
-    if (dw.oom) {
-        free(dw.buf);
-        return false;
-    }
-    *out_buf = dw.buf;
-    *out_len = dw.len;
-    return true;
-}
-
-/* ========================================================================== *
- * 3. Standard PKZIP Archive Writer                                *
- * ========================================================================== */
-
-typedef struct ZipEntryMeta {
-    char    *name;
-    uint16_t name_len;
-    uint16_t method;
-    uint16_t dos_time;
-    uint16_t dos_date;
-    uint32_t crc32;
-    uint32_t comp_size;
-    uint32_t uncomp_size;
-    uint32_t local_offset;
-} ZipEntryMeta;
-
-typedef struct ZipWriter {
-    FILE         *fp;
-    uint32_t      offset;
-    uint16_t      dos_time;
-    uint16_t      dos_date;
-    ZipEntryMeta *entries;
-    size_t        count;
-    size_t        cap;
-    bool          failed;
-} ZipWriter;
-
-static void put_le16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-}
-
-static void put_le32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-static bool zw_init(ZipWriter *zw, const char *path, const struct tm *utc_tm) {
-    memset(zw, 0, sizeof(*zw));
-    zw->fp = fopen(path, "wb");
-    if (!zw->fp) {
-        return false;
-    }
-    int yr = utc_tm->tm_year + 1900;
-    if (yr < 1980) {
-        yr = 1980;
-    }
-    zw->dos_date = (uint16_t)(((yr - 1980) << 9) | ((utc_tm->tm_mon + 1) << 5) | utc_tm->tm_mday);
-    zw->dos_time = (uint16_t)((utc_tm->tm_hour << 11) | (utc_tm->tm_min << 5) | (utc_tm->tm_sec / 2));
-    return true;
-}
-
-static void zw_cleanup(ZipWriter *zw) {
-    if (zw->fp) {
-        fclose(zw->fp);
-        zw->fp = NULL;
-    }
-    for (size_t i = 0U; i < zw->count; i++) {
-        free(zw->entries[i].name);
-    }
-    free(zw->entries);
-    zw->entries = NULL;
-    zw->count = 0U;
-    zw->cap = 0U;
-}
-
-static bool zw_write_bytes(ZipWriter *zw, const void *buf, size_t len) {
-    if (len == 0U) {
-        return true;
-    }
-    if (zw->failed || !zw->fp || fwrite(buf, 1U, len, zw->fp) != len) {
-        zw->failed = true;
-        return false;
-    }
-    if (len > (size_t)(UINT32_MAX - zw->offset)) {
-        zw->failed = true;
-        return false;
-    }
-    zw->offset += (uint32_t)len;
-    return true;
-}
-
-static bool zw_add_buffer(ZipWriter *zw, const char *entry_name,
-                          const uint8_t *data, size_t len) {
-    if (zw->failed || !entry_name || len > UINT32_MAX) {
-        zw->failed = true;
-        return false;
-    }
-    size_t nlen = strlen(entry_name);
-    if (nlen == 0U || nlen > 65535U) {
-        zw->failed = true;
-        return false;
-    }
-
-    if (zw->count >= zw->cap) {
-        size_t ncap = zw->cap ? (zw->cap * 2U) : 16U;
-        ZipEntryMeta *ne = (ZipEntryMeta *)realloc(zw->entries, ncap * sizeof(ZipEntryMeta));
-        if (!ne) {
-            zw->failed = true;
-            return false;
-        }
-        zw->entries = ne;
-        zw->cap = ncap;
-    }
-
-    uint32_t crc = br_crc32(data, len);
-    uint16_t method = 0U; /* Store */
-    const uint8_t *payload = data;
-    size_t payload_len = len;
-    uint8_t *deflated = NULL;
-    size_t deflated_len = 0U;
-
-    if (len >= 32U && br_deflate_raw(data, len, &deflated, &deflated_len)) {
-        if (deflated_len < len) {
-            method = 8U; /* DEFLATE */
-            payload = deflated;
-            payload_len = deflated_len;
-        } else {
-            free(deflated);
-            deflated = NULL;
-        }
-    }
-
-    uint32_t local_off = zw->offset;
-    uint8_t lfh[30];
-    put_le32(lfh + 0, UINT32_C(0x04034B50));
-    put_le16(lfh + 4, 20U);
-    put_le16(lfh + 6, 0U);
-    put_le16(lfh + 8, method);
-    put_le16(lfh + 10, zw->dos_time);
-    put_le16(lfh + 12, zw->dos_date);
-    put_le32(lfh + 14, crc);
-    put_le32(lfh + 18, (uint32_t)payload_len);
-    put_le32(lfh + 22, (uint32_t)len);
-    put_le16(lfh + 26, (uint16_t)nlen);
-    put_le16(lfh + 28, 0U);
-
-    bool ok = zw_write_bytes(zw, lfh, sizeof(lfh)) &&
-              zw_write_bytes(zw, entry_name, nlen) &&
-              zw_write_bytes(zw, payload, payload_len);
-    free(deflated);
-    if (!ok) {
-        return false;
-    }
-
-    char *name_copy = (char *)malloc(nlen + 1U);
-    if (!name_copy) {
-        zw->failed = true;
-        return false;
-    }
-    memcpy(name_copy, entry_name, nlen + 1U);
-
-    ZipEntryMeta *m = &zw->entries[zw->count++];
-    m->name = name_copy;
-    m->name_len = (uint16_t)nlen;
-    m->method = method;
-    m->dos_time = zw->dos_time;
-    m->dos_date = zw->dos_date;
-    m->crc32 = crc;
-    m->comp_size = (uint32_t)payload_len;
-    m->uncomp_size = (uint32_t)len;
-    m->local_offset = local_off;
-    return true;
-}
-
-static bool zw_add_file(ZipWriter *zw, const char *entry_name, const char *disk_path) {
-    FILE *fp = fopen(disk_path, "rb");
-    if (!fp) {
-        return false;
-    }
-    if (emu_fseek64(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return false;
-    }
-    int64_t fsz = emu_ftell64(fp);
-    if (fsz < 0 || (uint64_t)fsz > (uint64_t)UINT32_MAX) {
-        fclose(fp);
-        return false;
-    }
-    if (emu_fseek64(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return false;
-    }
-    size_t sz = (size_t)fsz;
-    uint8_t *buf = (sz > 0U) ? (uint8_t *)malloc(sz) : NULL;
-    if (sz > 0U && !buf) {
-        fclose(fp);
-        return false;
-    }
-    if (sz > 0U && fread(buf, 1U, sz, fp) != sz) {
-        free(buf);
-        fclose(fp);
-        return false;
-    }
-    fclose(fp);
-
-    bool ok = zw_add_buffer(zw, entry_name, buf ? buf : (const uint8_t *)"", sz);
-    free(buf);
-    return ok;
-}
-
-static bool zw_finish(ZipWriter *zw) {
-    if (zw->failed || !zw->fp) {
-        zw_cleanup(zw);
-        return false;
-    }
-    uint32_t cd_offset = zw->offset;
-    for (size_t i = 0U; i < zw->count; i++) {
-        const ZipEntryMeta *m = &zw->entries[i];
-        uint8_t cdfh[46];
-        put_le32(cdfh + 0, UINT32_C(0x02014B50));
-        put_le16(cdfh + 4, 20U);
-        put_le16(cdfh + 6, 20U);
-        put_le16(cdfh + 8, 0U);
-        put_le16(cdfh + 10, m->method);
-        put_le16(cdfh + 12, m->dos_time);
-        put_le16(cdfh + 14, m->dos_date);
-        put_le32(cdfh + 16, m->crc32);
-        put_le32(cdfh + 20, m->comp_size);
-        put_le32(cdfh + 24, m->uncomp_size);
-        put_le16(cdfh + 28, m->name_len);
-        put_le16(cdfh + 30, 0U);
-        put_le16(cdfh + 32, 0U);
-        put_le16(cdfh + 34, 0U);
-        put_le16(cdfh + 36, 0U);
-        put_le32(cdfh + 38, 0U);
-        put_le32(cdfh + 42, m->local_offset);
-        if (!zw_write_bytes(zw, cdfh, sizeof(cdfh)) ||
-            !zw_write_bytes(zw, m->name, m->name_len)) {
-            zw_cleanup(zw);
-            return false;
-        }
-    }
-    uint32_t cd_size = zw->offset - cd_offset;
-
-    uint8_t eocd[22];
-    put_le32(eocd + 0, UINT32_C(0x06054B50));
-    put_le16(eocd + 4, 0U);
-    put_le16(eocd + 6, 0U);
-    put_le16(eocd + 8, (uint16_t)zw->count);
-    put_le16(eocd + 10, (uint16_t)zw->count);
-    put_le32(eocd + 12, cd_size);
-    put_le32(eocd + 16, cd_offset);
-    put_le16(eocd + 20, 0U);
-    if (!zw_write_bytes(zw, eocd, sizeof(eocd))) {
-        zw_cleanup(zw);
-        return false;
-    }
-
-    bool close_ok = (fclose(zw->fp) == 0);
-    zw->fp = NULL;
-    zw_cleanup(zw);
-    return close_ok;
 }
 
 /* ========================================================================== *
@@ -713,191 +198,6 @@ static const char *accel_tier_label(uint8_t tier) {
     case IVORY_ACCEL_ARM64_ASM:    return "ARM64-ASM (ARMv8.0-A)";
     default:                       return "Portable64";
     }
-}
-
-static void sb_append_escaped_scm_str(StrBuf *sb, const char *s) {
-    sb_append_mem(sb, "\"", 1U);
-    if (s) {
-        for (const char *p = s; *p != '\0'; p++) {
-            unsigned char ch = (unsigned char)*p;
-            if (ch == '\\' || ch == '"') {
-                char esc[2] = { '\\', (char)ch };
-                sb_append_mem(sb, esc, 2U);
-            } else if (ch == '\n') {
-                sb_append_str(sb, "\\n");
-            } else if (ch == '\r') {
-                sb_append_str(sb, "\\r");
-            } else if (ch == '\t') {
-                sb_append_str(sb, "\\t");
-            } else {
-                char c = (char)ch;
-                sb_append_mem(sb, &c, 1U);
-            }
-        }
-    }
-    sb_append_mem(sb, "\"", 1U);
-}
-
-static void sb_append_opt_base_str(StrBuf *sb, const char *path) {
-    if (!path || path[0] == '\0') {
-        sb_append_str(sb, "#f");
-    } else {
-        sb_append_escaped_scm_str(sb, br_basename(path));
-    }
-}
-
-/* Privacy-sanitized config.scm (basenames only for local paths; full hardware/runtime params). */
-static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) {
-    const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)cfg->keymap_id);
-    const char *km_name = kinfo ? kinfo->cli_name : "xl1200";
-    bool clock_rt = (cfg->clock_pref == EMU_CLOCK_DETERMINISTIC) ? false : cfg->realtime_clock;
-
-    sb_append_str(sb, "; Privacy-sanitized XL1200 machine configuration (local directory prefixes stripped)\n");
-    sb_append_str(sb, "(define-machine\n");
-    sb_append_str(sb, "  :name         ");
-    sb_append_escaped_scm_str(sb, cfg->name);
-    sb_append_str(sb, "\n");
-    sb_printf(sb, "  :serial       %u\n", cfg->identity.main_serial);
-    sb_printf(sb, "  :mfg-days     %u\n", (unsigned)cfg->identity.main_mfg_days);
-    sb_printf(sb, "  :io-serial    %u\n", cfg->identity.io0_serial);
-    sb_printf(sb, "  :io-part      %u\n", cfg->identity.io0_part_number);
-    sb_printf(sb, "  :io-rev       '(%u %u %u)\n",
-              (unsigned)cfg->identity.io0_mfg_rev,
-              (unsigned)cfg->identity.io0_func_rev,
-              (unsigned)cfg->identity.io0_minor_rev);
-    if (cfg->identity.eco_reg != 0U) {
-        sb_printf(sb, "  :eco          #x%08X\n", cfg->identity.eco_reg);
-    }
-    sb_printf(sb, "  :monitor      %s\n", (cfg->identity.monitor_type == 1U) ? ":sony" : ":philips");
-    sb_printf(sb, "  :mac          \"%02x:%02x:%02x:%02x:%02x:%02x\"\n",
-              (unsigned)cfg->identity.mac_addr[0], (unsigned)cfg->identity.mac_addr[1],
-              (unsigned)cfg->identity.mac_addr[2], (unsigned)cfg->identity.mac_addr[3],
-              (unsigned)cfg->identity.mac_addr[4], (unsigned)cfg->identity.mac_addr[5]);
-    sb_append_str(sb, "  :nvram        ");
-    sb_append_opt_base_str(sb, cfg->nvram_path);
-    sb_append_str(sb, "\n");
-    sb_printf(sb, "  :rtc-offset   %" PRId64 "\n", cfg->identity.rtc_offset_sec);
-    sb_printf(sb, "  :ram-mw       %u\n", cfg->ram_mw ? cfg->ram_mw : 8U);
-    sb_append_str(sb, "  :rom          ");
-    if (cfg->rom_path[0] != '\0' && cfg->rom_hi_path[0] != '\0') {
-        sb_append_str(sb, "'(");
-        sb_append_escaped_scm_str(sb, br_basename(cfg->rom_path));
-        sb_append_str(sb, " ");
-        sb_append_escaped_scm_str(sb, br_basename(cfg->rom_hi_path));
-        sb_append_str(sb, ")");
-    } else {
-        sb_append_opt_base_str(sb, cfg->rom_path);
-    }
-    sb_append_str(sb, "\n  :kernel       ");
-    sb_append_opt_base_str(sb, cfg->kernel_path);
-    sb_append_str(sb, "\n  :snapshot     ");
-    sb_append_opt_base_str(sb, cfg->snapshot_path);
-    sb_printf(sb, "\n  :clock        %s\n", clock_rt ? ":realtime" : ":deterministic");
-    sb_printf(sb, "  :idle-yield   %s\n", cfg->idle_yield ? "#t" : "#f");
-    if (cfg->autostart) {
-        sb_append_str(sb, "  :autostart    #t\n");
-    }
-    if (cfg->vme_framethrower) {
-        sb_append_str(sb, "  :color        :framethrower\n");
-    } else if (cfg->vme_univision) {
-        sb_append_str(sb, "  :color        :univision\n");
-    }
-    if (cfg->framethrower_boards != 0U) {
-        sb_printf(sb, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
-    }
-    if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
-        sb_append_str(sb, "  :framethrower-mode :lle\n");
-    }
-    if (cfg->framethrower_strict) {
-        sb_append_str(sb, "  :framethrower-strict #t\n");
-    }
-    if (cfg->framethrower_fpu) {
-        sb_append_str(sb, "  :framethrower-fpu #t\n");
-    }
-    if (cfg->framethrower_avp_mask != 0U) {
-        char avp_line[64];
-        snprintf(avp_line, sizeof(avp_line), "  :framethrower-avp 0x%02X\n",
-                 (unsigned)cfg->framethrower_avp_mask);
-        sb_append_str(sb, avp_line);
-    }
-    if (cfg->color_primary) {
-        sb_append_str(sb, "  :color-primary #t\n");
-    }
-    if (cfg->vme_ivpv) {
-        sb_append_str(sb, "  :vme-ivpv     #t\n");
-    }
-    if (cfg->vme_ivfb) {
-        sb_printf(sb, "  :vme-ivfb     %u\n",
-                  (unsigned)(cfg->ivfb_heads >= 1U && cfg->ivfb_heads <= 4U ? cfg->ivfb_heads : 1U));
-    }
-    if (cfg->pv_host_dir[0] != '\0') {
-        sb_append_str(sb, "  :pv-host-dir  ");
-        sb_append_opt_base_str(sb, cfg->pv_host_dir);
-        sb_append_str(sb, "\n");
-    }
-    if (cfg->pv_rpc_socket[0] != '\0') {
-        sb_append_str(sb, "  :pv-rpc-socket ");
-        sb_append_opt_base_str(sb, cfg->pv_rpc_socket);
-        sb_append_str(sb, "\n");
-    }
-    sb_printf(sb, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
-    sb_printf(sb, "  :keymap       :%s\n", km_name);
-    sb_printf(sb, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
-
-    sb_append_str(sb, "  :scsi         '(");
-    bool first = true;
-    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
-        const EmuMachineScsiCfg *sc = &cfg->scsi[i];
-        if (sc->kind == SCSI_DEV_NONE || sc->path[0] == '\0') {
-            continue;
-        }
-        if (!first) {
-            sb_append_str(sb, "\n                  ");
-        }
-        first = false;
-        const char *kstr = (sc->kind == SCSI_DEV_CDROM) ? ":cdrom"
-                         : (sc->kind == SCSI_DEV_TAPE)  ? ":tape"
-                                                        : ":disk";
-        sb_printf(sb, "(%u %s ", i, kstr);
-        sb_append_escaped_scm_str(sb, br_basename(sc->path));
-        if (sc->kind == SCSI_DEV_DISK) {
-            if (sc->overlay_enabled) {
-                sb_append_str(sb, " :mode :overlay");
-                if (sc->overlay_path[0] != '\0') {
-                    sb_append_str(sb, " :overlay ");
-                    sb_append_escaped_scm_str(sb, br_basename(sc->overlay_path));
-                }
-            } else {
-                sb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
-            }
-        } else if (sc->kind == SCSI_DEV_TAPE) {
-            sb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
-        }
-        sb_append_str(sb, ")");
-    }
-    sb_append_str(sb, ")\n");
-
-    sb_append_str(sb, "  :net          '(:mode ");
-    if (cfg->net_mode == ETH_BACKEND_USER) {
-        sb_append_str(sb, ":user :cidr ");
-        sb_append_escaped_scm_str(sb, cfg->net_cidr[0] ? cfg->net_cidr : "10.0.2.0/24");
-    } else if (cfg->net_mode == ETH_BACKEND_TAP) {
-        sb_append_str(sb, ":tap :ifname ");
-        sb_append_escaped_scm_str(sb, cfg->net_ifname);
-    } else if (cfg->net_mode == ETH_BACKEND_PACKET) {
-        sb_append_str(sb, ":veth :ifname ");
-        sb_append_escaped_scm_str(sb, cfg->net_ifname);
-    } else {
-        sb_append_str(sb, ":none");
-    }
-    sb_append_str(sb, ")\n");
-    sb_append_str(sb, "  :serial-a     ");
-    sb_append_escaped_scm_str(sb, cfg->serial_a[0] ? cfg->serial_a : "none");
-    sb_append_str(sb, "\n  :serial-b     ");
-    sb_append_escaped_scm_str(sb, cfg->serial_b[0] ? cfg->serial_b : "none");
-    sb_printf(sb, "\n  :debug-local  %s\n", cfg->debug_local ? "#t" : "#f");
-    sb_printf(sb, "  :ckpt         '(:interval %" PRIu64 " :max %u :ttl %" PRIu64 "))\n",
-              cfg->ckpt_interval, cfg->ckpt_max, cfg->ckpt_ttl);
 }
 
 static bool br_peek_vma(const IvoryBugReportParams *p, uint32_t vma,
@@ -1467,12 +767,10 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                 PvRpcHostStats ps;
                 memset(&ps, 0, sizeof(ps));
                 pv_rpc_host_get_stats((const PvRpcHost *)p->dbg->pv_rpc_host, &ps);
-                sb_printf(sb, "  IVPV Host RPC: chan_valid=%s vma_mode=%s fs=%s sidecar=%s(clients=%u mods=%u)\n",
+                sb_printf(sb, "  IVPV Host RPC: chan_valid=%s vma_mode=%s fs=%s\n",
                           ps.chan_valid ? "true" : "false",
                           ps.vma_mode ? "true" : "false",
-                          ps.host_fs_enabled ? "true" : "false",
-                          ps.sidecar_listening ? "true" : "false",
-                          ps.sidecar_clients, ps.sidecar_modules);
+                          ps.host_fs_enabled ? "true" : "false");
                 sb_printf(sb, "    g2h=%" PRIu64 " h2g=%" PRIu64 " dma_r=%" PRIu64 " dma_w=%" PRIu64 " sandbox_rej=%" PRIu64 " root=%s\n",
                           ps.g2h_calls_total, ps.h2g_calls_total,
                           ps.dma_bytes_read, ps.dma_bytes_written,
@@ -1509,39 +807,44 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
 }
 
 /* ========================================================================== *
- * 5. Public Entry Point: ivory_bug_report_save_zip                           *
+ * 5. Public Entry Point: ivory_bug_report_save_dir                           *
  * ========================================================================== */
 
-IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
+static bool br_write_file(const char *dir, const char *name,
+                          const void *data, size_t len) {
+    char full[1088];
+    int n = snprintf(full, sizeof(full), "%s/%s", dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(full)) {
+        return false;
+    }
+    FILE *fp = fopen(full, "wb");
+    if (!fp) {
+        return false;
+    }
+    bool ok = (len == 0U || fwrite(data, 1U, len, fp) == len);
+    if (ferror(fp) != 0 || fflush(fp) != 0) {
+        ok = false;
+    }
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+IvoryStatus ivory_bug_report_save_dir(const char *dir_path,
                                       const IvoryBugReportParams *params,
                                       char *err_buf, size_t err_cap) {
-    if (!zip_path || zip_path[0] == '\0' || !params) {
+    if (!dir_path || dir_path[0] == '\0' || !params) {
         br_set_err(err_buf, err_cap, "invalid arguments");
         return IVORY_ERR_INVALID_ARG;
+    }
+    if (!emu_os_mkdir_p(dir_path)) {
+        br_set_err(err_buf, err_cap, "cannot create directory '%s'", dir_path);
+        return IVORY_ERR_IO;
     }
 
     struct tm utc_tm;
     br_utc_now(&utc_tm);
-    char root_dir[64];
-    snprintf(root_dir, sizeof(root_dir), "ivory-bug-report-%04d%02d%02d-%02d%02d%02d",
-             utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
-             utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec);
-
-    char tmp_dir[256];
-    if (!emu_temp_dir(tmp_dir, sizeof(tmp_dir))) {
-        br_set_err(err_buf, err_cap, "failed to resolve temp directory");
-        return IVORY_ERR_IO;
-    }
-
-    uint32_t pid = (uint32_t)emu_pid();
-    char tmp_zip[1088];
-    snprintf(tmp_zip, sizeof(tmp_zip), "%s.tmp.%u", zip_path, (unsigned)pid);
-
-    ZipWriter zw;
-    if (!zw_init(&zw, tmp_zip, &utc_tm)) {
-        br_set_err(err_buf, err_cap, "cannot create archive '%s'", zip_path);
-        return IVORY_ERR_IO;
-    }
 
     bool wrote_ppm = false;
     bool wrote_color_ppm = false;
@@ -1549,22 +852,16 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
     bool wrote_snap = false;
     bool wrote_cfg = false;
 
-    char entry_path[160];
-
     /* 1. Screenshot (screen.ppm) */
     if (params->board && params->mem && params->mem->vram) {
-        char tmp_ppm[512];
-        snprintf(tmp_ppm, sizeof(tmp_ppm), "%s/ivory_br_screen_%u.ppm", tmp_dir, (unsigned)pid);
-        if (debug_ctl_dump_panel_ppm(tmp_ppm, &params->board->console, params->mem, false) == IVORY_OK) {
-            snprintf(entry_path, sizeof(entry_path), "%s/screen.ppm", root_dir);
-            if (zw_add_file(&zw, entry_path, tmp_ppm)) {
-                wrote_ppm = true;
-            }
+        char out_ppm[1088];
+        snprintf(out_ppm, sizeof(out_ppm), "%s/screen.ppm", dir_path);
+        if (debug_ctl_dump_panel_ppm(out_ppm, &params->board->console, params->mem, false) == IVORY_OK) {
+            wrote_ppm = true;
         }
-        (void)emu_unlink_file(tmp_ppm);
     }
 
-    /* 1b. Optional VME Color Display Screenshot(s) (only when a color display card is attached) */
+    /* 1b. Optional VME Color Display Screenshot(s) */
     if (params->board && params->board->vme && params->api &&
         params->api->vme_bus_get_display_info && params->api->vme_bus_render_rgba) {
         uint32_t head_written = 0U;
@@ -1602,13 +899,14 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
                                 dst[(size_t)px_i * 3U + 1U] = (uint8_t)((px >> 8) & 0xFFU);
                                 dst[(size_t)px_i * 3U + 2U] = (uint8_t)(px & 0xFFU);
                             }
+                            char fname[64];
                             if (head_written == 0U) {
-                                snprintf(entry_path, sizeof(entry_path), "%s/color-screen.ppm", root_dir);
+                                snprintf(fname, sizeof(fname), "color-screen.ppm");
                             } else {
-                                snprintf(entry_path, sizeof(entry_path), "%s/color-screen-head%u.ppm",
-                                         root_dir, (unsigned)(head_written + 1U));
+                                snprintf(fname, sizeof(fname), "color-screen-head%u.ppm",
+                                         (unsigned)(head_written + 1U));
                             }
-                            if (zw_add_buffer(&zw, entry_path, ppm_buf, ppm_len)) {
+                            if (br_write_file(dir_path, fname, ppm_buf, ppm_len)) {
                                 wrote_color_ppm = true;
                                 head_written++;
                             }
@@ -1623,40 +921,43 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
 
     /* 2. Raw 2 KiB MK48T02 NVRAM dump (nvram.bin) */
     if (params->board) {
-        snprintf(entry_path, sizeof(entry_path), "%s/nvram.bin", root_dir);
-        if (zw_add_buffer(&zw, entry_path, params->board->nvram.ram, MK48T02_SIZE_BYTES)) {
+        if (br_write_file(dir_path, "nvram.bin", params->board->nvram.ram, MK48T02_SIZE_BYTES)) {
             wrote_nvram = true;
         }
     }
 
-    /* 3. Privacy-sanitized machine configuration (config.scm) */
+    /* 3. Privacy-sanitized machine configuration (config.scm) via canonical s7 formatter */
     if (params->cfg) {
-        StrBuf cfg_sb;
-        sb_init(&cfg_sb);
-        build_sanitized_config_scm(&cfg_sb, params->cfg);
-        if (!cfg_sb.oom && cfg_sb.data && cfg_sb.len > 0U) {
-            snprintf(entry_path, sizeof(entry_path), "%s/config.scm", root_dir);
-            if (zw_add_buffer(&zw, entry_path, (const uint8_t *)cfg_sb.data, cfg_sb.len)) {
-                wrote_cfg = true;
+        char cfg_buf[16384];
+        if (emu_script_format_machine_config(params->cfg, true, cfg_buf, sizeof(cfg_buf))) {
+            static const char hdr[] =
+                "; Privacy-sanitized XL1200 machine configuration (local directory prefixes stripped)\n";
+            size_t clen = strlen(cfg_buf);
+            size_t hlen = sizeof(hdr) - 1U;
+            char *full = (char *)malloc(hlen + clen + 2U);
+            if (full) {
+                memcpy(full, hdr, hlen);
+                memcpy(full + hlen, cfg_buf, clen);
+                full[hlen + clen] = '\n';
+                full[hlen + clen + 1U] = '\0';
+                if (br_write_file(dir_path, "config.scm", full, hlen + clen + 1U)) {
+                    wrote_cfg = true;
+                }
+                free(full);
             }
         }
-        sb_free(&cfg_sb);
     }
 
     /* 4. Sparse machine snapshot (state.snap) when powered on and core API available */
     bool is_powered_off = params->dbg && params->dbg->powered_off;
     if (params->include_snapshot && !is_powered_off &&
         params->cpu && params->mem && params->mem->ram && params->board && params->api) {
-        char tmp_snap[512];
-        snprintf(tmp_snap, sizeof(tmp_snap), "%s/ivory_br_state_%u.snap", tmp_dir, (unsigned)pid);
-        if (ivory_snap_save_file(tmp_snap, params->cpu, params->mem, params->board,
+        char out_snap[1088];
+        snprintf(out_snap, sizeof(out_snap), "%s/state.snap", dir_path);
+        if (ivory_snap_save_file(out_snap, params->cpu, params->mem, params->board,
                                  params->ckpts, params->api) == IVORY_OK) {
-            snprintf(entry_path, sizeof(entry_path), "%s/state.snap", root_dir);
-            if (zw_add_file(&zw, entry_path, tmp_snap)) {
-                wrote_snap = true;
-            }
+            wrote_snap = true;
         }
-        (void)emu_unlink_file(tmp_snap);
     }
 
     /* 5. Full diagnostic report (report.txt) */
@@ -1666,22 +967,23 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
                             wrote_snap, wrote_ppm, wrote_nvram, wrote_cfg);
     if (rep_sb.oom || !rep_sb.data) {
         sb_free(&rep_sb);
-        zw_cleanup(&zw);
-        (void)emu_unlink_file(tmp_zip);
         br_set_err(err_buf, err_cap, "out of memory building report.txt");
         return IVORY_ERR_OOM;
     }
-    snprintf(entry_path, sizeof(entry_path), "%s/report.txt", root_dir);
-    (void)zw_add_buffer(&zw, entry_path, (const uint8_t *)rep_sb.data, rep_sb.len);
+    bool rep_ok = br_write_file(dir_path, "report.txt", rep_sb.data, rep_sb.len);
     sb_free(&rep_sb);
+    if (!rep_ok) {
+        br_set_err(err_buf, err_cap, "failed to write report.txt in '%s'", dir_path);
+        return IVORY_ERR_IO;
+    }
 
     /* 6. Tester & developer README.txt */
     StrBuf rd_sb;
     sb_init(&rd_sb);
     sb_append_str(&rd_sb,
-        "Symbolics XL1200 Emulator — Beta Bug Report Archive\n"
-        "===================================================\n\n"
-        "Please send this single .zip archive along with a brief description of\n"
+        "Symbolics XL1200 Emulator — Beta Bug Report Bundle\n"
+        "==================================================\n\n"
+        "Please share this directory along with a brief description of\n"
         "what you were doing right before the error occurred.\n\n"
         "Files included:\n"
         "  - report.txt : CPU/FPA registers, stack backtrace, PC window, Merlin-II,\n"
@@ -1709,21 +1011,8 @@ IvoryStatus ivory_bug_report_save_zip(const char *zip_path,
     sb_append_str(&rd_sb,
         "\nPrivacy note: Boot PROMs and SCSI disk/CD/tape images are NOT included.\n");
     if (!rd_sb.oom && rd_sb.data) {
-        snprintf(entry_path, sizeof(entry_path), "%s/README.txt", root_dir);
-        (void)zw_add_buffer(&zw, entry_path, (const uint8_t *)rd_sb.data, rd_sb.len);
+        (void)br_write_file(dir_path, "README.txt", rd_sb.data, rd_sb.len);
     }
     sb_free(&rd_sb);
-
-    if (!zw_finish(&zw)) {
-        (void)emu_unlink_file(tmp_zip);
-        br_set_err(err_buf, err_cap, "failed to finalize zip archive '%s'", zip_path);
-        return IVORY_ERR_IO;
-    }
-
-    if (emu_atomic_replace(tmp_zip, zip_path) != 0) {
-        (void)emu_unlink_file(tmp_zip);
-        br_set_err(err_buf, err_cap, "failed to save archive '%s'", zip_path);
-        return IVORY_ERR_IO;
-    }
     return IVORY_OK;
 }

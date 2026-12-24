@@ -16,7 +16,6 @@
 
 #include "emu_os.h"
 #include "emu_io.h"
-#include "emu_ipc.h"
 #include "ivory_pv_host.h"
 
 #include <ctype.h>
@@ -38,11 +37,7 @@
 
 #define PV_FS_MAX_OPEN_FILES     64U
 #define PV_FS_DMA_CHUNK_BYTES    16384U
-#define PV_SIDECAR_MAX_CLIENTS   8U
-#define PV_SIDECAR_MAX_MODULES   32U
-#define PV_RPC_MAX_INFLIGHT_G2S  64U /* Guest -> Sidecar in-flight calls */
-#define PV_RPC_MAX_INFLIGHT_H2G  64U /* Host/Sidecar -> Guest in-flight calls */
-#define PV_SIDECAR_RX_CAP        (PV_SIDECAR_HEADER_BYTES + PV_SIDECAR_MAX_PAYLOAD_BYTES)
+#define PV_RPC_MAX_INFLIGHT_H2G  64U /* Host -> Guest in-flight calls */
 #define PV_PATH_BUF_CAP          1024U
 
 typedef struct PvOpenFile {
@@ -53,38 +48,12 @@ typedef struct PvOpenFile {
     uint32_t handle_id;
 } PvOpenFile;
 
-typedef struct PvSidecarClient {
-    bool        active;
-    EmuEndpoint ep;
-    uint8_t    *rx_buf;
-    size_t      rx_len;
-    size_t      rx_cap;
-} PvSidecarClient;
-
-typedef struct PvSidecarModule {
-    bool     in_use;
-    uint32_t module_id;
-    int      client_idx;
-    char     name[64];
-} PvSidecarModule;
-
-typedef struct PvInflightG2S {
-    bool     in_use;
-    uint32_t call_id;
-    uint32_t module_id;
-    uint32_t proc_id;
-    uint32_t guest_buf_idx;
-    int      client_idx;
-} PvInflightG2S;
-
 typedef struct PvInflightH2G {
     bool               in_use;
     uint32_t           host_call_id;
-    uint32_t           client_call_id;
     uint32_t           module_id;
     uint32_t           proc_id;
     uint32_t           guest_buf_idx;
-    int                client_idx; /* >=0 sidecar client; -1 direct C callback */
     PvRpcReplyCallback cb;
     void              *user_ctx;
 } PvInflightH2G;
@@ -136,17 +105,7 @@ struct PvRpcHost {
     PvOpenFile          files[PV_FS_MAX_OPEN_FILES];
     uint32_t            next_handle_id;
 
-    /* External RPC Sidecar listener & clients */
-    bool                sidecar_is_tcp;
-    bool                sidecar_active;
-    EmuLocalServer      local_srv;
-    EmuTcpListener      tcp_srv;
-    char                sidecar_endpoint[EMU_IPC_PATH_CAP];
-    PvSidecarClient     clients[PV_SIDECAR_MAX_CLIENTS];
-    PvSidecarModule     modules[PV_SIDECAR_MAX_MODULES];
-
     /* In-flight tracking & host-side packet buffer allocation */
-    PvInflightG2S       inflight_g2s[PV_RPC_MAX_INFLIGHT_G2S];
     PvInflightH2G       inflight_h2g[PV_RPC_MAX_INFLIGHT_H2G];
     bool                h2g_buf_busy[PV_RPC_POOL_MAX_COUNT];
     uint32_t            next_host_call_id;
@@ -570,9 +529,6 @@ static void pv_update_rpc_status(PvRpcHost *host) {
     if (host->fs_root_enabled) {
         bits |= PV_RPC_STATUS_FS_READY;
     }
-    if (host->sidecar_active) {
-        bits |= PV_RPC_STATUS_SIDECAR_READY;
-    }
     host->cb.set_rpc_status(host->cb.ctx, bits);
 }
 
@@ -993,97 +949,6 @@ static bool pv_send_guest_reply(PvRpcHost *host, uint32_t buf_idx,
 }
 
 /* ========================================================================== *
- * External Sidecar Framing Helpers                                           *
- * ========================================================================== */
-
-static bool pv_sidecar_send_frame(PvSidecarClient *cl, uint32_t frame_type,
-                                  uint32_t call_id, const uint8_t *payload,
-                                  uint32_t payload_len) {
-    if (cl == NULL || !cl->active || !emu_ipc_endpoint_is_open(&cl->ep)) {
-        return false;
-    }
-    uint8_t hdr[PV_SIDECAR_HEADER_BYTES];
-    put_le32(hdr + 0U, PV_SIDECAR_FRAME_MAGIC);
-    put_le32(hdr + 4U, frame_type);
-    put_le32(hdr + 8U, call_id);
-    put_le32(hdr + 12U, payload_len);
-    if (!emu_ipc_write_all(&cl->ep, hdr, sizeof(hdr))) {
-        return false;
-    }
-    if (payload_len > 0U && payload != NULL) {
-        if (!emu_ipc_write_all(&cl->ep, payload, (size_t)payload_len)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static bool pv_sidecar_send_rpc_frame(PvSidecarClient *cl, uint32_t frame_type,
-                                      uint32_t call_id, uint32_t module_id,
-                                      uint32_t proc_id, uint32_t status,
-                                      const uint8_t *rpc_payload, uint32_t rpc_len) {
-    if (rpc_len > PV_SIDECAR_MAX_PAYLOAD_BYTES - 12U) {
-        return false;
-    }
-    uint32_t total = 12U + rpc_len;
-    uint8_t hdr[PV_SIDECAR_HEADER_BYTES + 12U];
-    put_le32(hdr + 0U, PV_SIDECAR_FRAME_MAGIC);
-    put_le32(hdr + 4U, frame_type);
-    put_le32(hdr + 8U, call_id);
-    put_le32(hdr + 12U, total);
-    put_le32(hdr + 16U, module_id);
-    put_le32(hdr + 20U, proc_id);
-    put_le32(hdr + 24U, status);
-    if (!emu_ipc_write_all(&cl->ep, hdr, sizeof(hdr))) {
-        return false;
-    }
-    if (rpc_len > 0U && rpc_payload != NULL) {
-        if (!emu_ipc_write_all(&cl->ep, rpc_payload, (size_t)rpc_len)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-static void pv_sidecar_disconnect_client(PvRpcHost *host, int cidx) {
-    if (cidx < 0 || cidx >= (int)PV_SIDECAR_MAX_CLIENTS) {
-        return;
-    }
-    PvSidecarClient *cl = &host->clients[cidx];
-    if (!cl->active) {
-        return;
-    }
-    emu_ipc_endpoint_close(&cl->ep);
-    free(cl->rx_buf);
-    memset(cl, 0, sizeof(*cl));
-
-    /* Unregister all external modules owned by this client */
-    for (uint32_t i = 0U; i < PV_SIDECAR_MAX_MODULES; i++) {
-        if (host->modules[i].in_use && host->modules[i].client_idx == cidx) {
-            memset(&host->modules[i], 0, sizeof(host->modules[i]));
-        }
-    }
-
-    /* Fail all in-flight Guest -> Sidecar calls cleanly with MODULE_UNAVAILABLE */
-    for (uint32_t i = 0U; i < PV_RPC_MAX_INFLIGHT_G2S; i++) {
-        PvInflightG2S *inf = &host->inflight_g2s[i];
-        if (inf->in_use && inf->client_idx == cidx) {
-            (void)pv_send_guest_reply(host, inf->guest_buf_idx, inf->call_id,
-                                      inf->module_id, inf->proc_id,
-                                      (uint32_t)PV_RPC_ERR_MODULE_UNAVAILABLE, NULL, 0U);
-            memset(inf, 0, sizeof(*inf));
-        }
-    }
-
-    /* Detach any in-flight Sidecar -> Guest calls owned by this client */
-    for (uint32_t i = 0U; i < PV_RPC_MAX_INFLIGHT_H2G; i++) {
-        if (host->inflight_h2g[i].in_use && host->inflight_h2g[i].client_idx == cidx) {
-            host->inflight_h2g[i].client_idx = -2; /* discard reply when guest finishes */
-        }
-    }
-}
-
-/* ========================================================================== *
  * Built-In PV-HOST-SERVICES Procedure Implementations (0x50560001)           *
  * ========================================================================== */
 
@@ -1182,9 +1047,6 @@ static PvRpcErrorCode pv_handle_host_get_info(const PvRpcHost *host, WireWriter 
     }
     if (host->cb.get_clipboard != NULL || host->cb.set_clipboard != NULL) {
         flags |= UINT32_C(0x02);
-    }
-    if (host->sidecar_active) {
-        flags |= UINT32_C(0x04);
     }
 
     ww_write_cstr(ww, hostname);
@@ -1852,15 +1714,6 @@ static void pv_exec_clip_mmio(PvRpcHost *host, uint32_t op_word,
  * Guest -> Host Call & Reply Ring Servicing                                  *
  * ========================================================================== */
 
-static int pv_find_sidecar_module_client(const PvRpcHost *host, uint32_t module_id) {
-    for (uint32_t i = 0U; i < PV_SIDECAR_MAX_MODULES; i++) {
-        if (host->modules[i].in_use && host->modules[i].module_id == module_id) {
-            return host->modules[i].client_idx;
-        }
-    }
-    return -1;
-}
-
 static void pv_dispatch_g2h_call(PvRpcHost *host, uint32_t buf_idx) {
     if (!host->chan.valid || buf_idx >= host->chan.pool_count) {
         return;
@@ -2033,35 +1886,6 @@ static void pv_dispatch_g2h_call(PvRpcHost *host, uint32_t buf_idx) {
         return;
     }
 
-    /* External RPC Sidecar module routing */
-    int cidx = pv_find_sidecar_module_client(host, module_id);
-    if (cidx >= 0 && host->clients[cidx].active) {
-        PvInflightG2S *slot = NULL;
-        for (uint32_t i = 0U; i < PV_RPC_MAX_INFLIGHT_G2S; i++) {
-            if (!host->inflight_g2s[i].in_use) {
-                slot = &host->inflight_g2s[i];
-                break;
-            }
-        }
-        if (slot != NULL &&
-            pv_sidecar_send_rpc_frame(&host->clients[cidx], PV_SIDECAR_FRAME_RPC_CALL,
-                                      call_id, module_id, proc_id, 0U, req_buf, req_len)) {
-            slot->in_use        = true;
-            slot->call_id       = call_id;
-            slot->module_id     = module_id;
-            slot->proc_id       = proc_id;
-            slot->guest_buf_idx = buf_idx;
-            slot->client_idx    = cidx;
-            free(req_buf);
-            return;
-        }
-        pv_sidecar_disconnect_client(host, cidx);
-        (void)pv_send_guest_reply(host, buf_idx, call_id, module_id, proc_id,
-                                  (uint32_t)PV_RPC_ERR_MODULE_UNAVAILABLE, NULL, 0U);
-        free(req_buf);
-        return;
-    }
-
     free(req_buf);
     uint32_t err = (module_id >= PV_RPC_MOD_SIDECAR_MIN && module_id <= PV_RPC_MOD_SIDECAR_MAX)
                        ? (uint32_t)PV_RPC_ERR_MODULE_UNAVAILABLE
@@ -2081,8 +1905,6 @@ static void pv_dispatch_g2h_reply(PvRpcHost *host, uint32_t buf_idx) {
     }
 
     uint32_t call_id   = hdr[PV_RPC_PKT_CALL_ID];
-    uint32_t module_id = hdr[PV_RPC_PKT_MODULE_ID];
-    uint32_t proc_id   = hdr[PV_RPC_PKT_PROC_ID];
     uint32_t status    = hdr[PV_RPC_PKT_STATUS];
     uint32_t rep_len   = hdr[PV_RPC_PKT_PAYLOAD_BYTES];
     if (rep_len > host->chan.max_payload_bytes) {
@@ -2103,8 +1925,6 @@ static void pv_dispatch_g2h_reply(PvRpcHost *host, uint32_t buf_idx) {
         if (!inf->in_use || inf->host_call_id != call_id) {
             continue;
         }
-        int cidx = inf->client_idx;
-        uint32_t client_call_id = inf->client_call_id;
         PvRpcReplyCallback cb = inf->cb;
         void *uctx = inf->user_ctx;
         uint32_t orig_buf = inf->guest_buf_idx;
@@ -2112,14 +1932,7 @@ static void pv_dispatch_g2h_reply(PvRpcHost *host, uint32_t buf_idx) {
         if (orig_buf < PV_RPC_POOL_MAX_COUNT) {
             host->h2g_buf_busy[orig_buf] = false;
         }
-
-        if (cidx >= 0 && cidx < (int)PV_SIDECAR_MAX_CLIENTS && host->clients[cidx].active) {
-            if (!pv_sidecar_send_rpc_frame(&host->clients[cidx], PV_SIDECAR_FRAME_RPC_REPLY,
-                                           client_call_id, module_id, proc_id,
-                                           status, rep_buf, rep_len)) {
-                pv_sidecar_disconnect_client(host, cidx);
-            }
-        } else if (cidx == -1 && cb != NULL) {
+        if (cb != NULL) {
             cb(uctx, call_id, status, rep_buf, rep_len);
         }
         break;
@@ -2154,7 +1967,6 @@ static uint32_t pv_drain_guest_queues(PvRpcHost *host) {
 
 static uint32_t pv_submit_h2g_call(PvRpcHost *host, uint32_t module_id, uint32_t proc_id,
                                    const uint8_t *payload, uint32_t payload_len,
-                                   int client_idx, uint32_t client_call_id,
                                    PvRpcReplyCallback on_reply, void *user_ctx) {
     if (host == NULL || !host->chan.valid) {
         return 0U;
@@ -2220,11 +2032,9 @@ static uint32_t pv_submit_h2g_call(PvRpcHost *host, uint32_t module_id, uint32_t
     host->h2g_buf_busy[buf_idx] = true;
     slot->in_use         = true;
     slot->host_call_id   = call_id;
-    slot->client_call_id = client_call_id;
     slot->module_id      = module_id;
     slot->proc_id        = proc_id;
     slot->guest_buf_idx  = buf_idx;
-    slot->client_idx     = client_idx;
     slot->cb             = on_reply;
     slot->user_ctx       = user_ctx;
     host->h2g_calls_total++;
@@ -2236,232 +2046,6 @@ static uint32_t pv_submit_h2g_call(PvRpcHost *host, uint32_t module_id, uint32_t
         host->cb.wake_emu(host->cb.ctx);
     }
     return call_id;
-}
-
-/* ========================================================================== *
- * External Sidecar Protocol Handling                                         *
- * ========================================================================== */
-
-static void pv_sidecar_send_ctrl_ack(PvSidecarClient *cl, uint32_t call_id,
-                                     uint32_t status, uint32_t detail) {
-    uint8_t buf[8];
-    put_le32(buf + 0U, status);
-    put_le32(buf + 4U, detail);
-    (void)pv_sidecar_send_frame(cl, PV_SIDECAR_FRAME_CTRL_ACK, call_id, buf, sizeof(buf));
-}
-
-static void pv_sidecar_handle_frame(PvRpcHost *host, int cidx,
-                                    uint32_t frame_type, uint32_t call_id,
-                                    const uint8_t *payload, uint32_t payload_len) {
-    PvSidecarClient *cl = &host->clients[cidx];
-
-    switch (frame_type) {
-    case PV_SIDECAR_FRAME_REGISTER_MOD: {
-        WireReader wr = { payload, payload_len, 0U };
-        uint32_t mod_id = 0U;
-        char name[64];
-        memset(name, 0, sizeof(name));
-        if (!wr_read_u32(&wr, &mod_id)) {
-            pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_INVALID_ARGS, 0U);
-            return;
-        }
-        (void)wr_read_string(&wr, name, sizeof(name), NULL);
-        if (mod_id == PV_RPC_MOD_HOST_SERVICES || mod_id == PV_RPC_MOD_GUEST_CONTROL ||
-            mod_id == 0U || pv_find_sidecar_module_client(host, mod_id) >= 0) {
-            pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_EXISTS, mod_id);
-            return;
-        }
-        PvSidecarModule *mslot = NULL;
-        for (uint32_t i = 0U; i < PV_SIDECAR_MAX_MODULES; i++) {
-            if (!host->modules[i].in_use) {
-                mslot = &host->modules[i];
-                break;
-            }
-        }
-        if (mslot == NULL) {
-            pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_IO, mod_id);
-            return;
-        }
-        mslot->in_use     = true;
-        mslot->module_id  = mod_id;
-        mslot->client_idx = cidx;
-        snprintf(mslot->name, sizeof(mslot->name), "%s", name);
-        pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_OK, mod_id);
-        return;
-    }
-
-    case PV_SIDECAR_FRAME_UNREGISTER_MOD: {
-        WireReader wr = { payload, payload_len, 0U };
-        uint32_t mod_id = 0U;
-        if (!wr_read_u32(&wr, &mod_id)) {
-            pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_INVALID_ARGS, 0U);
-            return;
-        }
-        for (uint32_t i = 0U; i < PV_SIDECAR_MAX_MODULES; i++) {
-            if (host->modules[i].in_use &&
-                host->modules[i].module_id == mod_id &&
-                host->modules[i].client_idx == cidx) {
-                memset(&host->modules[i], 0, sizeof(host->modules[i]));
-                pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_OK, mod_id);
-                return;
-            }
-        }
-        pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_NOT_FOUND, mod_id);
-        return;
-    }
-
-    case PV_SIDECAR_FRAME_RPC_REPLY: {
-        if (payload_len < 12U) {
-            return;
-        }
-        uint32_t mod_id  = get_le32(payload + 0U);
-        uint32_t proc_id = get_le32(payload + 4U);
-        uint32_t status  = get_le32(payload + 8U);
-        const uint8_t *body = payload + 12U;
-        uint32_t body_len   = payload_len - 12U;
-
-        for (uint32_t i = 0U; i < PV_RPC_MAX_INFLIGHT_G2S; i++) {
-            PvInflightG2S *inf = &host->inflight_g2s[i];
-            if (inf->in_use && inf->client_idx == cidx && inf->call_id == call_id) {
-                uint32_t gbuf = inf->guest_buf_idx;
-                uint32_t omod = (mod_id != 0U) ? mod_id : inf->module_id;
-                uint32_t oprc = (proc_id != 0U) ? proc_id : inf->proc_id;
-                memset(inf, 0, sizeof(*inf));
-                (void)pv_send_guest_reply(host, gbuf, call_id, omod, oprc, status, body, body_len);
-                return;
-            }
-        }
-        return;
-    }
-
-    case PV_SIDECAR_FRAME_RPC_CALL: {
-        if (payload_len < 12U) {
-            (void)pv_sidecar_send_rpc_frame(cl, PV_SIDECAR_FRAME_RPC_REPLY, call_id,
-                                            0U, 0U, (uint32_t)PV_RPC_ERR_INVALID_ARGS, NULL, 0U);
-            return;
-        }
-        uint32_t mod_id  = get_le32(payload + 0U);
-        uint32_t proc_id = get_le32(payload + 4U);
-        const uint8_t *body = payload + 12U;
-        uint32_t body_len   = payload_len - 12U;
-
-        uint32_t hcid = pv_submit_h2g_call(host, mod_id, proc_id, body, body_len,
-                                           cidx, call_id, NULL, NULL);
-        if (hcid == 0U) {
-            (void)pv_sidecar_send_rpc_frame(cl, PV_SIDECAR_FRAME_RPC_REPLY, call_id,
-                                            mod_id, proc_id,
-                                            (uint32_t)PV_RPC_ERR_MODULE_UNAVAILABLE, NULL, 0U);
-        }
-        return;
-    }
-
-    default:
-        pv_sidecar_send_ctrl_ack(cl, call_id, (uint32_t)PV_RPC_ERR_INVALID_ARGS, frame_type);
-        return;
-    }
-}
-
-static uint32_t pv_poll_sidecar(PvRpcHost *host) {
-    if (host == NULL || !host->sidecar_active) {
-        return 0U;
-    }
-    uint32_t events = 0U;
-
-    /* Accept pending incoming connections */
-    for (uint32_t attempt = 0U; attempt < PV_SIDECAR_MAX_CLIENTS; attempt++) {
-        EmuEndpoint new_ep;
-        emu_ipc_endpoint_init(&new_ep);
-        int rc = host->sidecar_is_tcp
-                     ? emu_ipc_tcp_listener_accept(&host->tcp_srv, &new_ep)
-                     : emu_ipc_local_server_accept(&host->local_srv, &new_ep);
-        if (rc <= 0) {
-            break;
-        }
-        int free_idx = -1;
-        for (int i = 0; i < (int)PV_SIDECAR_MAX_CLIENTS; i++) {
-            if (!host->clients[i].active) {
-                free_idx = i;
-                break;
-            }
-        }
-        if (free_idx < 0) {
-            emu_ipc_endpoint_close(&new_ep);
-            break;
-        }
-        uint8_t *rbuf = (uint8_t *)malloc(PV_SIDECAR_RX_CAP);
-        if (rbuf == NULL) {
-            emu_ipc_endpoint_close(&new_ep);
-            break;
-        }
-        host->clients[free_idx].active = true;
-        host->clients[free_idx].ep     = new_ep;
-        host->clients[free_idx].rx_buf = rbuf;
-        host->clients[free_idx].rx_len = 0U;
-        host->clients[free_idx].rx_cap = PV_SIDECAR_RX_CAP;
-        events++;
-    }
-
-    /* Non-blocking read & frame dispatch on connected clients */
-    for (int i = 0; i < (int)PV_SIDECAR_MAX_CLIENTS; i++) {
-        PvSidecarClient *cl = &host->clients[i];
-        if (!cl->active) {
-            continue;
-        }
-        for (uint32_t iter = 0U; iter < 8U && cl->active; iter++) {
-            if (cl->rx_len < cl->rx_cap) {
-                int64_t n = emu_ipc_read_nonblock(&cl->ep,
-                                                  cl->rx_buf + cl->rx_len,
-                                                  cl->rx_cap - cl->rx_len);
-                if (n < 0) {
-                    pv_sidecar_disconnect_client(host, i);
-                    events++;
-                    break;
-                }
-                if (n == 0) {
-                    break;
-                }
-                cl->rx_len += (size_t)n;
-            }
-
-            bool processed = false;
-            while (cl->active && cl->rx_len >= PV_SIDECAR_HEADER_BYTES) {
-                uint32_t magic = get_le32(cl->rx_buf + 0U);
-                uint32_t ftype = get_le32(cl->rx_buf + 4U);
-                uint32_t cid   = get_le32(cl->rx_buf + 8U);
-                uint32_t plen  = get_le32(cl->rx_buf + 12U);
-                if (magic != PV_SIDECAR_FRAME_MAGIC || plen > PV_SIDECAR_MAX_PAYLOAD_BYTES) {
-                    pv_sidecar_disconnect_client(host, i);
-                    events++;
-                    break;
-                }
-                size_t total = PV_SIDECAR_HEADER_BYTES + (size_t)plen;
-                if (cl->rx_len < total) {
-                    break;
-                }
-                uint8_t *copy = (plen > 0U) ? (uint8_t *)malloc((size_t)plen) : NULL;
-                if (plen > 0U && copy != NULL) {
-                    memcpy(copy, cl->rx_buf + PV_SIDECAR_HEADER_BYTES, (size_t)plen);
-                }
-                size_t rem = cl->rx_len - total;
-                if (rem > 0U) {
-                    memmove(cl->rx_buf, cl->rx_buf + total, rem);
-                }
-                cl->rx_len = rem;
-
-                if (plen == 0U || copy != NULL) {
-                    pv_sidecar_handle_frame(host, i, ftype, cid, copy, plen);
-                }
-                free(copy);
-                events++;
-                processed = true;
-            }
-            if (!processed) {
-                break;
-            }
-        }
-    }
-
-    return events;
 }
 
 /* ========================================================================== *
@@ -2525,19 +2109,6 @@ static void pv_on_clip_op(void *ctx, uint32_t op_word, uint32_t buf_addr, uint32
 /* ========================================================================== *
  * Public Host Shell API (pv_rpc_host_*)                                      *
  * ========================================================================== */
-
-static bool pv_spec_is_tcp(const char *spec) {
-    if (spec == NULL || spec[0] == '\0') {
-        return false;
-    }
-    if (strncmp(spec, "tcp:", 4U) == 0) {
-        return true;
-    }
-    if (spec[0] == '/' || spec[0] == '.' || spec[0] == '\\') {
-        return false;
-    }
-    return strchr(spec, ':') != NULL;
-}
 
 bool pv_rpc_host_set_fs_root(PvRpcHost *host, const char *root_dir,
                              char *err_buf, size_t err_cap) {
@@ -2618,9 +2189,6 @@ PvRpcHost *pv_rpc_host_create(const PvRpcHostConfig *cfg, char *err_buf, size_t 
         return NULL;
     }
 
-    emu_ipc_local_server_init(&host->local_srv);
-    emu_ipc_tcp_listener_init(&host->tcp_srv);
-
     if (cfg != NULL) {
         host->mem = cfg->mem;
         host->cb  = cfg->cb;
@@ -2630,29 +2198,6 @@ PvRpcHost *pv_rpc_host_create(const PvRpcHostConfig *cfg, char *err_buf, size_t 
             if (!pv_rpc_host_set_fs_root(host, cfg->host_fs_root, err_buf, err_cap)) {
                 pv_rpc_host_destroy(host);
                 return NULL;
-            }
-        }
-
-        if (cfg->sidecar_listen != NULL && cfg->sidecar_listen[0] != '\0') {
-            bool is_tcp = pv_spec_is_tcp(cfg->sidecar_listen);
-            const char *addr = (strncmp(cfg->sidecar_listen, "tcp:", 4U) == 0)
-                                   ? (cfg->sidecar_listen + 4U)
-                                   : cfg->sidecar_listen;
-            host->sidecar_is_tcp = is_tcp;
-            bool ok = is_tcp
-                          ? emu_ipc_tcp_listener_open(&host->tcp_srv, addr, err_buf, err_cap)
-                          : emu_ipc_local_server_open(&host->local_srv, addr, err_buf, err_cap);
-            if (!ok) {
-                pv_rpc_host_destroy(host);
-                return NULL;
-            }
-            host->sidecar_active = true;
-            if (is_tcp) {
-                snprintf(host->sidecar_endpoint, sizeof(host->sidecar_endpoint),
-                         "%s", host->tcp_srv.addr_spec);
-            } else {
-                snprintf(host->sidecar_endpoint, sizeof(host->sidecar_endpoint),
-                         "%s", host->local_srv.path);
             }
         }
     }
@@ -2669,7 +2214,6 @@ void pv_rpc_host_reset(PvRpcHost *host) {
     memset(&host->chan, 0, sizeof(host->chan));
     host->chan_addr_reg = 0U;
     host->ivpv_ctrl     = 0U;
-    memset(host->inflight_g2s, 0, sizeof(host->inflight_g2s));
     memset(host->inflight_h2g, 0, sizeof(host->inflight_h2g));
     memset(host->h2g_buf_busy, 0, sizeof(host->h2g_buf_busy));
 
@@ -2685,19 +2229,6 @@ void pv_rpc_host_destroy(PvRpcHost *host) {
         return;
     }
     pv_close_all_files(host);
-    for (int i = 0; i < (int)PV_SIDECAR_MAX_CLIENTS; i++) {
-        if (host->clients[i].active) {
-            emu_ipc_endpoint_close(&host->clients[i].ep);
-            free(host->clients[i].rx_buf);
-        }
-    }
-    if (host->sidecar_active) {
-        if (host->sidecar_is_tcp) {
-            emu_ipc_tcp_listener_close(&host->tcp_srv);
-        } else {
-            emu_ipc_local_server_close(&host->local_srv);
-        }
-    }
     free(host->pending_clip_rpc.set_text);
     free(host);
 }
@@ -2723,10 +2254,7 @@ uint32_t pv_rpc_host_poll(PvRpcHost *host) {
     if (host == NULL) {
         return 0U;
     }
-    uint32_t n = 0U;
-    n += pv_drain_guest_queues(host);
-    n += pv_poll_sidecar(host);
-    return n;
+    return pv_drain_guest_queues(host);
 }
 
 uint32_t pv_rpc_host_poll_main_thread(PvRpcHost *host) {
@@ -2793,7 +2321,7 @@ uint32_t pv_rpc_host_call_guest(PvRpcHost *host, uint32_t module_id, uint32_t pr
                                 const uint8_t *payload, uint32_t payload_len,
                                 PvRpcReplyCallback on_reply, void *user_ctx) {
     return pv_submit_h2g_call(host, module_id, proc_id, payload, payload_len,
-                              -1, 0U, on_reply, user_ctx);
+                              on_reply, user_ctx);
 }
 
 void pv_rpc_host_get_stats(const PvRpcHost *host, PvRpcHostStats *out) {
@@ -2806,26 +2334,12 @@ void pv_rpc_host_get_stats(const PvRpcHost *host, PvRpcHostStats *out) {
     out->chan_valid         = host->chan.valid;
     out->vma_mode           = host->chan.use_vma;
     out->host_fs_enabled    = host->fs_root_enabled;
-    out->sidecar_listening  = host->sidecar_active;
-    out->sidecar_tcp_port   = (host->sidecar_active && host->sidecar_is_tcp)
-                                  ? emu_ipc_bound_port(&host->tcp_srv)
-                                  : 0U;
     out->g2h_calls_total    = host->g2h_calls_total;
     out->h2g_calls_total    = host->h2g_calls_total;
     out->dma_bytes_read     = host->dma_bytes_read;
     out->dma_bytes_written  = host->dma_bytes_written;
     out->sandbox_rejections = host->sandbox_rejections;
 
-    for (uint32_t i = 0U; i < PV_SIDECAR_MAX_CLIENTS; i++) {
-        if (host->clients[i].active) {
-            out->sidecar_clients++;
-        }
-    }
-    for (uint32_t i = 0U; i < PV_SIDECAR_MAX_MODULES; i++) {
-        if (host->modules[i].in_use) {
-            out->sidecar_modules++;
-        }
-    }
     for (uint32_t i = 0U; i < PV_FS_MAX_OPEN_FILES; i++) {
         if (host->files[i].in_use) {
             out->open_files++;
@@ -2837,5 +2351,4 @@ void pv_rpc_host_get_stats(const PvRpcHost *host, PvRpcHostStats *out) {
     }
     memcpy(out->host_fs_root, host->fs_root_canon, rlen);
     out->host_fs_root[rlen] = '\0';
-    snprintf(out->sidecar_endpoint, sizeof(out->sidecar_endpoint), "%s", host->sidecar_endpoint);
 }

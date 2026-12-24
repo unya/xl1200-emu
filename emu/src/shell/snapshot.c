@@ -2065,7 +2065,11 @@ static bool snap_buf_write_bytes(SnapBuf *sb, const void *src, size_t n) {
     if (!snap_buf_reserve(sb, n)) {
         return false;
     }
-    memcpy(sb->data + sb->len, src, n);
+    if (src != NULL) {
+        memcpy(sb->data + sb->len, src, n);
+    } else {
+        memset(sb->data + sb->len, 0, n);
+    }
     sb->len += n;
     return true;
 }
@@ -2217,16 +2221,23 @@ static void snap_apply_sparse_region(SnapReader *sr, IvoryWord *dst, uint32_t ds
     }
 }
 
-IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
-                                 const IvoryMem *mem, const MerlinBoard *board,
-                                 const IvoryCheckpointStore *store,
-                                 const IvoryCoreApi *api) {
-    if (path == NULL || cpu == NULL || mem == NULL || board == NULL) {
+IvoryStatus ivory_snap_save_buf(uint8_t **out_data, size_t *out_len,
+                                const IvoryCpu *cpu, const IvoryMem *mem,
+                                const MerlinBoard *board,
+                                const IvoryCheckpointStore *store,
+                                const IvoryCoreApi *api) {
+    if (out_data == NULL || out_len == NULL || cpu == NULL || mem == NULL || board == NULL) {
         return IVORY_ERR_INVALID_ARG;
     }
+    *out_data = NULL;
+    *out_len = 0U;
 
     SnapBuf sb;
     memset(&sb, 0, sizeof(sb));
+    /* Reserve space for header so payload and header live in one buffer */
+    if (!snap_buf_write_bytes(&sb, NULL, IVORY_SNAP_FILE_HEADER_SIZE)) {
+        return IVORY_ERR_OOM;
+    }
 
     /* Metadata header inside payload */
     bool ok = snap_buf_write_u32(&sb, (uint32_t)sizeof(IvoryCpu)) &&
@@ -2424,88 +2435,69 @@ IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
         return IVORY_ERR_OOM;
     }
 
-    /* Build file header and flush atomically */
-    uint8_t hdr[IVORY_SNAP_FILE_HEADER_SIZE];
-    put_le32(&hdr[0], IVORY_SNAP_MAGIC);
-    put_le32(&hdr[4], IVORY_SNAP_VERSION);
-    put_le64(&hdr[8], (uint64_t)sb.len);
-    put_le64(&hdr[16], fnv1a_64(sb.data, sb.len));
+    /* Build file header in place */
+    size_t payload_len = sb.len - IVORY_SNAP_FILE_HEADER_SIZE;
+    put_le32(&sb.data[0], IVORY_SNAP_MAGIC);
+    put_le32(&sb.data[4], IVORY_SNAP_VERSION);
+    put_le64(&sb.data[8], (uint64_t)payload_len);
+    put_le64(&sb.data[16], fnv1a_64(sb.data + IVORY_SNAP_FILE_HEADER_SIZE, payload_len));
 
-    FILE *fp = fopen(path, "wb");
-    if (fp == NULL) {
-        free(sb.data);
-        return IVORY_ERR_IO;
-    }
-    bool write_ok = (fwrite(hdr, 1U, sizeof(hdr), fp) == sizeof(hdr)) &&
-                    (sb.len == 0U || fwrite(sb.data, 1U, sb.len, fp) == sb.len) &&
-                    (fflush(fp) == 0);
-    int close_rc = fclose(fp);
-    free(sb.data);
-
-    if (!write_ok || close_rc != 0) {
-        return IVORY_ERR_IO;
-    }
+    *out_data = sb.data;
+    *out_len = sb.len;
     return IVORY_OK;
 }
 
-IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
-                                 IvoryMem *mem, MerlinBoard *board,
-                                 IvoryCheckpointStore *store,
+IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
+                                 const IvoryMem *mem, const MerlinBoard *board,
+                                 const IvoryCheckpointStore *store,
                                  const IvoryCoreApi *api) {
-    if (path == NULL || cpu == NULL || mem == NULL || board == NULL) {
+    if (path == NULL) {
         return IVORY_ERR_INVALID_ARG;
     }
-
-    FILE *fp = fopen(path, "rb");
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    IvoryStatus st = ivory_snap_save_buf(&buf, &len, cpu, mem, board, store, api);
+    if (st != IVORY_OK) {
+        return st;
+    }
+    FILE *fp = fopen(path, "wb");
     if (fp == NULL) {
+        free(buf);
         return IVORY_ERR_IO;
     }
+    bool write_ok = (fwrite(buf, 1U, len, fp) == len) && (fflush(fp) == 0);
+    int close_rc = fclose(fp);
+    free(buf);
+    return (!write_ok || close_rc != 0) ? IVORY_ERR_IO : IVORY_OK;
+}
 
-    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
-        fclose(fp);
-        return IVORY_ERR_IO;
+IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
+                                IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board,
+                                IvoryCheckpointStore *store,
+                                const IvoryCoreApi *api) {
+    if (data == NULL || cpu == NULL || mem == NULL || board == NULL) {
+        return IVORY_ERR_INVALID_ARG;
     }
-    int64_t file_sz = emu_ftell64(fp);
-    if (file_sz < (int64_t)IVORY_SNAP_FILE_HEADER_SIZE || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
-        fclose(fp);
-        return (file_sz < 0) ? IVORY_ERR_IO : IVORY_ERR_BAD_FORMAT;
+    if (data_len < IVORY_SNAP_FILE_HEADER_SIZE) {
+        return IVORY_ERR_BAD_FORMAT;
     }
+    uint32_t magic = get_le32(&data[0]);
+    uint32_t version = get_le32(&data[4]);
+    uint64_t payload_size = get_le64(&data[8]);
+    uint64_t expected_hash = get_le64(&data[16]);
 
-    uint8_t hdr[IVORY_SNAP_FILE_HEADER_SIZE];
-    if (fread(hdr, 1U, sizeof(hdr), fp) != sizeof(hdr)) {
-        fclose(fp);
-        return IVORY_ERR_IO;
-    }
-
-    uint32_t magic = get_le32(&hdr[0]);
-    uint32_t version = get_le32(&hdr[4]);
-    uint64_t payload_size = get_le64(&hdr[8]);
-    uint64_t expected_hash = get_le64(&hdr[16]);
-
-    if (magic != IVORY_SNAP_MAGIC ||
-        (version != IVORY_SNAP_VERSION_V1 && version != IVORY_SNAP_VERSION_V2)) {
-        fclose(fp);
+    if (magic != IVORY_SNAP_MAGIC || version != IVORY_SNAP_VERSION_V2) {
         return IVORY_ERR_BAD_FORMAT;
     }
     if (payload_size == 0U ||
-        payload_size > (uint64_t)file_sz - (uint64_t)IVORY_SNAP_FILE_HEADER_SIZE ||
-        payload_size != (uint64_t)file_sz - (uint64_t)IVORY_SNAP_FILE_HEADER_SIZE ||
-        payload_size > (uint64_t)SIZE_MAX) {
-        fclose(fp);
+        payload_size != (uint64_t)(data_len - IVORY_SNAP_FILE_HEADER_SIZE)) {
         return IVORY_ERR_BAD_FORMAT;
     }
-
     uint8_t *payload = (uint8_t *)malloc((size_t)payload_size);
     if (payload == NULL) {
-        fclose(fp);
         return IVORY_ERR_OOM;
     }
-    if (fread(payload, 1U, (size_t)payload_size, fp) != (size_t)payload_size) {
-        free(payload);
-        fclose(fp);
-        return IVORY_ERR_IO;
-    }
-    fclose(fp);
+    memcpy(payload, data + IVORY_SNAP_FILE_HEADER_SIZE, (size_t)payload_size);
 
     /* Validate FNV-1a checksum BEFORE parsing or mutating any guest state */
     if (fnv1a_64(payload, (size_t)payload_size) != expected_hash) {
@@ -2603,7 +2595,7 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
     size_t exp_section_offset = sr.pos;
     size_t vme_chunks_offset = 0U;
     uint32_t snap_exp_bank_count = 0U;
-    if (version == IVORY_SNAP_VERSION_V2) {
+    {
         static const uint32_t k_exp_base_pma[IVORY_SNAP_EXP_BANKS] = {
             MERLIN_MEM_BOARD0_BASE_PMA,
             MERLIN_MEM_BOARD1_BASE_PMA,
@@ -2733,13 +2725,13 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
             if (bank->dirty_bitmap != NULL && bank->dirty_bm_words > 0U) {
                 memset(bank->dirty_bitmap, 0, (size_t)bank->dirty_bm_words * sizeof(uint64_t));
             }
-            if ((version == IVORY_SNAP_VERSION_V1 || (b - 1U) >= snap_exp_bank_count) &&
+            if ((b - 1U) >= snap_exp_bank_count &&
                 bank->words != NULL && bank->word_count > 0U) {
                 emu_sparse_zero(bank->words, (size_t)bank->word_count * sizeof(IvoryWord));
             }
         }
     }
-    if (version == IVORY_SNAP_VERSION_V2 && snap_exp_bank_count > 0U) {
+    if (snap_exp_bank_count > 0U) {
         sr.pos = exp_section_offset + 8U; /* skip EBNK magic + bank count */
         for (uint32_t i = 0U; i < snap_exp_bank_count; i++) {
             (void)snap_read_bytes(&sr, NULL, 8U); /* base_pma + word_count validated in Pass 1 */
@@ -2894,4 +2886,44 @@ IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
     free(new_log);
     free(payload);
     return overlay_status;
+}
+
+IvoryStatus ivory_snap_load_file(const char *path, IvoryCpu *cpu,
+                                 IvoryMem *mem, MerlinBoard *board,
+                                 IvoryCheckpointStore *store,
+                                 const IvoryCoreApi *api) {
+    if (path == NULL || cpu == NULL || mem == NULL || board == NULL) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return IVORY_ERR_IO;
+    }
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+    int64_t file_sz = emu_ftell64(fp);
+    if (file_sz < (int64_t)IVORY_SNAP_FILE_HEADER_SIZE || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+        fclose(fp);
+        return (file_sz < 0) ? IVORY_ERR_IO : IVORY_ERR_BAD_FORMAT;
+    }
+    if ((uint64_t)file_sz > (uint64_t)SIZE_MAX) {
+        fclose(fp);
+        return IVORY_ERR_BAD_FORMAT;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)file_sz);
+    if (buf == NULL) {
+        fclose(fp);
+        return IVORY_ERR_OOM;
+    }
+    if (fread(buf, 1U, (size_t)file_sz, fp) != (size_t)file_sz) {
+        free(buf);
+        fclose(fp);
+        return IVORY_ERR_IO;
+    }
+    fclose(fp);
+    IvoryStatus st = ivory_snap_load_buf(buf, (size_t)file_sz, cpu, mem, board, store, api);
+    free(buf);
+    return st;
 }

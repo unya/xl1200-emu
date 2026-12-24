@@ -658,9 +658,9 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     char err[256] = "";
                     wb_stage_setup_to_cfg(wb);
                     if (emu_script_save_machine_config(wb->host.cfg, p, err, sizeof(err))) {
-                        ui_prefs_add_recent(&wb->prefs, p,
+                        emu_prefs_add_recent(&wb->prefs, p,
                                             wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
-                        (void)ui_prefs_save(&wb->prefs, NULL);
+                        (void)emu_prefs_save(&wb->prefs, NULL);
                         wb_set_status(wb, "Saved config");
                     } else {
                         wb_set_status(wb, err[0] ? err : "Save failed");
@@ -739,8 +739,8 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     mu_pop_id(ctx);
                 }
                 if (mu_button_ex(ctx, "Clear Recent Machines", 0, 0)) {
-                    ui_prefs_clear_recent(&wb->prefs);
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    emu_prefs_clear_recent(&wb->prefs);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                     wb_set_status(wb, "Cleared recent machines");
                     wb->open_menu = TOP_MENU_NONE;
                 }
@@ -883,7 +883,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb->prefs.overscan_trim = wb->host.con->overscan_trim;
                     __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
                     wb_unlock(wb);
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -894,7 +894,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb->prefs.status_bar = wb->host.con->status_bar_enabled;
                     __atomic_store_n(&wb->host.con->vram_dirty, true, __ATOMIC_RELEASE);
                     wb_unlock(wb);
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                 }
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -902,7 +902,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb->large_font = !wb->large_font;
                 wb->prefs.large_font = wb->large_font;
                 ui_apply_dark_theme(wb);
-                (void)ui_prefs_save(&wb->prefs, NULL);
+                (void)emu_prefs_save(&wb->prefs, NULL);
                 wb_set_status(wb, wb->large_font ? "UI Font: Large (18px)" : "UI Font: Normal (15px)");
                 wb->open_menu = TOP_MENU_NONE;
             }
@@ -966,7 +966,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     bool next_muted = !muted;
                     wb_set_audio_muted(wb, next_muted);
                     wb->prefs.audio_muted = next_muted;
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                     wb_set_status(wb, next_muted ? "Console Audio: Muted" : "Console Audio: Unmuted");
                     wb->open_menu = TOP_MENU_NONE;
                 }
@@ -982,7 +982,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     if (wb->host.con) {
                         sdl_console_set_scale_mode(wb->host.con, next);
                     }
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                     snprintf(lbl, sizeof(lbl), "Scaling: %s", ui_scale_mode_label(next));
                     wb_set_status(wb, lbl);
                     wb->open_menu = TOP_MENU_NONE;
@@ -1006,7 +1006,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     if (wb->host.con) {
                         sdl_console_set_crt_mode(wb->host.con, next);
                     }
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                     snprintf(lbl, sizeof(lbl), "B&W CRT: %s", ui_crt_mode_label(next));
                     wb_set_status(wb, lbl);
                     wb->open_menu = TOP_MENU_NONE;
@@ -1024,7 +1024,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     if (wb->host.con) {
                         sdl_console_set_release_hotkey(wb->host.con, next);
                     }
-                    (void)ui_prefs_save(&wb->prefs, NULL);
+                    (void)emu_prefs_save(&wb->prefs, NULL);
                     snprintf(lbl, sizeof(lbl), "Release Hotkey: %.32s",
                              sdl_console_release_hotkey_label(next));
                     wb_set_status(wb, lbl);

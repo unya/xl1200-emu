@@ -11,7 +11,6 @@
 #include "emu_io.h"
 #include "ivory_audio.h"
 #include "ivory_ui.h"
-#include "ivory_ui_prefs.h"
 #include "ivory_ui_wizard.h"
 #include "ivory_ui_kbd.h"
 #include "ivory_ui_serial_term.h"
@@ -182,7 +181,6 @@ struct UiWorkbench {
     int             chk_vme_ivfb;
     int             setup_ivfb_heads;
     char            buf_pv_host_dir[512];
-    char            buf_pv_rpc_socket[256];
     int             chk_audio_enabled;
     int             setup_audio_volume;
     bool            audio_muted_fallback;

@@ -10,10 +10,12 @@
 #include "emu_io.h"
 #include "emu_os.h"
 #include "ivory_audio.h"
+#include "ivory_bug_report.h"
 #include "ivory_core_api.h"
 #include "ivory_disasm.h"
 #include "ivory_fep_tools.h"
 #include "ivory_framethrower.h"
+#include "ivory_pv_host.h"
 #include "ivory_script.h"
 #include "ivory_video_in.h"
 #include "ivory_serial_host.h"
@@ -25,6 +27,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,6 +69,8 @@ s7_pointer scm_emu_audio_volume(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_audio_volume_set(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_bt_sym(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args);
+s7_pointer scm_emu_cmd_raw(s7_scheme *sc, s7_pointer args);
+s7_pointer scm_emu_export_bug_report(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_disasm(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_fep_create(s7_scheme *sc, s7_pointer args);
 s7_pointer scm_emu_fep_info(s7_scheme *sc, s7_pointer args);

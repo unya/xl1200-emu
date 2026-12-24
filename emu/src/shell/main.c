@@ -1003,16 +1003,35 @@ static const IvoryCoreApi *script_cb_get_api(void *ctx) {
 
 static void script_cb_lock_state(void *ctx) {
     MainScriptCtx *sctx = (MainScriptCtx *)ctx;
-    if (sctx && sctx->rt) {
-        rt_lock_state(sctx->rt);
+    if (!sctx || !sctx->rt) {
+        return;
     }
+    if (sctx->lock_depth) {
+        if (*sctx->lock_depth == 0) {
+            rt_lock_state(sctx->rt);
+        }
+        (*sctx->lock_depth)++;
+        return;
+    }
+    rt_lock_state(sctx->rt);
 }
 
 static void script_cb_unlock_state(void *ctx) {
     MainScriptCtx *sctx = (MainScriptCtx *)ctx;
-    if (sctx && sctx->rt) {
-        rt_unlock_state(sctx->rt, true);
+    if (!sctx || !sctx->rt) {
+        return;
     }
+    if (sctx->lock_depth) {
+        if (*sctx->lock_depth <= 0) {
+            return;
+        }
+        (*sctx->lock_depth)--;
+        if (*sctx->lock_depth == 0) {
+            rt_unlock_state(sctx->rt, true);
+        }
+        return;
+    }
+    rt_unlock_state(sctx->rt, true);
 }
 
 static bool script_cb_is_running(void *ctx) {
@@ -1679,7 +1698,7 @@ static bool ui_cb_save_bug_report(void *ctx, const char *path, char *err_buf, si
     brp.board = uctx->board;
     brp.api = uctx->core_loader ? uctx->core_loader->api : NULL;
     brp.include_snapshot = true;
-    IvoryStatus st = ivory_bug_report_save_zip(path, &brp, err_buf, err_cap);
+    IvoryStatus st = ivory_bug_report_save_dir(path, &brp, err_buf, err_cap);
     ui_cb_unlock_state(uctx);
     if (st != IVORY_OK) {
         if (err_buf && err_cap > 0U && err_buf[0] == '\0') {
@@ -1687,7 +1706,7 @@ static bool ui_cb_save_bug_report(void *ctx, const char *path, char *err_buf, si
         }
         return false;
     }
-    printf("Bug report archive saved: %s\n", path);
+    printf("Bug report bundle saved: %s\n", path);
     fflush(stdout);
     return true;
 }
@@ -2098,6 +2117,8 @@ int main(int argc, char **argv) {
             exit_code = 1;
             goto cleanup;
         }
+        dbg.cfg = &mcfg;
+        dbg.script_ctx = script_ctx;
     }
 
     /* Startup Precedence: --config <file.scm>, else argc==1 default xl1200.scm discovery */
@@ -2131,6 +2152,15 @@ int main(int argc, char **argv) {
 
     /* Apply explicit CLI overrides on top of (define-machine ...) */
     apply_cli_overrides_to_machine_cfg(&mcfg, &cfg);
+
+    /* Auto-load drop-in user action scripts ONLY in interactive GUI mode or explicit opt-in */
+    if (!cfg.headless || cfg.load_user_actions) {
+        char act_err[512] = "";
+        if (!emu_script_load_action_scripts(script_ctx, act_err, sizeof(act_err)) &&
+            act_err[0] != '\0') {
+            fprintf(stderr, "warning: action-scripts load error: %s\n", act_err);
+        }
+    }
 
     if (mcfg.color_primary && !mcfg.vme_framethrower) {
         fprintf(stderr,
@@ -2246,11 +2276,10 @@ int main(int argc, char **argv) {
                    ubase, (unsigned)uw, (unsigned)uh);
         }
         if (mcfg.vme_ivpv) {
-            printf("VME: IVPV Paravirtual at 0x%08X%s%s%s\n",
+            printf("VME: IVPV Paravirtual at 0x%08X%s%s\n",
                    VME_IVPV_DEFAULT_BASE,
                    mcfg.pv_host_dir[0] ? " HOST:=" : "",
-                   mcfg.pv_host_dir[0] ? mcfg.pv_host_dir : "",
-                   mcfg.pv_rpc_socket[0] ? " (RPC sidecar enabled)" : "");
+                   mcfg.pv_host_dir[0] ? mcfg.pv_host_dir : "");
         }
         if (mcfg.vme_ivfb) {
             uint32_t nh = (mcfg.ivfb_heads >= 1U && mcfg.ivfb_heads <= VME_IVFB_MAX_HEADS)
@@ -2592,6 +2621,7 @@ int main(int argc, char **argv) {
     ui_ctx.unconfigured = &unconfigured;
     ui_ctx.rt = NULL;
     ui_ctx.lock_depth = 0;
+    sctx.lock_depth = &ui_ctx.lock_depth;
 
     dbg.video_rec.color_render_cb = main_video_rec_color_render;
     dbg.video_rec.color_render_ctx = &ui_ctx;
@@ -2673,6 +2703,8 @@ int main(int argc, char **argv) {
         ui_host.board = board;
         ui_host.mem = mem;
         ui_host.con = &board->console;
+        ui_host.cli_has_overscan_trim = cfg.has_overscan_trim;
+        ui_host.cli_no_status_bar = cfg.no_status_bar;
         ui_host.lock_state = ui_cb_lock_state;
         ui_host.unlock_state = ui_cb_unlock_state;
         ui_host.request_wake = ui_cb_request_wake;

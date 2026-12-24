@@ -1002,8 +1002,8 @@ bool ui_wizard_draw(UiWizardState *st, mu_Context *ctx,
                     wiz_copy_str(prefs->default_machines_dir, sizeof(prefs->default_machines_dir),
                                  st->parent_dir);
                 }
-                ui_prefs_add_recent(prefs, out_scm, created_name);
-                (void)ui_prefs_save(prefs, NULL);
+                emu_prefs_add_recent(prefs, out_scm, created_name);
+                (void)emu_prefs_save(prefs, NULL);
             }
             st->status_msg[0] = '\0';
             st->status_is_error = false;

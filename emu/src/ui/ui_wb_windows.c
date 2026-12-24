@@ -216,7 +216,7 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
                          "%.511s", wb->buf_rom_hi_path);
                 snprintf(wb->prefs.default_kernel, sizeof(wb->prefs.default_kernel),
                          "%.511s", wb->buf_kernel_path);
-                if (ui_prefs_save(&wb->prefs, NULL)) {
+                if (emu_prefs_save(&wb->prefs, NULL)) {
                     wb_set_status(wb, "Saved default ROM paths to prefs.scm");
                 } else {
                     wb_set_status(wb, "Failed to save prefs.scm");
@@ -421,9 +421,6 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
             mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_inp);
             mu_label(ctx, "PV HOST: Root Dir:");
             mu_textbox(ctx, wb->buf_pv_host_dir, (int)sizeof(wb->buf_pv_host_dir));
-            mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_inp);
-            mu_label(ctx, "PV RPC Sidecar:");
-            mu_textbox(ctx, wb->buf_pv_rpc_socket, (int)sizeof(wb->buf_pv_rpc_socket));
 
             {
                 bool muted = wb_is_audio_muted(wb);

@@ -436,8 +436,7 @@ static bool guest_pop_reply(TestPvEnv *e, const TChanLayout *L,
     return true;
 }
 
-static void setup_env(TestPvEnv *e, const char *fs_root, const char *sidecar_listen,
-                      bool main_thread_clip) {
+static void setup_env(TestPvEnv *e, const char *fs_root, bool main_thread_clip) {
     memset(e, 0, sizeof(*e));
     e->board = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
     e->mem   = (IvoryMem *)calloc(1U, sizeof(IvoryMem));
@@ -451,7 +450,6 @@ static void setup_env(TestPvEnv *e, const char *fs_root, const char *sidecar_lis
     memset(&cfg, 0, sizeof(cfg));
     cfg.mem                        = e->mem;
     cfg.host_fs_root               = fs_root;
-    cfg.sidecar_listen             = sidecar_listen;
     cfg.clipboard_main_thread_only = main_thread_clip;
     cfg.cb.ctx                     = e;
     cfg.cb.resolve_vma             = env_resolve_vma;
@@ -710,7 +708,7 @@ static void test_ivpv_rpc_ring_clipboard_and_vma_mode(void) {
     for (int mode = 0; mode < 2; mode++) {
         bool use_vma = (mode == 1);
         TestPvEnv e;
-        setup_env(&e, NULL, NULL, true /* test deferred Main-Thread clipboard! */);
+        setup_env(&e, NULL, true /* test deferred Main-Thread clipboard! */);
 
         TChanLayout L;
         init_guest_channel(&e, &L, use_vma, 4U /* tiny cap=4 to force ring wraparound */);
@@ -841,7 +839,7 @@ static void test_host_fs_dma_and_sandbox(void) {
     assert(fclose(ofp) == 0);
 
     TestPvEnv e;
-    setup_env(&e, root_dir, NULL, false);
+    setup_env(&e, root_dir, false);
     TChanLayout L;
     /* Use non-contiguous VMA mode so multi-page DMA crosses reversed physical pages! */
     init_guest_channel(&e, &L, true, 16U);
@@ -1033,221 +1031,6 @@ static void test_host_fs_dma_and_sandbox(void) {
     t_rmdir(root_dir);
     (void)emu_unlink_file(outside_file);
     printf("PASS: test_host_fs_dma_and_sandbox\n");
-}
-
-/* ========================================================================== *
- * 5. External RPC Sidecar Proxy (Two-Way + Clean Disconnect Safety)          *
- * ========================================================================== */
-
-static bool sidecar_read_exact(EmuEndpoint *ep, uint8_t *dst, size_t n, PvRpcHost *host) {
-    size_t got = 0U;
-    for (int iter = 0; iter < 500 && got < n; iter++) {
-        if (host != NULL) {
-            (void)pv_rpc_host_poll(host);
-        }
-        int64_t r = emu_ipc_read_nonblock(ep, dst + got, n - got);
-        if (r < 0) {
-            return false;
-        }
-        if (r > 0) {
-            got += (size_t)r;
-        } else {
-            emu_sleep_us(1000U);
-        }
-    }
-    return got == n;
-}
-
-static void sidecar_send_frame(EmuEndpoint *ep, uint32_t ftype, uint32_t call_id,
-                               const uint8_t *payload, uint32_t plen) {
-    uint8_t hdr[PV_SIDECAR_HEADER_BYTES];
-    t_put_le32(hdr + 0U, PV_SIDECAR_FRAME_MAGIC);
-    t_put_le32(hdr + 4U, ftype);
-    t_put_le32(hdr + 8U, call_id);
-    t_put_le32(hdr + 12U, plen);
-    assert(emu_ipc_write_all(ep, hdr, sizeof(hdr)));
-    if (plen > 0U && payload != NULL) {
-        assert(emu_ipc_write_all(ep, payload, plen));
-    }
-}
-
-static void test_sidecar_proxy_two_way_and_disconnect(void) {
-    TestPvEnv e;
-    setup_env(&e, NULL, "tcp:127.0.0.1:0", false);
-    TChanLayout L;
-    init_guest_channel(&e, &L, false, 16U);
-
-    PvRpcHostStats stats;
-    pv_rpc_host_get_stats(e.rpc_host, &stats);
-    assert(stats.sidecar_listening && stats.sidecar_tcp_port > 0U);
-
-    char addr[64];
-    snprintf(addr, sizeof(addr), "127.0.0.1:%u", (unsigned)stats.sidecar_tcp_port);
-    EmuEndpoint client;
-    emu_ipc_endpoint_init(&client);
-    char err[256] = "";
-    assert(emu_ipc_tcp_connect(addr, &client, err, sizeof(err)));
-
-    /* Register custom external module 0x50561234 */
-    TWire reg = { .len = 0U };
-    tw_u32(&reg, UINT32_C(0x50561234));
-    tw_str(&reg, "custom-ext");
-    sidecar_send_frame(&client, PV_SIDECAR_FRAME_REGISTER_MOD, 1U, reg.buf, reg.len);
-
-    uint8_t fhdr[PV_SIDECAR_HEADER_BYTES];
-    uint8_t fbody[256];
-    assert(sidecar_read_exact(&client, fhdr, sizeof(fhdr), e.rpc_host));
-    assert(t_get_le32(fhdr + 0U) == PV_SIDECAR_FRAME_MAGIC);
-    assert(t_get_le32(fhdr + 4U) == PV_SIDECAR_FRAME_CTRL_ACK);
-    assert(t_get_le32(fhdr + 8U) == 1U);
-    uint32_t ack_len = t_get_le32(fhdr + 12U);
-    assert(ack_len == 8U && sidecar_read_exact(&client, fbody, ack_len, e.rpc_host));
-    assert(t_get_le32(fbody + 0U) == PV_RPC_OK);
-
-    /* Reject hijacking built-in PV_RPC_MOD_HOST_SERVICES */
-    reg.len = 0U;
-    tw_u32(&reg, PV_RPC_MOD_HOST_SERVICES);
-    tw_str(&reg, "hijack");
-    sidecar_send_frame(&client, PV_SIDECAR_FRAME_REGISTER_MOD, 2U, reg.buf, reg.len);
-    assert(sidecar_read_exact(&client, fhdr, sizeof(fhdr), e.rpc_host));
-    assert(sidecar_read_exact(&client, fbody, t_get_le32(fhdr + 12U), e.rpc_host));
-    assert(t_get_le32(fbody + 0U) == PV_RPC_ERR_EXISTS);
-
-    /* 1. Guest -> External Sidecar RPC call */
-    TWire req = { .len = 0U };
-    tw_u32(&req, 0x12345U);
-    guest_push_call(&e, &L, 0U, 501U, UINT32_C(0x50561234), 7U, req.buf, req.len);
-
-    assert(sidecar_read_exact(&client, fhdr, sizeof(fhdr), e.rpc_host));
-    assert(t_get_le32(fhdr + 4U) == PV_SIDECAR_FRAME_RPC_CALL);
-    assert(t_get_le32(fhdr + 8U) == 501U);
-    uint32_t clen = t_get_le32(fhdr + 12U);
-    assert(clen == 16U && sidecar_read_exact(&client, fbody, clen, e.rpc_host));
-    assert(t_get_le32(fbody + 0U) == UINT32_C(0x50561234));
-    assert(t_get_le32(fbody + 4U) == 7U);
-    assert(t_get_le32(fbody + 12U) == 0x12345U);
-
-    /* Sidecar replies with 0x54321 */
-    uint8_t srep[16];
-    t_put_le32(srep + 0U, UINT32_C(0x50561234));
-    t_put_le32(srep + 4U, 7U);
-    t_put_le32(srep + 8U, PV_RPC_OK);
-    t_put_le32(srep + 12U, 0x54321U);
-    sidecar_send_frame(&client, PV_SIDECAR_FRAME_RPC_REPLY, 501U, srep, sizeof(srep));
-
-    uint32_t cid = 0U, st = 99U, plen = 0U;
-    uint8_t grep[64];
-    for (int iter = 0; iter < 200; iter++) {
-        (void)pv_rpc_host_poll(e.rpc_host);
-        if (guest_pop_reply(&e, &L, &cid, &st, grep, &plen)) {
-            break;
-        }
-        emu_sleep_us(1000U);
-    }
-    assert(cid == 501U && st == PV_RPC_OK && plen == 4U && t_get_le32(grep) == 0x54321U);
-
-    /* 2. External Sidecar -> Guest RPC call */
-    uint8_t h2g_req[16];
-    t_put_le32(h2g_req + 0U, PV_RPC_MOD_GUEST_CONTROL);
-    t_put_le32(h2g_req + 4U, PV_GPROC_EVAL_STRING);
-    t_put_le32(h2g_req + 8U, 0U);
-    t_put_le32(h2g_req + 12U, 0xAABBCCU);
-    sidecar_send_frame(&client, PV_SIDECAR_FRAME_RPC_CALL, 777U, h2g_req, sizeof(h2g_req));
-
-    uint32_t hbuf = 0U;
-    bool got_h2g = false;
-    for (int iter = 0; iter < 200; iter++) {
-        (void)pv_rpc_host_poll(e.rpc_host);
-        uint32_t hput  = guest_r32(&e, L.h2g_call_q + PV_RPC_RING_PUT_INDEX);
-        uint32_t htake = guest_r32(&e, L.h2g_call_q + PV_RPC_RING_TAKE_INDEX);
-        if (hput != htake) {
-            uint32_t hcap = guest_r32(&e, L.h2g_call_q + PV_RPC_RING_CAPACITY);
-            hbuf = guest_r32(&e, L.h2g_call_q + PV_RPC_RING_SLOTS + htake);
-            guest_w32(&e, L.h2g_call_q + PV_RPC_RING_TAKE_INDEX, (htake + 1U) % hcap);
-            got_h2g = true;
-            break;
-        }
-        emu_sleep_us(1000U);
-    }
-    assert(got_h2g);
-
-    uint32_t hpaddr = L.pool_base + hbuf * L.buf_words;
-    assert(guest_r32(&e, hpaddr + PV_RPC_PKT_MODULE_ID) == PV_RPC_MOD_GUEST_CONTROL);
-    assert(guest_r32(&e, hpaddr + PV_RPC_PKT_PROC_ID) == PV_GPROC_EVAL_STRING);
-    uint8_t gans[4];
-    t_put_le32(gans, 0xCAFEBABEU);
-    guest_w32(&e, hpaddr + PV_RPC_PKT_MSG_TYPE,      PV_RPC_MSG_REPLY);
-    guest_w32(&e, hpaddr + PV_RPC_PKT_STATUS,        PV_RPC_OK);
-    guest_w32(&e, hpaddr + PV_RPC_PKT_PAYLOAD_BYTES, 4U);
-    guest_write_bytes(&e, hpaddr + PV_RPC_PKT_PAYLOAD_WORDS, gans, 4U);
-
-    uint32_t rcap = guest_r32(&e, L.g2h_reply_q + PV_RPC_RING_CAPACITY);
-    uint32_t rput = guest_r32(&e, L.g2h_reply_q + PV_RPC_RING_PUT_INDEX);
-    guest_w32(&e, L.g2h_reply_q + PV_RPC_RING_SLOTS + rput, hbuf);
-    guest_w32(&e, L.g2h_reply_q + PV_RPC_RING_PUT_INDEX, (rput + 1U) % rcap);
-    direct_write32(e.mem, VME_IVPV_DEFAULT_BASE + PV_REG_RPC_DOORBELL,
-                   VME_SHUFFLE_NONE, PV_RPC_DB_G2H_TX);
-
-    assert(sidecar_read_exact(&client, fhdr, sizeof(fhdr), e.rpc_host));
-    assert(t_get_le32(fhdr + 4U) == PV_SIDECAR_FRAME_RPC_REPLY);
-    assert(t_get_le32(fhdr + 8U) == 777U);
-    assert(sidecar_read_exact(&client, fbody, t_get_le32(fhdr + 12U), e.rpc_host));
-    assert(t_get_le32(fbody + 8U) == PV_RPC_OK && t_get_le32(fbody + 12U) == 0xCAFEBABEU);
-
-    /* 3. Clean disconnect safety: guest sends call, sidecar drops -> MODULE_UNAVAILABLE */
-    guest_push_call(&e, &L, 1U, 502U, UINT32_C(0x50561234), 9U, req.buf, req.len);
-    emu_ipc_endpoint_close(&client);
-
-    cid = 0U; st = 99U; plen = 99U;
-    for (int iter = 0; iter < 200; iter++) {
-        (void)pv_rpc_host_poll(e.rpc_host);
-        if (guest_pop_reply(&e, &L, &cid, &st, grep, &plen)) {
-            break;
-        }
-        emu_sleep_us(1000U);
-    }
-    assert(cid == 502U && st == PV_RPC_ERR_MODULE_UNAVAILABLE && plen == 0U);
-
-    teardown_env(&e);
-
-#if !defined(_WIN32)
-    /* 4. POSIX AF_UNIX local sidecar socket round-trip */
-    {
-        char tmp_dir[256];
-        assert(emu_temp_dir(tmp_dir, sizeof(tmp_dir)));
-        char sock_path[320];
-        snprintf(sock_path, sizeof(sock_path), "%s/ivpv_sidecar_%u.sock", tmp_dir, emu_pid());
-        (void)emu_unlink_file(sock_path);
-
-        TestPvEnv eu;
-        setup_env(&eu, NULL, sock_path, false);
-        TChanLayout Lu;
-        init_guest_channel(&eu, &Lu, false, 8U);
-
-        EmuEndpoint ucl;
-        emu_ipc_endpoint_init(&ucl);
-        char uerr[256] = "";
-        assert(emu_ipc_local_connect(sock_path, &ucl, uerr, sizeof(uerr)));
-
-        TWire ureg = { .len = 0U };
-        tw_u32(&ureg, UINT32_C(0x50562345));
-        tw_str(&ureg, "unix-ext");
-        sidecar_send_frame(&ucl, PV_SIDECAR_FRAME_REGISTER_MOD, 10U, ureg.buf, ureg.len);
-
-        uint8_t uhdr[PV_SIDECAR_HEADER_BYTES];
-        uint8_t ubody[64];
-        assert(sidecar_read_exact(&ucl, uhdr, sizeof(uhdr), eu.rpc_host));
-        assert(t_get_le32(uhdr + 4U) == PV_SIDECAR_FRAME_CTRL_ACK);
-        assert(sidecar_read_exact(&ucl, ubody, t_get_le32(uhdr + 12U), eu.rpc_host));
-        assert(t_get_le32(ubody + 0U) == PV_RPC_OK);
-
-        emu_ipc_endpoint_close(&ucl);
-        teardown_env(&eu);
-        (void)emu_unlink_file(sock_path);
-    }
-#endif
-
-    printf("PASS: test_sidecar_proxy_two_way_and_disconnect\n");
 }
 
 /* ========================================================================== *
@@ -1631,7 +1414,6 @@ int main(void) {
     test_ivpv_multihead_mouse_and_irq_iack();
     test_ivpv_rpc_ring_clipboard_and_vma_mode();
     test_host_fs_dma_and_sandbox();
-    test_sidecar_proxy_two_way_and_disconnect();
     test_ivfb_8bpp_32bpp_cursor_and_snapshot();
     test_top_of_vme_coexistence_with_framethrower_ccu();
     test_option_a_ivfb_nosync_vram_and_bswap32();

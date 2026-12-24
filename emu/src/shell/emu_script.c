@@ -5,6 +5,7 @@
  */
 
 #include "emu_script_internal.h"
+#include "emu_prelude.inc"
 
 /* ========================================================================== *
  * Internal Helpers: Locking, Host Access, Path & String Utilities            *
@@ -276,7 +277,6 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     cfg->vme_ivfb = false;
     cfg->ivfb_heads = 1U;
     cfg->pv_host_dir[0] = '\0';
-    cfg->pv_rpc_socket[0] = '\0';
 }
 
 static bool parse_color_spec_str(const char *s, bool *out_uni, bool *out_ft,
@@ -994,14 +994,6 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             } else {
                 return s7_wrong_type_arg_error(sc, "define-machine :pv-host-dir", 0, v, "string or #f");
             }
-        } else if (kw_eq(sc, k, "pv-rpc-socket")) {
-            if (s7_is_string(v)) {
-                safe_copy(tmp.pv_rpc_socket, sizeof(tmp.pv_rpc_socket), s7_string(v));
-            } else if (!s7_boolean(sc, v)) {
-                tmp.pv_rpc_socket[0] = '\0';
-            } else {
-                return s7_wrong_type_arg_error(sc, "define-machine :pv-rpc-socket", 0, v, "string or #f");
-            }
         } else if (kw_eq(sc, k, "audio")) {
             tmp.audio_enabled = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "audio-volume")) {
@@ -1237,175 +1229,279 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
 }
 
 /* ========================================================================== *
- * Non-Destructive Byte-Span Splice for GUI Save Config                       *
+ * Canonical (define-machine ...) Formatter & s7-Backed Config Splice         *
  * ========================================================================== */
 
-static void append_escaped_scm_str(FILE *fp, const char *s) {
-    fputc('"', fp);
+typedef struct EmuStrBuf {
+    char  *data;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} EmuStrBuf;
+
+static void esb_free(EmuStrBuf *sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len = 0U;
+    sb->cap = 0U;
+}
+
+static bool esb_reserve(EmuStrBuf *sb, size_t extra) {
+    if (sb->oom) {
+        return false;
+    }
+    size_t need = sb->len + extra + 1U;
+    if (need <= sb->cap) {
+        return true;
+    }
+    size_t ncap = sb->cap ? sb->cap : 2048U;
+    while (ncap < need) {
+        if (ncap > (SIZE_MAX / 2U)) {
+            sb->oom = true;
+            return false;
+        }
+        ncap *= 2U;
+    }
+    char *p = (char *)realloc(sb->data, ncap);
+    if (!p) {
+        sb->oom = true;
+        return false;
+    }
+    sb->data = p;
+    sb->cap = ncap;
+    return true;
+}
+
+static void esb_putc(EmuStrBuf *sb, char ch) {
+    if (!esb_reserve(sb, 1U)) {
+        return;
+    }
+    sb->data[sb->len++] = ch;
+    sb->data[sb->len] = '\0';
+}
+
+static void esb_puts(EmuStrBuf *sb, const char *s) {
+    if (!s) {
+        return;
+    }
+    size_t n = strlen(s);
+    if (n == 0U || !esb_reserve(sb, n)) {
+        return;
+    }
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void esb_printf(EmuStrBuf *sb, const char *fmt, ...) {
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    if ((size_t)n < sizeof(tmp)) {
+        if (esb_reserve(sb, (size_t)n)) {
+            memcpy(sb->data + sb->len, tmp, (size_t)n);
+            sb->len += (size_t)n;
+            sb->data[sb->len] = '\0';
+        }
+    } else {
+        char *big = (char *)malloc((size_t)n + 1U);
+        if (!big) {
+            sb->oom = true;
+            return;
+        }
+        va_start(ap, fmt);
+        (void)vsnprintf(big, (size_t)n + 1U, fmt, ap);
+        va_end(ap);
+        esb_puts(sb, big);
+        free(big);
+    }
+}
+
+static const char *path_basename_only(const char *p) {
+    if (!p) {
+        return "";
+    }
+    const char *s1 = strrchr(p, '/');
+    const char *s2 = strrchr(p, '\\');
+    const char *sep = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+    return sep ? (sep + 1) : p;
+}
+
+static void esb_append_escaped_str(EmuStrBuf *sb, const char *s) {
+    esb_putc(sb, '"');
     if (s) {
         for (const char *p = s; *p != '\0'; p++) {
             unsigned char ch = (unsigned char)*p;
             if (ch == '\\' || ch == '"') {
-                fputc('\\', fp);
-                fputc((int)ch, fp);
+                esb_putc(sb, '\\');
+                esb_putc(sb, (char)ch);
             } else if (ch == '\n') {
-                fputs("\\n", fp);
+                esb_puts(sb, "\\n");
             } else if (ch == '\r') {
-                fputs("\\r", fp);
+                esb_puts(sb, "\\r");
             } else if (ch == '\t') {
-                fputs("\\t", fp);
+                esb_puts(sb, "\\t");
             } else {
-                fputc((int)ch, fp);
+                esb_putc(sb, (char)ch);
             }
         }
     }
-    fputc('"', fp);
+    esb_putc(sb, '"');
 }
 
-static void write_opt_scm_str(FILE *fp, const char *s) {
+static void esb_append_opt_path(EmuStrBuf *sb, const char *s, bool redact_paths) {
     if (!s || s[0] == '\0') {
-        fputs("#f", fp);
+        esb_puts(sb, "#f");
     } else {
-        append_escaped_scm_str(fp, s);
+        esb_append_escaped_str(sb, redact_paths ? path_basename_only(s) : s);
     }
 }
 
-static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
+static void format_define_machine_sexpr(EmuStrBuf *sb, const EmuMachineConfig *cfg,
+                                        bool redact_paths) {
     const IvoryKeymapInfo *kinfo = ivory_keymap_info((IvoryKeymapId)cfg->keymap_id);
     const char *km_name = kinfo ? kinfo->cli_name : "xl1200";
     bool clock_rt = (cfg->clock_pref == EMU_CLOCK_DETERMINISTIC) ? false : cfg->realtime_clock;
 
-    fputs("(define-machine\n", fp);
-    fputs("  :name         ", fp);
-    append_escaped_scm_str(fp, cfg->name);
-    fputc('\n', fp);
+    esb_puts(sb, "(define-machine\n");
+    esb_puts(sb, "  :name         ");
+    esb_append_escaped_str(sb, cfg->name);
+    esb_putc(sb, '\n');
 
-    fprintf(fp, "  :serial       %u\n", cfg->identity.main_serial);
-    fprintf(fp, "  :mfg-days     %u\n", (unsigned)cfg->identity.main_mfg_days);
-    fprintf(fp, "  :io-serial    %u\n", cfg->identity.io0_serial);
-    fprintf(fp, "  :io-part      %u\n", cfg->identity.io0_part_number);
-    fprintf(fp, "  :io-rev       '(%u %u %u)\n",
-            (unsigned)cfg->identity.io0_mfg_rev,
-            (unsigned)cfg->identity.io0_func_rev,
-            (unsigned)cfg->identity.io0_minor_rev);
+    esb_printf(sb, "  :serial       %u\n", cfg->identity.main_serial);
+    esb_printf(sb, "  :mfg-days     %u\n", (unsigned)cfg->identity.main_mfg_days);
+    esb_printf(sb, "  :io-serial    %u\n", cfg->identity.io0_serial);
+    esb_printf(sb, "  :io-part      %u\n", cfg->identity.io0_part_number);
+    esb_printf(sb, "  :io-rev       '(%u %u %u)\n",
+               (unsigned)cfg->identity.io0_mfg_rev,
+               (unsigned)cfg->identity.io0_func_rev,
+               (unsigned)cfg->identity.io0_minor_rev);
     if (cfg->identity.eco_reg != 0U) {
-        fprintf(fp, "  :eco          #x%08X\n", cfg->identity.eco_reg);
+        esb_printf(sb, "  :eco          #x%08X\n", cfg->identity.eco_reg);
     }
-    fprintf(fp, "  :monitor      %s\n", (cfg->identity.monitor_type == 1U) ? ":sony" : ":philips");
-    fprintf(fp, "  :mac          \"%02x:%02x:%02x:%02x:%02x:%02x\"\n",
-            (unsigned)cfg->identity.mac_addr[0], (unsigned)cfg->identity.mac_addr[1],
-            (unsigned)cfg->identity.mac_addr[2], (unsigned)cfg->identity.mac_addr[3],
-            (unsigned)cfg->identity.mac_addr[4], (unsigned)cfg->identity.mac_addr[5]);
-    fputs("  :nvram        ", fp);
-    write_opt_scm_str(fp, cfg->nvram_path);
-    fputc('\n', fp);
-    fprintf(fp, "  :rtc-offset   %" PRId64 "\n", cfg->identity.rtc_offset_sec);
-    fprintf(fp, "  :ram-mw       %u\n", cfg->ram_mw ? cfg->ram_mw : 8U);
-    fputs("  :rom          ", fp);
+    esb_printf(sb, "  :monitor      %s\n", (cfg->identity.monitor_type == 1U) ? ":sony" : ":philips");
+    esb_printf(sb, "  :mac          \"%02x:%02x:%02x:%02x:%02x:%02x\"\n",
+               (unsigned)cfg->identity.mac_addr[0], (unsigned)cfg->identity.mac_addr[1],
+               (unsigned)cfg->identity.mac_addr[2], (unsigned)cfg->identity.mac_addr[3],
+               (unsigned)cfg->identity.mac_addr[4], (unsigned)cfg->identity.mac_addr[5]);
+    esb_puts(sb, "  :nvram        ");
+    esb_append_opt_path(sb, cfg->nvram_path, redact_paths);
+    esb_putc(sb, '\n');
+    esb_printf(sb, "  :rtc-offset   %" PRId64 "\n", cfg->identity.rtc_offset_sec);
+    esb_printf(sb, "  :ram-mw       %u\n", cfg->ram_mw ? cfg->ram_mw : 8U);
+    esb_puts(sb, "  :rom          ");
     if (cfg->rom_path[0] != '\0' && cfg->rom_hi_path[0] != '\0') {
-        fputs("'(", fp);
-        append_escaped_scm_str(fp, cfg->rom_path);
-        fputc(' ', fp);
-        append_escaped_scm_str(fp, cfg->rom_hi_path);
-        fputc(')', fp);
+        esb_puts(sb, "'(");
+        esb_append_escaped_str(sb, redact_paths ? path_basename_only(cfg->rom_path) : cfg->rom_path);
+        esb_putc(sb, ' ');
+        esb_append_escaped_str(sb, redact_paths ? path_basename_only(cfg->rom_hi_path) : cfg->rom_hi_path);
+        esb_putc(sb, ')');
     } else {
-        write_opt_scm_str(fp, cfg->rom_path);
+        esb_append_opt_path(sb, cfg->rom_path, redact_paths);
     }
-    fputc('\n', fp);
-    fputs("  :kernel       ", fp);
-    write_opt_scm_str(fp, cfg->kernel_path);
-    fputc('\n', fp);
-    fputs("  :snapshot     ", fp);
-    write_opt_scm_str(fp, cfg->snapshot_path);
-    fputc('\n', fp);
-    fprintf(fp, "  :clock        %s\n", clock_rt ? ":realtime" : ":deterministic");
-    fprintf(fp, "  :idle-yield   %s\n", cfg->idle_yield ? "#t" : "#f");
+    esb_putc(sb, '\n');
+    esb_puts(sb, "  :kernel       ");
+    esb_append_opt_path(sb, cfg->kernel_path, redact_paths);
+    esb_putc(sb, '\n');
+    esb_puts(sb, "  :snapshot     ");
+    esb_append_opt_path(sb, cfg->snapshot_path, redact_paths);
+    esb_putc(sb, '\n');
+    esb_printf(sb, "  :clock        %s\n", clock_rt ? ":realtime" : ":deterministic");
+    esb_printf(sb, "  :idle-yield   %s\n", cfg->idle_yield ? "#t" : "#f");
     if (cfg->autostart) {
-        fputs("  :autostart    #t\n", fp);
+        esb_puts(sb, "  :autostart    #t\n");
     }
     if (cfg->vme_framethrower) {
         uint32_t fbase = (cfg->framethrower_base_addr != UINT32_C(0xFFFFFFFF))
                              ? cfg->framethrower_base_addr
                              : (cfg->vme_univision ? UINT32_C(0xFFFFFFFF) : cfg->color_base_addr);
         if (fbase != UINT32_C(0xFFFFFFFF)) {
-            fprintf(fp, "  :color        '(:framethrower #x%08X)\n", fbase);
+            esb_printf(sb, "  :color        '(:framethrower #x%08X)\n", fbase);
         } else {
-            fputs("  :color        :framethrower\n", fp);
+            esb_puts(sb, "  :color        :framethrower\n");
         }
     } else if (cfg->vme_univision) {
         uint32_t ubase = (cfg->univision_base_addr != UINT32_C(0xFFFFFFFF))
                              ? cfg->univision_base_addr
                              : cfg->color_base_addr;
         if (ubase != UINT32_C(0xFFFFFFFF)) {
-            fprintf(fp, "  :color        '(:univision #x%08X)\n", ubase);
+            esb_printf(sb, "  :color        '(:univision #x%08X)\n", ubase);
         } else {
-            fputs("  :color        :univision\n", fp);
+            esb_puts(sb, "  :color        :univision\n");
         }
     } else {
-        fputs("  :color        :none\n", fp);
+        esb_puts(sb, "  :color        :none\n");
     }
     if (cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_1 ||
         cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
-        fprintf(fp, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
+        esb_printf(sb, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
     }
     if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
-        fputs("  :framethrower-mode :lle\n", fp);
+        esb_puts(sb, "  :framethrower-mode :lle\n");
     }
     if (cfg->framethrower_strict) {
-        fputs("  :framethrower-strict #t\n", fp);
+        esb_puts(sb, "  :framethrower-strict #t\n");
     }
     if (cfg->framethrower_fpu) {
-        fputs("  :framethrower-fpu #t\n", fp);
+        esb_puts(sb, "  :framethrower-fpu #t\n");
     }
     if (cfg->framethrower_avp_mask != 0U) {
-        fprintf(fp, "  :framethrower-avp \"%s\"\n", ft_avp_mask_name(cfg->framethrower_avp_mask));
+        esb_printf(sb, "  :framethrower-avp \"%s\"\n", ft_avp_mask_name(cfg->framethrower_avp_mask));
     }
     if (cfg->framethrower_video_in[0] != '\0') {
-        fprintf(fp, "  :framethrower-video-in \"%s\"\n", cfg->framethrower_video_in);
+        esb_puts(sb, "  :framethrower-video-in ");
+        esb_append_escaped_str(sb, redact_paths && strchr(cfg->framethrower_video_in, ':') == NULL
+                                       ? path_basename_only(cfg->framethrower_video_in)
+                                       : cfg->framethrower_video_in);
+        esb_putc(sb, '\n');
     }
     if (cfg->framethrower_video_out[0] != '\0') {
-        fprintf(fp, "  :framethrower-video-out \"%s\"\n", cfg->framethrower_video_out);
+        esb_puts(sb, "  :framethrower-video-out ");
+        esb_append_escaped_str(sb, redact_paths && strchr(cfg->framethrower_video_out, ':') == NULL
+                                       ? path_basename_only(cfg->framethrower_video_out)
+                                       : cfg->framethrower_video_out);
+        esb_putc(sb, '\n');
     }
     if (cfg->color_primary) {
-        fputs("  :color-primary #t\n", fp);
+        esb_puts(sb, "  :color-primary #t\n");
     }
     if (cfg->color_headless) {
-        fputs("  :color-headless #t\n", fp);
+        esb_puts(sb, "  :color-headless #t\n");
     }
-    fprintf(fp, "  :vme-univision %s\n", cfg->vme_univision ? "#t" : "#f");
+    esb_printf(sb, "  :vme-univision %s\n", cfg->vme_univision ? "#t" : "#f");
     if (cfg->vme_univision ||
         (cfg->univision_width != 0U && cfg->univision_width != UNIVISION_DEFAULT_WIDTH) ||
         (cfg->univision_height != 0U && cfg->univision_height != UNIVISION_DEFAULT_HEIGHT)) {
         uint32_t uw = cfg->univision_width ? cfg->univision_width : UNIVISION_DEFAULT_WIDTH;
         uint32_t uh = cfg->univision_height ? cfg->univision_height : UNIVISION_DEFAULT_HEIGHT;
-        fprintf(fp, "  :univision-size '(%u %u)\n", (unsigned)uw, (unsigned)uh);
+        esb_printf(sb, "  :univision-size '(%u %u)\n", (unsigned)uw, (unsigned)uh);
     }
-    fprintf(fp, "  :vme-ivpv     %s\n", cfg->vme_ivpv ? "#t" : "#f");
+    esb_printf(sb, "  :vme-ivpv     %s\n", cfg->vme_ivpv ? "#t" : "#f");
     if (cfg->vme_ivfb || cfg->ivfb_heads > 1U) {
-        fprintf(fp, "  :vme-ivfb     %s\n", cfg->vme_ivfb ? "#t" : "#f");
+        esb_printf(sb, "  :vme-ivfb     %s\n", cfg->vme_ivfb ? "#t" : "#f");
         if (cfg->ivfb_heads >= 1U && cfg->ivfb_heads <= 4U && cfg->ivfb_heads != 1U) {
-            fprintf(fp, "  :ivfb-heads   %u\n", (unsigned)cfg->ivfb_heads);
+            esb_printf(sb, "  :ivfb-heads   %u\n", (unsigned)cfg->ivfb_heads);
         }
     }
     if (cfg->pv_host_dir[0] != '\0') {
-        fputs("  :pv-host-dir  ", fp);
-        append_escaped_scm_str(fp, cfg->pv_host_dir);
-        fputc('\n', fp);
+        esb_puts(sb, "  :pv-host-dir  ");
+        esb_append_opt_path(sb, cfg->pv_host_dir, redact_paths);
+        esb_putc(sb, '\n');
     }
-    if (cfg->pv_rpc_socket[0] != '\0') {
-        fputs("  :pv-rpc-socket ", fp);
-        append_escaped_scm_str(fp, cfg->pv_rpc_socket);
-        fputc('\n', fp);
-    }
-    fprintf(fp, "  :audio        %s\n", cfg->audio_enabled ? "#t" : "#f");
-    fprintf(fp, "  :audio-volume %u\n",
-            (unsigned)(cfg->audio_volume <= 100U ? cfg->audio_volume
-                                                 : XL1200_AUDIO_DEFAULT_VOLUME));
-    fprintf(fp, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
-    fprintf(fp, "  :keymap       :%s\n", km_name);
-    fprintf(fp, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
+    esb_printf(sb, "  :audio        %s\n", cfg->audio_enabled ? "#t" : "#f");
+    esb_printf(sb, "  :audio-volume %u\n",
+               (unsigned)(cfg->audio_volume <= 100U ? cfg->audio_volume
+                                                    : XL1200_AUDIO_DEFAULT_VOLUME));
+    esb_printf(sb, "  :overscan     %s\n", cfg->overscan_trim ? ":trim" : ":full");
+    esb_printf(sb, "  :keymap       :%s\n", km_name);
+    esb_printf(sb, "  :mouse-mode   %s\n", cfg->mouse_capture ? ":capture" : ":relative");
 
-    fputs("  :scsi         '(", fp);
+    esb_puts(sb, "  :scsi         '(");
     bool first_scsi = true;
     for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
         const EmuMachineScsiCfg *sc = &cfg->scsi[i];
@@ -1413,79 +1509,79 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
             continue;
         }
         if (!first_scsi) {
-            fputs("\n                  ", fp);
+            esb_puts(sb, "\n                  ");
         }
         first_scsi = false;
         const char *kstr = (sc->kind == SCSI_DEV_CDROM) ? ":cdrom"
                            : (sc->kind == SCSI_DEV_TAPE) ? ":tape"
                                                          : ":disk";
-        fprintf(fp, "(%u %s ", i, kstr);
-        append_escaped_scm_str(fp, sc->path);
+        esb_printf(sb, "(%u %s ", i, kstr);
+        esb_append_opt_path(sb, sc->path, redact_paths);
         if (sc->kind == SCSI_DEV_DISK) {
             if (sc->overlay_enabled) {
-                fputs(" :mode :overlay", fp);
+                esb_puts(sb, " :mode :overlay");
                 if (sc->overlay_path[0] != '\0') {
-                    fputs(" :overlay ", fp);
-                    append_escaped_scm_str(fp, sc->overlay_path);
+                    esb_puts(sb, " :overlay ");
+                    esb_append_opt_path(sb, sc->overlay_path, redact_paths);
                 }
             } else {
-                fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+                esb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
             }
         } else if (sc->kind == SCSI_DEV_TAPE) {
-            fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+            esb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
         }
-        fputc(')', fp);
+        esb_putc(sb, ')');
     }
-    fputs(")\n", fp);
+    esb_puts(sb, ")\n");
 
-    fputs("  :net          '(:mode ", fp);
+    esb_puts(sb, "  :net          '(:mode ");
     if (cfg->net_mode == ETH_BACKEND_USER) {
-        fputs(":user :cidr ", fp);
-        append_escaped_scm_str(fp, cfg->net_cidr[0] ? cfg->net_cidr : "10.0.2.0/24");
+        esb_puts(sb, ":user :cidr ");
+        esb_append_escaped_str(sb, cfg->net_cidr[0] ? cfg->net_cidr : "10.0.2.0/24");
         if (cfg->net_chaos_addr[0] != '\0') {
-            fputs(" :chaos ", fp);
-            append_escaped_scm_str(fp, cfg->net_chaos_addr);
+            esb_puts(sb, " :chaos ");
+            esb_append_escaped_str(sb, cfg->net_chaos_addr);
         }
         if (cfg->num_hostfwds > 0U) {
-            fputs(" :hostfwd (", fp);
+            esb_puts(sb, " :hostfwd (");
             for (size_t i = 0U; i < cfg->num_hostfwds; i++) {
                 if (i > 0U) {
-                    fputc(' ', fp);
+                    esb_putc(sb, ' ');
                 }
-                append_escaped_scm_str(fp, cfg->hostfwds[i]);
+                esb_append_escaped_str(sb, cfg->hostfwds[i]);
             }
-            fputc(')', fp);
+            esb_putc(sb, ')');
         }
     } else if (cfg->net_mode == ETH_BACKEND_CHAOS) {
-        fputs(":chaos :chaos ", fp);
-        append_escaped_scm_str(fp, cfg->net_chaos_addr[0] ? cfg->net_chaos_addr : "127.0.0.1:42042");
+        esb_puts(sb, ":chaos :chaos ");
+        esb_append_escaped_str(sb, cfg->net_chaos_addr[0] ? cfg->net_chaos_addr : "127.0.0.1:42042");
     } else if (cfg->net_mode == ETH_BACKEND_PCAP) {
-        fputs(":pcap :ifname ", fp);
-        append_escaped_scm_str(fp, cfg->net_ifname);
+        esb_puts(sb, ":pcap :ifname ");
+        esb_append_escaped_str(sb, cfg->net_ifname);
     } else if (cfg->net_mode == ETH_BACKEND_TAP) {
-        fputs(":tap :ifname ", fp);
-        append_escaped_scm_str(fp, cfg->net_ifname);
+        esb_puts(sb, ":tap :ifname ");
+        esb_append_escaped_str(sb, cfg->net_ifname);
     } else if (cfg->net_mode == ETH_BACKEND_PACKET) {
-        fputs(":veth :ifname ", fp);
-        append_escaped_scm_str(fp, cfg->net_ifname);
+        esb_puts(sb, ":veth :ifname ");
+        esb_append_escaped_str(sb, cfg->net_ifname);
     } else {
-        fputs(":none", fp);
+        esb_puts(sb, ":none");
     }
-    fputs(")\n", fp);
+    esb_puts(sb, ")\n");
 
-    fputs("  :serial-a     ", fp);
-    append_escaped_scm_str(fp, cfg->serial_a[0] ? cfg->serial_a : "none");
-    fputc('\n', fp);
-    fputs("  :serial-b     ", fp);
-    append_escaped_scm_str(fp, cfg->serial_b[0] ? cfg->serial_b : "none");
-    fputc('\n', fp);
+    esb_puts(sb, "  :serial-a     ");
+    esb_append_escaped_str(sb, cfg->serial_a[0] ? cfg->serial_a : "none");
+    esb_putc(sb, '\n');
+    esb_puts(sb, "  :serial-b     ");
+    esb_append_escaped_str(sb, cfg->serial_b[0] ? cfg->serial_b : "none");
+    esb_putc(sb, '\n');
     if (cfg->serial_console[0] != '\0' && strcmp(cfg->serial_console, "none") != 0) {
-        fputs("  :serial-console ", fp);
-        append_escaped_scm_str(fp, cfg->serial_console);
-        fputc('\n', fp);
+        esb_puts(sb, "  :serial-console ");
+        esb_append_escaped_str(sb, cfg->serial_console);
+        esb_putc(sb, '\n');
     }
     if (cfg->io_boards > 1U && cfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS) {
-        fprintf(fp, "  :io-boards    %u\n", (unsigned)cfg->io_boards);
+        esb_printf(sb, "  :io-boards    %u\n", (unsigned)cfg->io_boards);
     }
     {
         bool any_esdi = false;
@@ -1497,7 +1593,7 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
             }
         }
         if (any_esdi) {
-            fputs("  :esdi-disks   '(", fp);
+            esb_puts(sb, "  :esdi-disks   '(");
             bool first_esdi = true;
             for (uint32_t slot = 0U; slot < 2U; slot++) {
                 const EmuMachineScsiCfg *arr = (slot == 0U) ? cfg->esdi : cfg->io1_esdi;
@@ -1507,27 +1603,27 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
                         continue;
                     }
                     if (!first_esdi) {
-                        fputs("\n                    ", fp);
+                        esb_puts(sb, "\n                    ");
                     }
                     first_esdi = false;
-                    fprintf(fp, "(%u ", i + 1U);
-                    append_escaped_scm_str(fp, ec->path);
+                    esb_printf(sb, "(%u ", i + 1U);
+                    esb_append_opt_path(sb, ec->path, redact_paths);
                     if (ec->overlay_enabled) {
-                        fputs(" :mode :overlay", fp);
+                        esb_puts(sb, " :mode :overlay");
                         if (ec->overlay_path[0] != '\0') {
-                            fputs(" :overlay ", fp);
-                            append_escaped_scm_str(fp, ec->overlay_path);
+                            esb_puts(sb, " :overlay ");
+                            esb_append_opt_path(sb, ec->overlay_path, redact_paths);
                         }
                     } else {
-                        fprintf(fp, " :mode %s", ec->read_only ? ":ro" : ":rw");
+                        esb_printf(sb, " :mode %s", ec->read_only ? ":ro" : ":rw");
                     }
                     if (slot == 1U) {
-                        fputs(" :slot 1", fp);
+                        esb_puts(sb, " :slot 1");
                     }
-                    fputc(')', fp);
+                    esb_putc(sb, ')');
                 }
             }
-            fputs(")\n", fp);
+            esb_puts(sb, ")\n");
         }
     }
     {
@@ -1539,7 +1635,7 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
             }
         }
         if (any_io1_scsi) {
-            fputs("  :io1-scsi     '(", fp);
+            esb_puts(sb, "  :io1-scsi     '(");
             bool first_io1 = true;
             for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
                 const EmuMachineScsiCfg *sc = &cfg->io1_scsi[i];
@@ -1547,182 +1643,56 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
                     continue;
                 }
                 if (!first_io1) {
-                    fputs("\n                    ", fp);
+                    esb_puts(sb, "\n                    ");
                 }
                 first_io1 = false;
                 const char *kstr = (sc->kind == SCSI_DEV_CDROM) ? ":cdrom"
                                  : (sc->kind == SCSI_DEV_TAPE)  ? ":tape"
                                                                 : ":disk";
-                fprintf(fp, "(%u %s ", (unsigned)i, kstr);
-                append_escaped_scm_str(fp, sc->path);
+                esb_printf(sb, "(%u %s ", (unsigned)i, kstr);
+                esb_append_opt_path(sb, sc->path, redact_paths);
                 if (sc->kind == SCSI_DEV_DISK) {
                     if (sc->overlay_enabled) {
-                        fputs(" :mode :overlay", fp);
+                        esb_puts(sb, " :mode :overlay");
                         if (sc->overlay_path[0] != '\0') {
-                            fputs(" :overlay ", fp);
-                            append_escaped_scm_str(fp, sc->overlay_path);
+                            esb_puts(sb, " :overlay ");
+                            esb_append_opt_path(sb, sc->overlay_path, redact_paths);
                         }
                     } else {
-                        fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+                        esb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
                     }
                 } else if (sc->kind == SCSI_DEV_TAPE) {
-                    fprintf(fp, " :mode %s", sc->read_only ? ":ro" : ":rw");
+                    esb_printf(sb, " :mode %s", sc->read_only ? ":ro" : ":rw");
                 }
-                fputc(')', fp);
+                esb_putc(sb, ')');
             }
-            fputs(")\n", fp);
+            esb_puts(sb, ")\n");
         }
     }
 
-    fprintf(fp, "  :debug-local  %s\n", cfg->debug_local ? "#t" : "#f");
-    fputs("  :debug-tcp    ", fp);
-    write_opt_scm_str(fp, cfg->debug_tcp);
-    fputc('\n', fp);
-    fprintf(fp, "  :ckpt         '(:interval %" PRIu64 " :max %u :ttl %" PRIu64 "))",
-            cfg->ckpt_interval, cfg->ckpt_max, cfg->ckpt_ttl);
+    esb_printf(sb, "  :debug-local  %s\n", cfg->debug_local ? "#t" : "#f");
+    esb_puts(sb, "  :debug-tcp    ");
+    esb_append_opt_path(sb, cfg->debug_tcp, false);
+    esb_putc(sb, '\n');
+    esb_printf(sb, "  :ckpt         '(:interval %" PRIu64 " :max %u :ttl %" PRIu64 "))",
+               cfg->ckpt_interval, cfg->ckpt_max, cfg->ckpt_ttl);
 }
 
-static size_t skip_ws_and_comments(const char *buf, size_t len, size_t pos) {
-    while (pos < len) {
-        unsigned char c = (unsigned char)buf[pos];
-        if (isspace(c)) {
-            pos++;
-            continue;
-        }
-        if (c == ';') {
-            pos++;
-            while (pos < len && buf[pos] != '\n') {
-                pos++;
-            }
-            continue;
-        }
-        if (c == '#' && pos + 1U < len && buf[pos + 1U] == '|') {
-            pos += 2U;
-            int depth = 1;
-            while (pos < len && depth > 0) {
-                if (buf[pos] == '#' && pos + 1U < len && buf[pos + 1U] == '|') {
-                    depth++;
-                    pos += 2U;
-                } else if (buf[pos] == '|' && pos + 1U < len && buf[pos + 1U] == '#') {
-                    depth--;
-                    pos += 2U;
-                } else {
-                    pos++;
-                }
-            }
-            continue;
-        }
-        break;
+bool emu_script_format_machine_config(const EmuMachineConfig *cfg,
+                                      bool redact_paths,
+                                      char *out_buf, size_t out_cap) {
+    if (!cfg || !out_buf || out_cap == 0U) {
+        return false;
     }
-    return pos;
-}
-
-static bool is_scm_delim(unsigned char c) {
-    return isspace(c) || c == '(' || c == ')' || c == '[' || c == ']' ||
-           c == '"' || c == ';' || c == '\'' || c == '`' || c == ',';
-}
-
-static bool find_top_level_define_machine_span(const char *buf, size_t len,
-                                               size_t *out_start, size_t *out_end) {
-    int paren_depth = 0;
-    bool in_string = false;
-    bool in_line_comment = false;
-    int block_comment_depth = 0;
-    bool tracking_target = false;
-    size_t target_start = 0U;
-
-    size_t i = 0U;
-    while (i < len) {
-        char c = buf[i];
-        if (in_line_comment) {
-            if (c == '\n') {
-                in_line_comment = false;
-            }
-            i++;
-            continue;
-        }
-        if (block_comment_depth > 0) {
-            if (c == '#' && i + 1U < len && buf[i + 1U] == '|') {
-                block_comment_depth++;
-                i += 2U;
-            } else if (c == '|' && i + 1U < len && buf[i + 1U] == '#') {
-                block_comment_depth--;
-                i += 2U;
-            } else {
-                i++;
-            }
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\' && i + 1U < len) {
-                i += 2U;
-            } else if (c == '"') {
-                in_string = false;
-                i++;
-            } else {
-                i++;
-            }
-            continue;
-        }
-
-        if (c == ';') {
-            in_line_comment = true;
-            i++;
-            continue;
-        }
-        if (c == '#' && i + 1U < len && buf[i + 1U] == '|') {
-            block_comment_depth = 1;
-            i += 2U;
-            continue;
-        }
-        if (c == '#' && i + 1U < len && buf[i + 1U] == '\\') {
-            i += 2U;
-            if (i < len) {
-                if (isalpha((unsigned char)buf[i])) {
-                    while (i < len && isalpha((unsigned char)buf[i])) {
-                        i++;
-                    }
-                } else {
-                    i++;
-                }
-            }
-            continue;
-        }
-        if (c == '"') {
-            in_string = true;
-            i++;
-            continue;
-        }
-        if (c == '(') {
-            if (!tracking_target && paren_depth == 0) {
-                size_t head = skip_ws_and_comments(buf, len, i + 1U);
-                static const char kw[] = "define-machine";
-                size_t kwlen = sizeof(kw) - 1U;
-                if (head + kwlen <= len && memcmp(buf + head, kw, kwlen) == 0 &&
-                    (head + kwlen == len || is_scm_delim((unsigned char)buf[head + kwlen]))) {
-                    tracking_target = true;
-                    target_start = i;
-                }
-            }
-            paren_depth++;
-            i++;
-            continue;
-        }
-        if (c == ')') {
-            if (paren_depth > 0) {
-                paren_depth--;
-                if (tracking_target && paren_depth == 0) {
-                    *out_start = target_start;
-                    *out_end = i + 1U;
-                    return true;
-                }
-            }
-            i++;
-            continue;
-        }
-        i++;
+    EmuStrBuf sb = {0};
+    format_define_machine_sexpr(&sb, cfg, redact_paths);
+    if (sb.oom || !sb.data || sb.len + 1U > out_cap) {
+        esb_free(&sb);
+        return false;
     }
-    return false;
+    memcpy(out_buf, sb.data, sb.len + 1U);
+    esb_free(&sb);
+    return true;
 }
 
 bool emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *path,
@@ -1764,44 +1734,56 @@ bool emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *pat
         fclose(in);
     }
 
+    EmuStrBuf form_sb = {0};
+    format_define_machine_sexpr(&form_sb, cfg, false);
+    if (form_sb.oom || !form_sb.data) {
+        esb_free(&form_sb);
+        free(orig);
+        set_err(err_buf, err_cap, "out of memory formatting config");
+        return false;
+    }
+
+    s7_scheme *sc = s7_init();
+    if (!sc) {
+        esb_free(&form_sb);
+        free(orig);
+        set_err(err_buf, err_cap, "s7_init() failed during config save");
+        return false;
+    }
+    (void)s7_load_c_string(sc, g_s7_prelude, (s7_int)strlen(g_s7_prelude));
+    s7_pointer fn = s7_name_to_value(sc, "emu/%splice-define-machine");
+    s7_pointer res = s7_call(sc, fn,
+                             s7_list(sc, 2,
+                                     s7_make_string(sc, orig ? orig : ""),
+                                     s7_make_string(sc, form_sb.data)));
+    free(orig);
+    esb_free(&form_sb);
+    if (!s7_is_string(res)) {
+        s7_free(sc);
+        set_err(err_buf, err_cap, "s7 splice-define-machine failed");
+        return false;
+    }
+
+    const char *out_text = s7_string(res);
+    size_t out_len = (size_t)s7_string_length(res);
+
     char tmp_path[528];
     int nw = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
     if (nw < 0 || (size_t)nw >= sizeof(tmp_path)) {
-        free(orig);
+        s7_free(sc);
         set_err(err_buf, err_cap, "config path too long");
         return false;
     }
 
     FILE *out = fopen(tmp_path, "wb");
     if (!out) {
-        free(orig);
+        s7_free(sc);
         set_err(err_buf, err_cap, "failed to open temporary config file for write");
         return false;
     }
-
-    size_t span_start = 0U;
-    size_t span_end = 0U;
-    if (orig && find_top_level_define_machine_span(orig, orig_len, &span_start, &span_end)) {
-        if (span_start > 0U) {
-            (void)fwrite(orig, 1U, span_start, out);
-        }
-        write_define_machine_sexpr(out, cfg);
-        if (span_end < orig_len) {
-            (void)fwrite(orig + span_end, 1U, orig_len - span_end, out);
-        }
-    } else if (orig && orig_len > 0U) {
-        write_define_machine_sexpr(out, cfg);
-        fputs("\n\n", out);
-        (void)fwrite(orig, 1U, orig_len, out);
-    } else {
-        fputs(";;; XL1200 machine configuration & workbench\n", out);
-        write_define_machine_sexpr(out, cfg);
-        fputc('\n', out);
-    }
-
-    free(orig);
-    bool io_ok = (ferror(out) == 0);
-    if (fflush(out) != 0) {
+    bool io_ok = (out_len == 0U || fwrite(out_text, 1U, out_len, out) == out_len);
+    s7_free(sc);
+    if (ferror(out) != 0 || fflush(out) != 0) {
         io_ok = false;
     }
     if (fclose(out) != 0) {
@@ -1822,399 +1804,385 @@ bool emu_script_save_machine_config(const EmuMachineConfig *cfg, const char *pat
 }
 
 /* ========================================================================== *
- * Pure-Scheme Prelude (call/cc *emu-tasks*, Macros, Waits, Hooks, Actions)   *
+ * Persistent User Preferences (prefs.scm) — Parsed via s7 Reader             *
  * ========================================================================== */
 
-static const char g_s7_prelude[] =
-    "(define *emu-tasks* '())\n"
-    "(define *emu-actions* '())\n"
-    "(define *emu-hooks* (make-hash-table 8))\n"
-    "(define *emu-next-task-id* 1)\n"
-    "(define *emu-yield-esc* #f)\n"
-    "\n"
-    "(define (emu/%format-catch args)\n"
-    "  (if (and (pair? args) (pair? (cdr args)) (pair? (cadr args))\n"
-    "           (string? (car (cadr args))))\n"
-    "      (catch #t\n"
-    "        (lambda () (apply format #f (cadr args)))\n"
-    "        (lambda _ (object->string args)))\n"
-    "      (object->string args)))\n"
-    "\n"
-    "(define (emu/%recompute-ceiling!)\n"
-    "  (let ((best #f))\n"
-    "    (for-each\n"
-    "      (lambda (task)\n"
-    "        (let ((c ((list-ref task 4))))\n"
-    "          (if (and (integer? c) (> c 0))\n"
-    "              (if (or (not best) (< c best))\n"
-    "                  (set! best c)))))\n"
-    "      *emu-tasks*)\n"
-    "    (emu/%set-ceiling! (if best best 0))))\n"
-    "\n"
-    "(define (emu/spawn label thunk)\n"
-    "  (let ((id *emu-next-task-id*))\n"
-    "    (set! *emu-next-task-id* (+ id 1))\n"
-    "    (set! *emu-tasks*\n"
-    "          (append *emu-tasks*\n"
-    "                  (list (list id label thunk (lambda () #t) (lambda () 0)))))\n"
-    "    (emu/%recompute-ceiling!)\n"
-    "    id))\n"
-    "\n"
-    "(define (emu/cancel-task! id-or-all)\n"
-    "  (set! *emu-tasks*\n"
-    "        (if (eq? id-or-all #t)\n"
-    "            '()\n"
-    "            (let loop ((xs *emu-tasks*) (acc '()))\n"
-    "              (cond ((null? xs) (reverse acc))\n"
-    "                    ((= (caar xs) id-or-all) (loop (cdr xs) acc))\n"
-    "                    (else (loop (cdr xs) (cons (car xs) acc)))))))\n"
-    "  (emu/%recompute-ceiling!))\n"
-    "\n"
-    "(define (emu/%run-sync-until! ready? ceiling-fn)\n"
-    "  (let loop ()\n"
-    "    (cond ((ready?) #t)\n"
-    "          ((or (emu/halted?) (emu/%quit-requested?)) (ready?))\n"
-    "          (else\n"
-    "            (let* ((cur (emu/instr-count))\n"
-    "                   (target (ceiling-fn))\n"
-    "                   (steps (if (and (integer? target) (> target cur))\n"
-    "                              (- target cur)\n"
-    "                              50000)))\n"
-    "              (if (<= steps 0)\n"
-    "                  (ready?)\n"
-    "                  (let ((exec (emu/%sync-step! steps)))\n"
-    "                    (if (<= exec 0)\n"
-    "                        (ready?)\n"
-    "                        (loop)))))))))\n"
-    "\n"
-    "(define (emu/yield-until label ready? ceiling-fn)\n"
-    "  (if *emu-yield-esc*\n"
-    "      (call/cc\n"
-    "        (lambda (k)\n"
-    "          (let ((id *emu-next-task-id*))\n"
-    "            (set! *emu-next-task-id* (+ id 1))\n"
-    "            (set! *emu-tasks*\n"
-    "                  (append *emu-tasks*\n"
-    "                          (list (list id label (lambda () (k #t)) ready? ceiling-fn))))\n"
-    "            (emu/%recompute-ceiling!)\n"
-    "            (*emu-yield-esc* 'yielded))))\n"
-    "      (emu/%run-sync-until! ready? ceiling-fn)))\n"
-    "\n"
-    "(define (emu/%run-coop thunk)\n"
-    "  (call/cc\n"
-    "    (lambda (esc)\n"
-    "      (set! *emu-yield-esc* esc)\n"
-    "      (catch #t\n"
-    "        thunk\n"
-    "        (lambda args\n"
-    "          (emu/%record-task-err (emu/%format-catch args))\n"
-    "          #f))))\n"
-    "  (set! *emu-yield-esc* #f))\n"
-    "\n"
-    "(define (emu/%tick-tasks!)\n"
-    "  (let ((cur *emu-tasks*)\n"
-    "        (kept '())\n"
-    "        (to-run '()))\n"
-    "    (for-each\n"
-    "      (lambda (task)\n"
-    "        (if ((list-ref task 3))\n"
-    "            (set! to-run (cons task to-run))\n"
-    "            (set! kept (cons task kept))))\n"
-    "      cur)\n"
-    "    (set! *emu-tasks* (reverse kept))\n"
-    "    (for-each (lambda (task) (emu/%run-coop (list-ref task 2)))\n"
-    "              (reverse to-run))\n"
-    "    (emu/%recompute-ceiling!)))\n"
-    "\n"
-    "(define-macro (with-paused-cpu . body)\n"
-    "  `(let ((was-paused (emu/paused?)))\n"
-    "     (dynamic-wind\n"
-    "       (lambda () (emu/pause))\n"
-    "       (lambda () ,@body)\n"
-    "       (lambda () (if (not was-paused) (emu/resume))))))\n"
-    "\n"
-    "(define (emu/wait-steps n)\n"
-    "  (if (<= n 0)\n"
-    "      #t\n"
-    "      (let ((target (+ (emu/instr-count) n)))\n"
-    "        (emu/yield-until 'wait-steps\n"
-    "                         (lambda () (or (>= (emu/instr-count) target)\n"
-    "                                        (emu/halted?)\n"
-    "                                        (emu/%quit-requested?)))\n"
-    "                         (lambda () target)))))\n"
-    "\n"
-    "(define* (emu/wait-until pred? (max-steps 50000000) (slice 50000))\n"
-    "  (let ((deadline (+ (emu/instr-count) max-steps)))\n"
-    "    (emu/yield-until 'wait-until\n"
-    "                     (lambda () (or (pred?)\n"
-    "                                    (>= (emu/instr-count) deadline)\n"
-    "                                    (emu/halted?)\n"
-    "                                    (emu/%quit-requested?)))\n"
-    "                     (lambda ()\n"
-    "                       (let ((next (+ (emu/instr-count) slice)))\n"
-    "                         (if (< next deadline) next deadline))))\n"
-    "    (if (pred?) #t #f)))\n"
-    "\n"
-    "(define* (emu/wait-pc vma (max-steps 50000000) (slice 50000))\n"
-    "  (emu/wait-until (lambda () (= (emu/pc) vma)) :max-steps max-steps :slice slice))\n"
-    "\n"
-    "(define* (emu/wait-leds mask val (max-steps 50000000) (slice 50000))\n"
-    "  (emu/wait-until (lambda () (= (logand (emu/reg 'leds) mask) val))\n"
-    "                  :max-steps max-steps :slice slice))\n"
-    "\n"
-    "(define* (emu/wait-vram-change (max-steps 20000000) (slice 50000))\n"
-    "  (let ((init-hash (emu/reg 'vram-hash)))\n"
-    "    (emu/wait-until (lambda () (not (= (emu/reg 'vram-hash) init-hash)))\n"
-    "                    :max-steps max-steps :slice slice)))\n"
-    "\n"
-    "(define* (emu/wait-vram-stable (quiet-steps 200000) (max-steps 20000000) (slice 50000))\n"
-    "  (let ((last-hash (emu/reg 'vram-hash))\n"
-    "        (last-change (emu/instr-count)))\n"
-    "    (emu/wait-until\n"
-    "      (lambda ()\n"
-    "        (let ((h (emu/reg 'vram-hash))\n"
-    "              (now (emu/instr-count)))\n"
-    "          (if (not (= h last-hash))\n"
-    "              (begin (set! last-hash h) (set! last-change now) #f)\n"
-    "              (>= (- now last-change) quiet-steps))))\n"
-    "      :max-steps max-steps :slice slice)))\n"
-    "\n"
-    "(define* (emu/wait-genera-idle (quiet-steps 200000) (max-steps 50000000) (slice 50000))\n"
-    "  (let ((last-scsi (emu/reg 'scsi-act))\n"
-    "        (last-change (emu/instr-count)))\n"
-    "    (emu/wait-until\n"
-    "      (lambda ()\n"
-    "        (let ((sa (emu/reg 'scsi-act))\n"
-    "              (leds (emu/reg 'leds))\n"
-    "              (now (emu/instr-count)))\n"
-    "          (if (not (= sa last-scsi))\n"
-    "              (begin (set! last-scsi sa) (set! last-change now) #f)\n"
-    "              (and (zero? (logand leds #x02))\n"
-    "                   (>= (- now last-change) quiet-steps)))))\n"
-    "      :max-steps max-steps :slice slice)))\n"
-    "\n"
-    "(define (emu/%key-name name)\n"
-    "  (cond ((string? name) name)\n"
-    "        ((keyword? name) (symbol->string (keyword->symbol name)))\n"
-    "        ((symbol? name) (symbol->string name))\n"
-    "        (else (error 'wrong-type-arg \"key name expects string or symbol\"))))\n"
-    "\n"
-    "(define (emu/keydown name)\n"
-    "  (emu/%push-named-key (emu/%key-name name) #t #f))\n"
-    "\n"
-    "(define (emu/keyup name)\n"
-    "  (emu/%push-named-key (emu/%key-name name) #f #t))\n"
-    "\n"
-    "(define (emu/key name . opts)\n"
-    "  (let* ((sname (emu/%key-name name))\n"
-    "         (gap (cond ((null? opts) 50000)\n"
-    "                    ((integer? (car opts)) (car opts))\n"
-    "                    (else (emu/%plist-get opts :gap 50000)))))\n"
-    "    (emu/%push-named-key sname #t #f)\n"
-    "    (emu/wait-steps gap)\n"
-    "    (emu/%push-named-key sname #f #t)\n"
-    "    (emu/wait-steps gap)\n"
-    "    (emu/state)))\n"
-    "\n"
-    "(define (emu/chord . keys)\n"
-    "  (for-each (lambda (k) (emu/keydown k) (emu/wait-steps 25000)) keys)\n"
-    "  (emu/wait-steps 50000)\n"
-    "  (for-each (lambda (k) (emu/keyup k) (emu/wait-steps 25000)) (reverse keys))\n"
-    "  (emu/state))\n"
-    "\n"
-    "(define *emu-serial-bufs* (vector \"\" \"\"))\n"
-    "\n"
-    "(define (emu/%serial-ch-idx ch)\n"
-    "  (cond ((and (integer? ch) (or (= ch 0) (= ch 1))) ch)\n"
-    "        ((or (eq? ch :a) (eq? ch 'a) (eq? ch :ch-a) (eq? ch 'ch-a)) 0)\n"
-    "        ((or (eq? ch :b) (eq? ch 'b) (eq? ch :ch-b) (eq? ch 'ch-b)) 1)\n"
-    "        ((and (string? ch) (or (string-ci=? ch \"a\") (string-ci=? ch \"0\"))) 0)\n"
-    "        ((and (string? ch) (or (string-ci=? ch \"b\") (string-ci=? ch \"1\"))) 1)\n"
-    "        (else (error 'wrong-type-arg \"serial channel expects :a, :b, 0, or 1\"))))\n"
-    "\n"
-    "(define (emu/%string-find hay needle)\n"
-    "  (let ((hlen (string-length hay))\n"
-    "        (nlen (string-length needle)))\n"
-    "    (cond ((= nlen 0) 0)\n"
-    "          ((> nlen hlen) #f)\n"
-    "          (else\n"
-    "            (let ((limit (- hlen nlen)))\n"
-    "              (let outer ((i 0))\n"
-    "                (cond ((> i limit) #f)\n"
-    "                      (else\n"
-    "                        (let inner ((j 0))\n"
-    "                          (cond ((= j nlen) i)\n"
-    "                                ((char=? (string-ref hay (+ i j)) (string-ref needle j))\n"
-    "                                 (inner (+ j 1)))\n"
-    "                                (else (outer (+ i 1)))))))))))))\n"
-    "\n"
-    "(define (emu/serial-drain! ch)\n"
-    "  (let* ((idx (emu/%serial-ch-idx ch))\n"
-    "         (chunk (emu/serial-read idx)))\n"
-    "    (if (> (string-length chunk) 0)\n"
-    "        (vector-set! *emu-serial-bufs* idx\n"
-    "                     (string-append (vector-ref *emu-serial-bufs* idx) chunk)))\n"
-    "    chunk))\n"
-    "\n"
-    "(define (emu/serial-buffer ch)\n"
-    "  (emu/serial-drain! ch)\n"
-    "  (vector-ref *emu-serial-bufs* (emu/%serial-ch-idx ch)))\n"
-    "\n"
-    "(define (emu/serial-clear! ch)\n"
-    "  (emu/serial-drain! ch)\n"
-    "  (vector-set! *emu-serial-bufs* (emu/%serial-ch-idx ch) \"\")\n"
-    "  \"\")\n"
-    "\n"
-    "(define (emu/wait-serial-text ch pattern . opts)\n"
-    "  (let* ((idx (emu/%serial-ch-idx ch))\n"
-    "         (max-steps (cond ((null? opts) 50000000)\n"
-    "                          ((integer? (car opts)) (car opts))\n"
-    "                          (else (emu/%plist-get opts :max-steps 50000000))))\n"
-    "         (slice (cond ((and (pair? opts) (integer? (car opts)) (pair? (cdr opts)))\n"
-    "                       (cadr opts))\n"
-    "                      (else (emu/%plist-get opts :slice 50000))))\n"
-    "         (match-pos #f))\n"
-    "    (if (not (string? pattern))\n"
-    "        (error 'wrong-type-arg \"emu/wait-serial-text expects string pattern\"))\n"
-    "    (emu/wait-until\n"
-    "      (lambda ()\n"
-    "        (emu/serial-drain! idx)\n"
-    "        (let ((pos (emu/%string-find (vector-ref *emu-serial-bufs* idx) pattern)))\n"
-    "          (if pos (begin (set! match-pos pos) #t) #f)))\n"
-    "      :max-steps max-steps :slice slice)\n"
-    "    (if match-pos\n"
-    "        (let* ((buf (vector-ref *emu-serial-bufs* idx))\n"
-    "               (cut (+ match-pos (string-length pattern)))\n"
-    "               (out (substring buf 0 cut))\n"
-    "               (rem (substring buf cut (string-length buf))))\n"
-    "          (vector-set! *emu-serial-bufs* idx rem)\n"
-    "          out)\n"
-    "        #f)))\n"
-    "\n"
-    "(define emu/wait-serial emu/wait-serial-text)\n"
-    "\n"
-    "(define* (emu/attach-cdrom path (tid 4))\n"
-    "  (emu/cmd (format #f \"scsi attach ~D cdrom ~A\" tid path)))\n"
-    "\n"
-    "(define* (emu/attach-disk path (tid 0) (mode \"rw\"))\n"
-    "  (emu/cmd (format #f \"scsi attach ~D disk ~A ~A\" tid path mode)))\n"
-    "\n"
-    "(define (emu/detach-scsi tid)\n"
-    "  (emu/cmd (format #f \"scsi detach ~D\" tid)))\n"
-    "\n"
-    "(define* (emu/type-line str (gap 50000))\n"
-    "  (let ((n (string-length str)))\n"
-    "    (let loop ((i 0))\n"
-    "      (if (< i n)\n"
-    "          (begin\n"
-    "            (emu/%push-ascii (char->integer (string-ref str i)))\n"
-    "            (emu/wait-steps gap)\n"
-    "            (loop (+ i 1)))))\n"
-    "    n))\n"
-    "\n"
-    "(define (emu/send-keys . items)\n"
-    "  (for-each\n"
-    "    (lambda (item)\n"
-    "      (cond ((string? item) (emu/type-line item))\n"
-    "            ((or (symbol? item) (keyword? item)) (emu/key item))\n"
-    "            ((integer? item) (emu/wait-steps item))\n"
-    "            (else (error 'wrong-type-arg \"emu/send-keys expects string, symbol, or integer\"))))\n"
-    "    items))\n"
-    "\n"
-    "(define (emu/%plist-get plist key default)\n"
-    "  (let loop ((p plist))\n"
-    "    (cond ((or (null? p) (null? (cdr p))) default)\n"
-    "          ((eq? (car p) key) (cadr p))\n"
-    "          (else (loop (cddr p))))))\n"
-    "\n"
-    "(define (emu/%register-action! sym meta fn)\n"
-    "  (let* ((label (emu/%plist-get meta :label (symbol->string sym)))\n"
-    "         (menu (emu/%plist-get meta :menu \"Custom\"))\n"
-    "         (hotkey (or (emu/%plist-get meta :hotkey \"\") \"\"))\n"
-    "         (entry (list sym label menu hotkey fn))\n"
-    "         (existing (assq sym *emu-actions*)))\n"
-    "    (if existing\n"
-    "        (set-cdr! existing (cdr entry))\n"
-    "        (set! *emu-actions* (append *emu-actions* (list entry))))\n"
-    "    (emu/%register-action-c sym label menu hotkey)\n"
-    "    sym))\n"
-    "\n"
-    "(define-macro (define-action sym meta . body)\n"
-    "  `(emu/%register-action! ',sym ',meta (lambda () ,@body)))\n"
-    "\n"
-    "(define (emu/%add-hook! tag fn)\n"
-    "  (let ((cur (or (hash-table-ref *emu-hooks* tag) '())))\n"
-    "    (hash-table-set! *emu-hooks* tag (append cur (list fn)))\n"
-    "    fn))\n"
-    "\n"
-    "(define (emu/on-boot fn) (emu/%add-hook! 'boot fn))\n"
-    "(define (emu/on-halt fn) (emu/%add-hook! 'halt fn))\n"
-    "(define (emu/on-break vma fn)\n"
-    "  (emu/%add-break-c vma)\n"
-    "  (emu/%add-hook! 'break (cons vma fn)))\n"
-    "(define (emu/on-watch kind addr fn)\n"
-    "  (emu/%add-watch-c kind addr)\n"
-    "  (emu/%add-hook! 'watch fn))\n"
-    "\n"
-    "(define (emu/%fire-hook! tag)\n"
-    "  (let ((fns (or (hash-table-ref *emu-hooks* tag) '())))\n"
-    "    (for-each\n"
-    "      (lambda (entry)\n"
-    "        (cond ((eq? tag 'break)\n"
-    "               (let ((vma (car entry)) (fn (cdr entry)))\n"
-    "                 (if (= (emu/pc) vma)\n"
-    "                     (emu/%run-coop fn))))\n"
-    "              (else (emu/%run-coop entry))))\n"
-    "      fns)))\n"
-    "\n"
-    "(define (emu/%run-action-sym sym)\n"
-    "  (let ((entry (assq sym *emu-actions*)))\n"
-    "    (if (not entry)\n"
-    "        #f\n"
-    "        (begin\n"
-    "          (if (emu/%is-async?)\n"
-    "              (emu/spawn sym (list-ref entry 4))\n"
-    "              (emu/%run-coop (list-ref entry 4)))\n"
-    "          #t))))\n"
-    "\n"
-    "(define (emu/%eval-protected-string str)\n"
-    "  (let ((out-p (open-output-string))\n"
-    "        (prev-out (current-output-port))\n"
-    "        (prev-err (current-error-port))\n"
-    "        (res #<unspecified>)\n"
-    "        (err-msg #f))\n"
-    "    (dynamic-wind\n"
-    "      (lambda ()\n"
-    "        (set-current-output-port out-p)\n"
-    "        (set-current-error-port out-p))\n"
-    "      (lambda ()\n"
-    "        (catch #t\n"
-    "          (lambda ()\n"
-    "            (let ((in-p (open-input-string str)))\n"
-    "              (let loop ((last #<unspecified>))\n"
-    "                (let ((form (read in-p)))\n"
-    "                  (if (eof-object? form)\n"
-    "                      (begin (set! res last) last)\n"
-    "                      (loop (eval form (rootlet))))))))\n"
-    "          (lambda args\n"
-    "            (set! err-msg (emu/%format-catch args))\n"
-    "            #f)))\n"
-    "      (lambda ()\n"
-    "        (set-current-output-port prev-out)\n"
-    "        (set-current-error-port prev-err)))\n"
-    "    (let ((captured (get-output-string out-p)))\n"
-    "      (close-output-port out-p)\n"
-    "      (list (if err-msg #f #t)\n"
-    "            captured\n"
-    "            (if (or err-msg (eq? res #<unspecified>)) \"\" (object->string res))\n"
-    "            (or err-msg \"\")))))\n"
-    "\n"
-    "(define (emu/%eval-protected-file path)\n"
-    "  (let ((err-msg #f))\n"
-    "    (catch #t\n"
-    "      (lambda () (load path))\n"
-    "      (lambda args (set! err-msg (emu/%format-catch args)) #f))\n"
-    "    (or err-msg #t)))\n";
+void emu_prefs_init_defaults(UiUserPrefs *prefs) {
+    if (!prefs) {
+        return;
+    }
+    memset(prefs, 0, sizeof(*prefs));
+    prefs->scale_mode = 0;
+    prefs->crt_mode = 0;
+    prefs->release_hotkey = 0;
+    prefs->large_font = false;
+    prefs->overscan_trim = true;
+    prefs->status_bar = true;
+    prefs->audio_muted = false;
+    prefs->audio_volume = 60U;
+    prefs->clipboard_delay_ms = 20U;
+    prefs->recent_count = 0U;
+}
+
+bool emu_prefs_default_path(char *buf, size_t cap) {
+    return emu_os_prefs_default_path(buf, cap);
+}
+
+static bool prefs_parent_dir(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap < 2U) {
+        return false;
+    }
+    extract_dirname(path, out, cap);
+    return true;
+}
+
+bool emu_prefs_load(UiUserPrefs *prefs, const char *path_or_null) {
+    if (!prefs) {
+        return false;
+    }
+    emu_prefs_init_defaults(prefs);
+
+    char resolved[1024];
+    const char *path = path_or_null;
+    if (!path || path[0] == '\0') {
+        if (!emu_prefs_default_path(resolved, sizeof(resolved))) {
+            return false;
+        }
+        path = resolved;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return false;
+    }
+    if (emu_fseek64(fp, 0U, SEEK_END) != 0) {
+        fclose(fp);
+        return false;
+    }
+    int64_t fsz = emu_ftell64(fp);
+    if (fsz <= 0 || fsz > (int64_t)(4U * 1024U * 1024U) || emu_fseek64(fp, 0U, SEEK_SET) != 0) {
+        fclose(fp);
+        return (fsz == 0);
+    }
+
+    size_t len = (size_t)fsz;
+    char *buf = (char *)malloc(len + 1U);
+    if (!buf) {
+        fclose(fp);
+        return false;
+    }
+    if (fread(buf, 1U, len, fp) != len) {
+        free(buf);
+        fclose(fp);
+        return false;
+    }
+    buf[len] = '\0';
+    fclose(fp);
+
+    s7_scheme *sc = s7_init();
+    if (!sc) {
+        free(buf);
+        return false;
+    }
+    (void)s7_load_c_string(sc, g_s7_prelude, (s7_int)strlen(g_s7_prelude));
+    s7_pointer fn = s7_name_to_value(sc, "emu/%parse-prefs-string");
+    s7_pointer form = s7_call(sc, fn, s7_list(sc, 1, s7_make_string(sc, buf)));
+    free(buf);
+
+    if (!s7_is_pair(form)) {
+        s7_free(sc);
+        return false;
+    }
+
+    for (s7_pointer p = s7_cdr(form); s7_is_pair(p); p = s7_cdr(p)) {
+        s7_pointer entry = s7_car(p);
+        if (!s7_is_pair(entry) || !s7_is_symbol(s7_car(entry))) {
+            continue;
+        }
+        const char *tag = s7_symbol_name(s7_car(entry));
+        s7_pointer args = s7_cdr(entry);
+        if (!s7_is_pair(args)) {
+            continue;
+        }
+        s7_pointer v = s7_car(args);
+
+        if (strcmp(tag, "scale-mode") == 0 && (s7_is_symbol(v) || s7_is_keyword(v) || s7_is_string(v))) {
+            const char *s = s7_is_string(v) ? s7_string(v) : sym_or_kw_name(sc, v);
+            if (ascii_ieq(s, "linear")) prefs->scale_mode = 1;
+            else if (ascii_ieq(s, "integer")) prefs->scale_mode = 2;
+            else prefs->scale_mode = 0;
+        } else if (strcmp(tag, "crt-mode") == 0 && (s7_is_symbol(v) || s7_is_keyword(v) || s7_is_string(v))) {
+            const char *s = s7_is_string(v) ? s7_string(v) : sym_or_kw_name(sc, v);
+            if (ascii_ieq(s, "subtle")) prefs->crt_mode = 1;
+            else if (ascii_ieq(s, "authentic")) prefs->crt_mode = 2;
+            else prefs->crt_mode = 0;
+        } else if (strcmp(tag, "release-hotkey") == 0 && (s7_is_symbol(v) || s7_is_keyword(v) || s7_is_string(v))) {
+            const char *s = s7_is_string(v) ? s7_string(v) : sym_or_kw_name(sc, v);
+            if (ascii_ieq(s, "ralt")) prefs->release_hotkey = 1;
+            else if (ascii_ieq(s, "ctrl-alt")) prefs->release_hotkey = 2;
+            else if (ascii_ieq(s, "f12")) prefs->release_hotkey = 3;
+            else if (ascii_ieq(s, "scrolllock")) prefs->release_hotkey = 4;
+            else prefs->release_hotkey = 0;
+        } else if (strcmp(tag, "large-font") == 0) {
+            prefs->large_font = s7_boolean(sc, v);
+        } else if (strcmp(tag, "overscan-trim") == 0) {
+            prefs->overscan_trim = s7_boolean(sc, v);
+        } else if (strcmp(tag, "status-bar") == 0) {
+            prefs->status_bar = s7_boolean(sc, v);
+        } else if (strcmp(tag, "audio-muted") == 0) {
+            prefs->audio_muted = s7_boolean(sc, v);
+        } else if (strcmp(tag, "audio-volume") == 0 && s7_is_integer(v)) {
+            s7_int iv = s7_integer(v);
+            if (iv >= 0 && iv <= 100) prefs->audio_volume = (uint32_t)iv;
+        } else if (strcmp(tag, "clipboard-delay-ms") == 0 && s7_is_integer(v)) {
+            s7_int iv = s7_integer(v);
+            if (iv >= 0 && iv <= 2000) prefs->clipboard_delay_ms = (uint32_t)iv;
+        } else if (strcmp(tag, "default-rom-low") == 0 && s7_is_string(v)) {
+            safe_copy(prefs->default_rom_low, sizeof(prefs->default_rom_low), s7_string(v));
+        } else if (strcmp(tag, "default-rom-hi") == 0 && s7_is_string(v)) {
+            safe_copy(prefs->default_rom_hi, sizeof(prefs->default_rom_hi), s7_string(v));
+        } else if (strcmp(tag, "default-clean-rom") == 0 && s7_is_string(v)) {
+            safe_copy(prefs->default_clean_rom, sizeof(prefs->default_clean_rom), s7_string(v));
+        } else if (strcmp(tag, "default-kernel") == 0 && s7_is_string(v)) {
+            safe_copy(prefs->default_kernel, sizeof(prefs->default_kernel), s7_string(v));
+        } else if (strcmp(tag, "default-machines-dir") == 0 && s7_is_string(v)) {
+            safe_copy(prefs->default_machines_dir, sizeof(prefs->default_machines_dir), s7_string(v));
+        } else if (strcmp(tag, "recent") == 0) {
+            prefs->recent_count = 0U;
+            for (s7_pointer it = args; s7_is_pair(it) && prefs->recent_count < UI_PREFS_MAX_RECENT; it = s7_cdr(it)) {
+                s7_pointer rec = s7_car(it);
+                if (!s7_is_pair(rec) || !s7_is_string(s7_car(rec))) {
+                    continue;
+                }
+                const char *rpath = s7_string(s7_car(rec));
+                const char *rname = (s7_is_pair(s7_cdr(rec)) && s7_is_string(s7_cadr(rec)))
+                                        ? s7_string(s7_cadr(rec)) : "";
+                if (rpath[0] == '\0') {
+                    continue;
+                }
+                safe_copy(prefs->recent[prefs->recent_count].path,
+                          sizeof(prefs->recent[prefs->recent_count].path), rpath);
+                safe_copy(prefs->recent[prefs->recent_count].name,
+                          sizeof(prefs->recent[prefs->recent_count].name), rname);
+                prefs->recent_count++;
+            }
+        }
+    }
+
+    s7_free(sc);
+    return true;
+}
+
+bool emu_prefs_save(const UiUserPrefs *prefs, const char *path_or_null) {
+    if (!prefs) {
+        return false;
+    }
+    char resolved[1024];
+    const char *path = path_or_null;
+    if (!path || path[0] == '\0') {
+        if (!emu_prefs_default_path(resolved, sizeof(resolved))) {
+            return false;
+        }
+        path = resolved;
+    }
+
+    char dir[1024];
+    if (prefs_parent_dir(path, dir, sizeof(dir)) && dir[0] != '\0') {
+        if (!emu_os_mkdir_p(dir)) {
+            return false;
+        }
+    }
+
+    const char *scale_str = (prefs->scale_mode == 1) ? "linear"
+                          : (prefs->scale_mode == 2) ? "integer" : "nearest";
+    const char *crt_str = (prefs->crt_mode == 1) ? "subtle"
+                        : (prefs->crt_mode == 2) ? "authentic" : "off";
+    const char *hk_str = (prefs->release_hotkey == 1) ? "ralt"
+                       : (prefs->release_hotkey == 2) ? "ctrl-alt"
+                       : (prefs->release_hotkey == 3) ? "f12"
+                       : (prefs->release_hotkey == 4) ? "scrolllock" : "rctrl";
+
+    EmuStrBuf sb = {0};
+    esb_puts(&sb, ";;; Ivory XL1200 user preferences\n(prefs\n");
+    esb_printf(&sb, "  (scale-mode %s)\n", scale_str);
+    esb_printf(&sb, "  (crt-mode %s)\n", crt_str);
+    esb_printf(&sb, "  (release-hotkey %s)\n", hk_str);
+    esb_printf(&sb, "  (large-font %s)\n", prefs->large_font ? "#t" : "#f");
+    esb_printf(&sb, "  (overscan-trim %s)\n", prefs->overscan_trim ? "#t" : "#f");
+    esb_printf(&sb, "  (status-bar %s)\n", prefs->status_bar ? "#t" : "#f");
+    esb_printf(&sb, "  (audio-muted %s)\n", prefs->audio_muted ? "#t" : "#f");
+    esb_printf(&sb, "  (audio-volume %u)\n", (unsigned)(prefs->audio_volume <= 100U ? prefs->audio_volume : 60U));
+    esb_printf(&sb, "  (clipboard-delay-ms %u)\n", (unsigned)prefs->clipboard_delay_ms);
+    if (prefs->default_rom_low[0] != '\0') {
+        esb_puts(&sb, "  (default-rom-low "); esb_append_escaped_str(&sb, prefs->default_rom_low); esb_puts(&sb, ")\n");
+    }
+    if (prefs->default_rom_hi[0] != '\0') {
+        esb_puts(&sb, "  (default-rom-hi "); esb_append_escaped_str(&sb, prefs->default_rom_hi); esb_puts(&sb, ")\n");
+    }
+    if (prefs->default_clean_rom[0] != '\0') {
+        esb_puts(&sb, "  (default-clean-rom "); esb_append_escaped_str(&sb, prefs->default_clean_rom); esb_puts(&sb, ")\n");
+    }
+    if (prefs->default_kernel[0] != '\0') {
+        esb_puts(&sb, "  (default-kernel "); esb_append_escaped_str(&sb, prefs->default_kernel); esb_puts(&sb, ")\n");
+    }
+    if (prefs->default_machines_dir[0] != '\0') {
+        esb_puts(&sb, "  (default-machines-dir "); esb_append_escaped_str(&sb, prefs->default_machines_dir); esb_puts(&sb, ")\n");
+    }
+    esb_puts(&sb, "  (recent");
+    for (size_t i = 0U; i < prefs->recent_count && i < UI_PREFS_MAX_RECENT; i++) {
+        if (prefs->recent[i].path[0] == '\0') {
+            continue;
+        }
+        esb_puts(&sb, "\n    (");
+        esb_append_escaped_str(&sb, prefs->recent[i].path);
+        esb_putc(&sb, ' ');
+        esb_append_escaped_str(&sb, prefs->recent[i].name);
+        esb_putc(&sb, ')');
+    }
+    esb_puts(&sb, "))\n");
+
+    if (sb.oom || !sb.data) {
+        esb_free(&sb);
+        return false;
+    }
+
+    char tmp_path[1040];
+    int nw = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (nw < 0 || (size_t)nw >= sizeof(tmp_path)) {
+        esb_free(&sb);
+        return false;
+    }
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        esb_free(&sb);
+        return false;
+    }
+    bool ok = (fwrite(sb.data, 1U, sb.len, fp) == sb.len);
+    esb_free(&sb);
+    if (ferror(fp) != 0 || fflush(fp) != 0) {
+        ok = false;
+    }
+    if (fclose(fp) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        (void)emu_unlink_file(tmp_path);
+        return false;
+    }
+    if (emu_atomic_replace(tmp_path, path) != 0) {
+        (void)emu_unlink_file(tmp_path);
+        return false;
+    }
+    return true;
+}
+
+void emu_prefs_add_recent(UiUserPrefs *prefs, const char *path, const char *name) {
+    if (!prefs || !path || path[0] == '\0') {
+        return;
+    }
+    size_t existing = UI_PREFS_MAX_RECENT;
+    for (size_t i = 0U; i < prefs->recent_count && i < UI_PREFS_MAX_RECENT; i++) {
+        if (strcmp(prefs->recent[i].path, path) == 0) {
+            existing = i;
+            break;
+        }
+    }
+    if (existing < UI_PREFS_MAX_RECENT) {
+        for (size_t i = existing; i > 0U; i--) {
+            prefs->recent[i] = prefs->recent[i - 1U];
+        }
+    } else {
+        size_t new_count = (prefs->recent_count < UI_PREFS_MAX_RECENT)
+                               ? (prefs->recent_count + 1U) : UI_PREFS_MAX_RECENT;
+        for (size_t i = new_count - 1U; i > 0U; i--) {
+            prefs->recent[i] = prefs->recent[i - 1U];
+        }
+        prefs->recent_count = new_count;
+    }
+    safe_copy(prefs->recent[0].path, sizeof(prefs->recent[0].path), path);
+    safe_copy(prefs->recent[0].name, sizeof(prefs->recent[0].name), name ? name : path_basename_only(path));
+}
+
+void emu_prefs_clear_recent(UiUserPrefs *prefs) {
+    if (!prefs) {
+        return;
+    }
+    memset(prefs->recent, 0, sizeof(prefs->recent));
+    prefs->recent_count = 0U;
+}
+
+/* ========================================================================== *
+ * s7 Primitives for Prelude (Config Dir, Dir Listing, Action Sync, Format)   *
+ * ========================================================================== */
+
+static s7_pointer scm_emu_config_dir(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    char dir[1024];
+    if (!emu_os_user_config_dir(dir, sizeof(dir))) {
+        return s7_f(sc);
+    }
+    return s7_make_string(sc, dir);
+}
+
+static s7_pointer scm_emu_active_config_dir(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || ctx->host->active_config_path[0] == '\0') {
+        return s7_f(sc);
+    }
+    char dir[512];
+    extract_dirname(ctx->host->active_config_path, dir, sizeof(dir));
+    if (dir[0] == '\0') {
+        return s7_f(sc);
+    }
+    return s7_make_string(sc, dir);
+}
+
+static s7_pointer scm_emu_list_dir(s7_scheme *sc, s7_pointer args) {
+    s7_pointer p_dir = s7_car(args);
+    if (!s7_is_string(p_dir)) {
+        return s7_nil(sc);
+    }
+    char **names = NULL;
+    size_t count = 0U;
+    if (!emu_os_list_dir(s7_string(p_dir), &names, &count)) {
+        return s7_nil(sc);
+    }
+    s7_pointer acc = s7_nil(sc);
+    for (size_t i = count; i > 0U; i--) {
+        acc = s7_cons(sc, s7_make_string(sc, names[i - 1U]), acc);
+    }
+    emu_os_list_dir_free(names, count);
+    return acc;
+}
+
+static s7_pointer scm_emu_clear_actions_c(s7_scheme *sc, s7_pointer args) {
+    (void)args;
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (ctx) {
+        ctx->num_actions = 0U;
+    }
+    return s7_t(sc);
+}
+
+static s7_pointer scm_emu_format_machine_config(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host || !ctx->host->cfg) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/%format-machine-config: no active config")));
+    }
+    bool redact = s7_is_pair(args) ? s7_boolean(sc, s7_car(args)) : false;
+    EmuStrBuf sb = {0};
+    format_define_machine_sexpr(&sb, ctx->host->cfg, redact);
+    if (sb.oom || !sb.data) {
+        esb_free(&sb);
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "out of memory formatting config")));
+    }
+    s7_pointer res = s7_make_string(sc, sb.data);
+    esb_free(&sb);
+    return res;
+}
 
 /* ========================================================================== *
  * Public Lifecycle & Execution API                                           *
@@ -2500,6 +2468,20 @@ EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_c
                        "(define-soft-key :label str :keys list [:sequence bool]) register custom keyboard soft-key");
     s7_define_function(sc, "emu/cmd", scm_emu_cmd, 1, 0, false,
                        "(emu/cmd str) execute debug_ctl command string");
+    s7_define_function(sc, "emu/%cmd-raw", scm_emu_cmd_raw, 1, 0, false,
+                       "internal raw debug_ctl dispatcher");
+    s7_define_function(sc, "emu/export-bug-report", scm_emu_export_bug_report, 0, 1, false,
+                       "(emu/export-bug-report [dir]) export diagnostic bug report bundle directory");
+    s7_define_function(sc, "emu/%config-dir", scm_emu_config_dir, 0, 0, false,
+                       "internal user config directory resolver");
+    s7_define_function(sc, "emu/%active-config-dir", scm_emu_active_config_dir, 0, 0, false,
+                       "internal active machine config directory resolver");
+    s7_define_function(sc, "emu/%list-dir", scm_emu_list_dir, 1, 0, false,
+                       "internal sorted directory listing helper");
+    s7_define_function(sc, "emu/%clear-actions-c!", scm_emu_clear_actions_c, 0, 0, false,
+                       "internal C action cache clearer");
+    s7_define_function(sc, "emu/%format-machine-config", scm_emu_format_machine_config, 0, 1, false,
+                       "internal canonical define-machine formatter");
     s7_define_function(sc, "emu/fep-create", scm_emu_fep_create, 2, 0, false,
                        "(emu/fep-create path size-mb) create Initial FEPFS disk image");
     s7_define_function(sc, "emu/fep-info", scm_emu_fep_info, 1, 0, false,
@@ -2848,4 +2830,75 @@ bool emu_script_soft_key_get(const EmuScriptCtx *sc, size_t idx, UiSoftKeyDef *o
     }
     *out = sc->soft_keys[idx];
     return true;
+}
+
+static bool run_action_scripts_proc(EmuScriptCtx *sc, const char *proc_name,
+                                    char *err_buf, size_t err_cap) {
+    if (!sc || !sc->s7) {
+        set_err(err_buf, err_cap, "invalid script context");
+        return false;
+    }
+    s7_pointer fn = s7_name_to_value(sc->s7, proc_name);
+    if (!s7_is_procedure(fn)) {
+        set_err(err_buf, err_cap, "missing action script loader procedure");
+        return false;
+    }
+    s7_pointer res = s7_call(sc->s7, fn, s7_nil(sc->s7));
+    if (s7_is_pair(res)) {
+        /* (:loaded n :errors ((path . msg) ...)) */
+        for (s7_pointer p = res; s7_is_pair(p) && s7_is_pair(s7_cdr(p)); p = s7_cddr(p)) {
+            if (kw_eq(sc->s7, s7_car(p), "errors")) {
+                s7_pointer errs = s7_cadr(p);
+                if (s7_is_pair(errs)) {
+                    s7_pointer first = s7_car(errs);
+                    if (s7_is_pair(first) && s7_is_string(s7_car(first)) && s7_is_string(s7_cdr(first))) {
+                        char msg[512];
+                        snprintf(msg, sizeof(msg), "%s: %s", s7_string(s7_car(first)), s7_string(s7_cdr(first)));
+                        set_err(err_buf, err_cap, msg);
+                    } else {
+                        set_err(err_buf, err_cap, "action script error(s) occurred");
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool emu_script_load_action_scripts(EmuScriptCtx *sc, char *err_buf, size_t err_cap) {
+    return run_action_scripts_proc(sc, "emu/load-action-scripts!", err_buf, err_cap);
+}
+
+bool emu_script_reload_action_scripts(EmuScriptCtx *sc, char *err_buf, size_t err_cap) {
+    return run_action_scripts_proc(sc, "emu/reload-action-scripts!", err_buf, err_cap);
+}
+
+bool emu_script_dispatch_ctl(EmuScriptCtx *sc, const char *line,
+                             char *out_buf, size_t out_cap,
+                             char *err_buf, size_t err_cap) {
+    if (out_buf && out_cap > 0U) {
+        out_buf[0] = '\0';
+    }
+    if (err_buf && err_cap > 0U) {
+        err_buf[0] = '\0';
+    }
+    if (!sc || !sc->s7 || !line) {
+        set_err(err_buf, err_cap, "invalid script context or ctl line");
+        return false;
+    }
+    s7_pointer fn = s7_name_to_value(sc->s7, "emu/dispatch-ctl");
+    if (!s7_is_procedure(fn)) {
+        set_err(err_buf, err_cap, "missing emu/dispatch-ctl");
+        return false;
+    }
+    s7_pointer res = s7_call(sc->s7, fn, s7_list(sc->s7, 1, s7_make_string(sc->s7, line)));
+    if (s7_is_string(res)) {
+        if (out_buf && out_cap > 0U) {
+            snprintf(out_buf, out_cap, "%s", s7_string(res));
+        }
+        return true;
+    }
+    set_err(err_buf, err_cap, "emu/dispatch-ctl returned non-string");
+    return false;
 }

@@ -328,6 +328,9 @@ typedef struct DebugCtlServer {
     void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */
     void                 *audio_host;  /* Xl1200Audio * (shell-owned) */
     void                 *pv_rpc_host; /* PvRpcHost * (shell-owned) */
+    void                 *script_ctx;  /* EmuScriptCtx * (optional s7 dispatcher) */
+    struct EmuMachineConfig *cfg;      /* optional active machine config */
+    bool                  in_script_dispatch;
     char                  scsi_base_paths[WD33C93_MAX_TARGETS][512];
     char                  scsi_overlay_paths[WD33C93_MAX_TARGETS][512];
 } DebugCtlServer;
@@ -346,6 +349,9 @@ bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);
 bool        debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
                            IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
                            bool sdl_opened, bool batch_mode);
+bool        debug_ctl_exec_raw(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
+                               IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
+                               bool sdl_opened, bool batch_mode);
 IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
                                  DebugCtlServer *dbg, uint64_t steps,
                                  uint32_t break_vma, bool has_break,

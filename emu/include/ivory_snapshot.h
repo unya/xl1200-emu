@@ -18,7 +18,6 @@ extern "C" {
 #endif
 
 #define IVORY_SNAP_MAGIC      UINT32_C(0x59525649) /* "IVRY" little-endian */
-#define IVORY_SNAP_VERSION_V1 1U                   /* Legacy Bank 0 only */
 #define IVORY_SNAP_VERSION_V2 2U                   /* Multi-bank (Bank 0 + Expansion Boards #0-#2) */
 #define IVORY_SNAP_VERSION    IVORY_SNAP_VERSION_V2
 
@@ -156,7 +155,16 @@ uint32_t    ivory_ckpt_replay_events_at(const IvoryCheckpointStore *store, uint6
                                         size_t *cursor, IvoryCpu *cpu, MerlinBoard *board,
                                         const IvoryCoreApi *api);
 
-/* Persistent versioned sparse .snap file I/O */
+/* Persistent versioned sparse .snap byte-stream & file I/O */
+IvoryStatus ivory_snap_save_buf(uint8_t **out_data, size_t *out_len,
+                                const IvoryCpu *cpu, const IvoryMem *mem,
+                                const MerlinBoard *board,
+                                const IvoryCheckpointStore *store,
+                                const IvoryCoreApi *api);
+IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
+                                IvoryCpu *cpu, IvoryMem *mem, MerlinBoard *board,
+                                IvoryCheckpointStore *store,
+                                const IvoryCoreApi *api);
 IvoryStatus ivory_snap_save_file(const char *path, const IvoryCpu *cpu,
                                  const IvoryMem *mem, const MerlinBoard *board,
                                  const IvoryCheckpointStore *store,

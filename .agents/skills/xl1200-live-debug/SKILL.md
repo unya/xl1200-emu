@@ -49,7 +49,7 @@ $CTL color-dump [head] /tmp/color.ppm # dump VME color display framebuffer head 
 $CTL pv-mouse <sid> <x> <y> [btn]     # inject absolute mouse coordinates/clicks via IVPV
 $CTL scsi list                        # attached SCSI disks/CD-ROMs/tapes
 $CTL sample-sym 200 100 /tmp/g.folded # on-demand symbolic profiler -> top-20 + speedscope .folded
-$CTL bug-report /tmp/live-bug.zip     # single-archive bug dump (symbolic report.txt + screen + snap)
+$CTL bug-report /tmp/live-bug        # bug dump directory (symbolic report.txt + redacted config.scm + screen + snap)
 ```
 
 - **Memory inspection cap**: `mem <addr> <count>` returns at most 128 words per call; chunk larger sweeps.

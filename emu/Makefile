@@ -162,7 +162,6 @@ HEADERS := \
 	include/ivory_fep_tools.h \
 	include/ivory_serial_host.h \
 	include/ivory_ui.h \
-	include/ivory_ui_prefs.h \
 	include/ivory_ui_wizard.h \
 	include/ivory_ui_kbd.h \
 	include/ivory_ui_serial_term.h \
@@ -236,7 +235,6 @@ UI_SRCS := \
 	$(SRC_DIR)/ui/ui_wb_menus.c \
 	$(SRC_DIR)/ui/ui_wb_windows.c \
 	$(SRC_DIR)/ui/ui_font_atlas.c \
-	$(SRC_DIR)/ui/ui_prefs.c \
 	$(SRC_DIR)/ui/ui_machine_wizard.c \
 	$(SRC_DIR)/ui/ui_kbd_sheet.c \
 	$(SRC_DIR)/ui/ui_serial_term.c \
@@ -438,6 +436,19 @@ $(TEST_OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(TEST_OBJ_DIR)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
+$(BUILD_DIR)/gen/emu_prelude.inc: $(SRC_DIR)/shell/prelude.scm | $(BUILD_DIR)
+	@mkdir -p $(@D)
+	@{ \
+		echo '/* Generated from src/shell/prelude.scm — do not edit */'; \
+		echo 'static const char g_s7_prelude[] = {'; \
+		od -An -tu1 -v $< | awk '{for(i=1;i<=NF;i++) printf "%s,", $$i; print ""}'; \
+		echo '0 };'; \
+	} > $@
+
+$(OBJ_DIR)/shell/emu_script.o: $(SRC_DIR)/shell/emu_script.c $(BUILD_DIR)/gen/emu_prelude.inc | $(OBJ_DIR)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -I$(BUILD_DIR)/gen $(DEP_FLAGS) -c -o $@ $<
+
 $(OBJ_DIR)/%.o: $(SRC_DIR)/%.c | $(OBJ_DIR)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) -c -o $@ $<
@@ -465,7 +476,8 @@ TEST_SHELL_ARCHIVE_OBJS := \
 	$(OBJ_DIR)/ui/sdl_audio.o \
 	$(OBJ_DIR)/ui/keymap.o \
 	$(OBJ_DIR)/net/eth_pcap.o \
-	$(OBJ_DIR)/net/eth_tap_win.o
+	$(OBJ_DIR)/net/eth_tap_win.o \
+	$(VENDOR_OBJ_DIR)/s7.o
 
 $(TEST_CORE_LIB): $(TEST_CORE_OBJS) | $(BUILD_DIR)
 	rm -f $@ && $(AR) rcs $@ $(TEST_CORE_OBJS)
@@ -530,14 +542,14 @@ $(BUILD_DIR)/test_debug_ctl$(EXE_EXT): $(TEST_DIR)/test_debug_ctl.c $(TEST_SHELL
 $(BUILD_DIR)/test_snapshot_reload$(EXE_EXT): $(TEST_DIR)/test_snapshot_reload.c $(TEST_SHELL_LIB) $(CORE_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_snapshot_reload.c $(TEST_SHELL_LIB) $(DL_LIBS) $(LDFLAGS)
 
-$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(TEST_SHELL_LIB) $(VENDOR_OBJ_DIR)/s7.o $(CORE_SO) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(TEST_SHELL_LIB) $(VENDOR_OBJ_DIR)/s7.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_s7_config$(EXE_EXT): $(TEST_DIR)/test_s7_config.c $(TEST_SHELL_LIB) $(CORE_SO) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_s7_config.c $(TEST_SHELL_LIB) $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_serial_host$(EXE_EXT): $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/shell/serial_host.o $(OBJ_DIR)/shell/emu_ipc.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_serial_host.c $(OBJ_DIR)/shell/serial_host.o $(OBJ_DIR)/shell/emu_ipc.o $(BASE_LDFLAGS)
 
-$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(TEST_SHELL_LIB) $(VENDOR_OBJ_DIR)/s7.o $(TEST_OBJ_DIR)/merlin/console_hw.o $(CORE_SO) | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(TEST_SHELL_LIB) $(VENDOR_OBJ_DIR)/s7.o $(TEST_OBJ_DIR)/merlin/console_hw.o $(DL_LIBS) $(LDFLAGS)
+$(BUILD_DIR)/test_ui_workbench$(EXE_EXT): $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(TEST_SHELL_LIB) $(TEST_OBJ_DIR)/merlin/console_hw.o $(CORE_SO) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_ui_workbench.c $(UI_OBJS) $(VENDOR_OBJ_DIR)/microui.o $(TEST_SHELL_LIB) $(TEST_OBJ_DIR)/merlin/console_hw.o $(DL_LIBS) $(LDFLAGS)
 
 $(BUILD_DIR)/test_bug_report$(EXE_EXT): $(TEST_DIR)/test_bug_report.c $(TEST_SHELL_LIB) $(CORE_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_bug_report.c $(TEST_SHELL_LIB) $(DL_LIBS) $(LDFLAGS)

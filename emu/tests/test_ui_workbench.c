@@ -26,7 +26,7 @@
 #include "ivory_ui.h"
 #include "ivory_ui_ft_panel.h"
 #include "ivory_ui_kbd.h"
-#include "ivory_ui_prefs.h"
+#include "ivory_script.h"
 #include "ivory_ui_serial_term.h"
 #include "ivory_ui_wizard.h"
 
@@ -203,14 +203,14 @@ static void test_ui_prefs_roundtrip_and_mru(const char *tmp_dir) {
              tmp_dir, (unsigned)emu_pid());
     (void)emu_unlink_file(prefs_path);
 
-    /* Verify IVORY_PREFS_PATH override is honored by ui_prefs_default_path(). */
+    /* Verify IVORY_PREFS_PATH override is honored by emu_prefs_default_path(). */
     test_set_env("IVORY_PREFS_PATH", prefs_path);
     char resolved[512] = "";
-    assert(ui_prefs_default_path(resolved, sizeof(resolved)));
+    assert(emu_prefs_default_path(resolved, sizeof(resolved)));
     assert(strcmp(resolved, prefs_path) == 0);
 
     UiUserPrefs p;
-    ui_prefs_init_defaults(&p);
+    emu_prefs_init_defaults(&p);
     assert(p.scale_mode == (int)XL1200_SCALE_NEAREST);
     assert(p.crt_mode == (int)XL1200_CRT_OFF);
     assert(p.release_hotkey == (int)XL1200_RELEASE_RCTRL);
@@ -243,14 +243,14 @@ static void test_ui_prefs_roundtrip_and_mru(const char *tmp_dir) {
         char mpath[128], mname[64];
         snprintf(mpath, sizeof(mpath), "/machines/m%02d/m%02d.scm", i, i);
         snprintf(mname, sizeof(mname), "Machine %02d", i);
-        ui_prefs_add_recent(&p, mpath, mname);
+        emu_prefs_add_recent(&p, mpath, mname);
     }
     assert(p.recent_count == UI_PREFS_MAX_RECENT);
     assert(strcmp(p.recent[0].path, "/machines/m11/m11.scm") == 0);
     assert(strcmp(p.recent[UI_PREFS_MAX_RECENT - 1U].path, "/machines/m02/m02.scm") == 0);
 
     /* Re-add an existing entry -> deduplicated & promoted to index 0 with updated name. */
-    ui_prefs_add_recent(&p, "/machines/m05/m05.scm", "Machine 05 Updated");
+    emu_prefs_add_recent(&p, "/machines/m05/m05.scm", "Machine 05 Updated");
     assert(p.recent_count == UI_PREFS_MAX_RECENT);
     assert(strcmp(p.recent[0].path, "/machines/m05/m05.scm") == 0);
     assert(strcmp(p.recent[0].name, "Machine 05 Updated") == 0);
@@ -260,10 +260,10 @@ static void test_ui_prefs_roundtrip_and_mru(const char *tmp_dir) {
     }
 
     /* Save & reload round-trip. */
-    assert(ui_prefs_save(&p, prefs_path));
+    assert(emu_prefs_save(&p, prefs_path));
     UiUserPrefs loaded;
     memset(&loaded, 0xA5, sizeof(loaded));
-    assert(ui_prefs_load(&loaded, prefs_path));
+    assert(emu_prefs_load(&loaded, prefs_path));
     assert(loaded.scale_mode == p.scale_mode);
     assert(loaded.crt_mode == p.crt_mode);
     assert(loaded.release_hotkey == p.release_hotkey);
@@ -285,11 +285,11 @@ static void test_ui_prefs_roundtrip_and_mru(const char *tmp_dir) {
     }
 
     /* Clear recent & verify persistence. */
-    ui_prefs_clear_recent(&loaded);
+    emu_prefs_clear_recent(&loaded);
     assert(loaded.recent_count == 0U);
-    assert(ui_prefs_save(&loaded, prefs_path));
+    assert(emu_prefs_save(&loaded, prefs_path));
     UiUserPrefs cleared;
-    assert(ui_prefs_load(&cleared, prefs_path));
+    assert(emu_prefs_load(&cleared, prefs_path));
     assert(cleared.recent_count == 0U);
 
     (void)emu_unlink_file(prefs_path);
@@ -625,7 +625,7 @@ static void test_ui_wizard_identity_create_and_clone(const char *tmp_dir) {
 
     /* 3. ui_wizard_create_new_machine() with prefs ROM pre-fill + .scm round-trip. */
     UiUserPrefs prefs;
-    ui_prefs_init_defaults(&prefs);
+    emu_prefs_init_defaults(&prefs);
     snprintf(prefs.default_rom_low, sizeof(prefs.default_rom_low), "/roms/115988.bin");
     snprintf(prefs.default_rom_hi, sizeof(prefs.default_rom_hi), "/roms/115989.bin");
     snprintf(prefs.default_kernel, sizeof(prefs.default_kernel), "/roms/kernel.ilod");
@@ -823,6 +823,29 @@ int main(void) {
     host.get_ft_status = mock_get_ft_status;
     host.reconfigure_ft_video_in = mock_reconfigure_ft_video;
     host.reconfigure_ft_video_out = mock_reconfigure_ft_video;
+
+    /* Bug B regression check: CLI --overscan and --no-status-bar override prefs.scm */
+    {
+        UiUserPrefs pf;
+        emu_prefs_init_defaults(&pf);
+        pf.overscan_trim = true;
+        pf.status_bar = true;
+        assert(emu_prefs_save(&pf, main_prefs_path));
+        board->console.overscan_trim = false;
+        board->console.status_bar_enabled = false;
+        UiWorkbenchHost cli_host = host;
+        cli_host.cli_has_overscan_trim = true;
+        cli_host.cli_no_status_bar = true;
+        UiWorkbench *tmp_wb = ui_workbench_create(&cli_host);
+        assert(tmp_wb != NULL);
+        assert(!board->console.overscan_trim);
+        assert(!board->console.status_bar_enabled);
+        ui_workbench_destroy(tmp_wb);
+        board->console.overscan_trim = true;
+        board->console.status_bar_enabled = true;
+        (void)emu_unlink_file(main_prefs_path);
+        printf("PASS: test_cli_overrides_prefs_bug_b\n");
+    }
 
     UiWorkbench *wb = ui_workbench_create(&host);
     assert(wb != NULL);
@@ -1037,18 +1060,22 @@ int main(void) {
     assert(!board->console.mouse_captured);
     printf("PASS: test_mouse_capture_guard_and_rctrl_release\n");
 
-    /* 7. UI workbench bug report archive helper works cleanly via fallback path. */
-    char br_zip[384];
-    snprintf(br_zip, sizeof(br_zip), "%s/ivory_ui_test_br_%u.zip", tmp_dir, (unsigned)emu_pid());
+    /* 7. UI workbench bug report bundle helper works cleanly via fallback path. */
+    char br_dir[384];
+    snprintf(br_dir, sizeof(br_dir), "%s/ivory_ui_test_br_%u", tmp_dir, (unsigned)emu_pid());
     char br_err[256] = "";
-    assert(ui_workbench_save_bug_report(wb, br_zip, br_err, sizeof(br_err)));
-    FILE *zfp = fopen(br_zip, "rb");
-    assert(zfp != NULL);
-    unsigned char zhdr[4] = {0};
-    assert(fread(zhdr, 1U, 4U, zfp) == 4U);
-    fclose(zfp);
-    assert(zhdr[0] == 'P' && zhdr[1] == 'K' && zhdr[2] == 0x03 && zhdr[3] == 0x04);
-    (void)emu_unlink_file(br_zip);
+    assert(ui_workbench_save_bug_report(wb, br_dir, br_err, sizeof(br_err)));
+    char br_rep[440];
+    snprintf(br_rep, sizeof(br_rep), "%s/report.txt", br_dir);
+    FILE *rfp = fopen(br_rep, "rb");
+    assert(rfp != NULL);
+    fclose(rfp);
+    (void)emu_unlink_file(br_rep);
+    snprintf(br_rep, sizeof(br_rep), "%s/README.txt", br_dir); (void)emu_unlink_file(br_rep);
+    snprintf(br_rep, sizeof(br_rep), "%s/config.scm", br_dir); (void)emu_unlink_file(br_rep);
+    snprintf(br_rep, sizeof(br_rep), "%s/screen.ppm", br_dir); (void)emu_unlink_file(br_rep);
+    snprintf(br_rep, sizeof(br_rep), "%s/nvram.bin", br_dir); (void)emu_unlink_file(br_rep);
+    snprintf(br_rep, sizeof(br_rep), "%s/state.snap", br_dir); (void)emu_unlink_file(br_rep);
     printf("PASS: test_ui_workbench_save_bug_report\n");
 
     /* 7b. Video Recording UI: open via View menu, close/reopen, select 30 FPS, start/stop .y4m. */

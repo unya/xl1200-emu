@@ -772,6 +772,79 @@ int main(void) {
         }
     }
 
+    /* 7. Emacs-style s7 introspection, redacted formatter & provenance action-scripts */
+    {
+        char out[4096];
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/complete \"emu/wait\")", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "emu/wait-pc") != NULL && strstr(out, "emu/wait-steps") != NULL,
+                    "emu/complete missing emu/wait-* entries");
+
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/help \"emu/wait-pc\")", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "emu/wait-pc") != NULL, "emu/help missing emu/wait-pc docstring");
+
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/actions)", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "define") != NULL || out[0] == '(', "emu/actions did not return a list");
+
+        /* Redacted vs full config formatter (Bug E fix) */
+        snprintf(mcfg.rom_path, sizeof(mcfg.rom_path), "/home/secret/roms/115988-e.bin");
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/format-machine-config :redact-paths #t)", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "115988-e.bin") != NULL && strstr(out, "/home/secret/") == NULL,
+                    "redacted format-machine-config leaked host directory path");
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/format-machine-config :redact-paths #f)", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "/home/secret/roms/115988-e.bin") != NULL,
+                    "unredacted format-machine-config dropped full path");
+
+        /* Provenance-tracked action-scripts/ loader: sorted, skips dotfiles and backup~, error-isolated, drops deleted actions on reload */
+        char act_root[512];
+        char act_dir[560];
+        snprintf(act_root, sizeof(act_root), "%s/xl1200_act_test_%u", tmp_dir, (unsigned)emu_pid());
+        snprintf(act_dir, sizeof(act_dir), "%s/action-scripts", act_root);
+        ASSERT_TRUE(emu_os_mkdir_p(act_dir), "failed to create temp action-scripts dir");
+
+        char f_good[600], f_bad[600], f_dot[600], f_bak[600];
+        snprintf(f_good, sizeof(f_good), "%s/10-good.scm", act_dir);
+        snprintf(f_bad,  sizeof(f_bad),  "%s/20-bad.scm", act_dir);
+        snprintf(f_dot,  sizeof(f_dot),  "%s/.hidden.scm", act_dir);
+        snprintf(f_bak,  sizeof(f_bak),  "%s/30-backup.scm~", act_dir);
+
+        FILE *fp = fopen(f_good, "wb");
+        ASSERT_TRUE(fp != NULL, "open f_good");
+        fputs("(define-action test-dropin (:label \"Drop-In\" :menu \"Tools\") (+ 1 2))\n", fp);
+        fclose(fp);
+        fp = fopen(f_bad, "wb");
+        ASSERT_TRUE(fp != NULL, "open f_bad");
+        fputs("(error 'boom \"intentional bad script\")\n", fp);
+        fclose(fp);
+        fp = fopen(f_dot, "wb");
+        ASSERT_TRUE(fp != NULL, "open f_dot");
+        fputs("(define-action test-hidden (:label \"Hidden\") #t)\n", fp);
+        fclose(fp);
+        fp = fopen(f_bak, "wb");
+        ASSERT_TRUE(fp != NULL, "open f_bak");
+        fputs("(define-action test-backup (:label \"Backup\") #t)\n", fp);
+        fclose(fp);
+
+        snprintf(host.active_config_path, sizeof(host.active_config_path), "%.490s/m.scm", act_root);
+        /* Expected to report the isolated error from 20-bad.scm while still loading 10-good.scm */
+        ASSERT_TRUE(!emu_script_load_action_scripts(sc, err, sizeof(err)), "expected error from 20-bad.scm");
+        ASSERT_TRUE(strstr(err, "20-bad.scm") != NULL, "expected 20-bad.scm in error message");
+
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/actions)", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "test-dropin") != NULL, "10-good.scm action missing");
+        ASSERT_TRUE(strstr(out, "test-hidden") == NULL, "dotfile action should be skipped");
+        ASSERT_TRUE(strstr(out, "test-backup") == NULL, "backup~ action should be skipped");
+
+        /* Delete 10-good.scm and 20-bad.scm -> reload must succeed and drop test-dropin */
+        (void)emu_unlink_file(f_good);
+        (void)emu_unlink_file(f_bad);
+        (void)emu_unlink_file(f_dot);
+        (void)emu_unlink_file(f_bak);
+        ASSERT_TRUE(emu_script_reload_action_scripts(sc, err, sizeof(err)), err);
+        ASSERT_TRUE(emu_script_eval_string(sc, "(emu/actions)", NULL, out, sizeof(out), err, sizeof(err)), err);
+        ASSERT_TRUE(strstr(out, "test-dropin") == NULL, "deleted action script must be dropped on reload");
+        printf("PASS: s7 introspection, redacted formatter & provenance action-scripts\n");
+    }
+
     emu_script_destroy(sc);
     debug_ctl_close(&dbg);
     ivory_ckpt_destroy(&ckpts);

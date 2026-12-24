@@ -94,6 +94,8 @@ typedef struct UiWorkbenchHost {
     MerlinBoard             *board;
     IvoryMem                *mem;
     Xl1200Console           *con;
+    bool                     cli_has_overscan_trim;
+    bool                     cli_no_status_bar;
 
     /* Runtime synchronization & lifecycle hooks (all called on Main Thread) */
     void (*lock_state)(void *ctx);

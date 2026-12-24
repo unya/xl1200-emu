@@ -44,19 +44,7 @@
 
 
 
-typedef struct DebugCtlLastRpcReply {
-    bool     valid;
-    uint32_t call_id;
-    uint32_t status;
-    uint32_t payload_len;
-    char     summary[512];
-} DebugCtlLastRpcReply;
-
-
-extern DebugCtlLastRpcReply g_last_rpc_reply;
-
 /* Cross-TU internal helpers */
-void debug_ctl_on_rpc_reply(void *user_ctx, uint32_t call_id, uint32_t status, const uint8_t *payload, uint32_t payload_len);
 bool find_vme_color_display(const IvoryCoreApi *api, const VmeBus *vme, uint32_t *out_slot, VmeDisplayInfo *out_info);
 void format_mem_banks_compact(const IvoryMem *mem, char *out, size_t cap);
 void format_mw_compact(uint64_t words, char *out, size_t cap);
@@ -85,7 +73,6 @@ bool handle_cmd_watch(const DebugCtlSink *sink, const IvoryCoreApi *api, IvoryMe
 bool parse_hex_vma(const char *s, uint32_t *out);
 bool parse_u64_base(const char *s, int base, uint64_t *out);
 const char *pc_phase_str(IvoryWord pc);
-size_t pv_rpc_append_wire_str(uint8_t *dst, size_t cap, size_t off, const char *s);
 bool send_fmt(const DebugCtlSink *sink, const char *fmt, ...);
 bool send_word_line(const DebugCtlSink *sink, const char *prefix, uint32_t addr, IvoryWord w, bool has_pma, uint32_t pma);
 const IvoryCoreApi *srv_core_api(const DebugCtlServer *srv);

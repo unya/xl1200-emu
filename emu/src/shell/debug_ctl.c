@@ -5,6 +5,7 @@
  */
 
 #include "debug_ctl_internal.h"
+#include "ivory_script.h"
 
 
 /* ========================================================================== *
@@ -1070,10 +1071,10 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
             "  vme-list                    - list registered Merlin-II VMEbus slots, heads, and IRQ masks\n"
             "  ft status|regs|disasm|spad|bit|step|hazards - inspect/step FrameThrower ASQ\n"
             "  pv-status | pv-mouse <sid> <x> <y> [btn] [whl] - inspect IVPV/IVFB/RPC or inject abs mouse\n"
-            "  rpc-ping | rpc-eval <pkg> <form> | rpc-compile-load <path> | rpc-last - Host->Guest PV RPC\n"
+            "  pv-status | pv-mouse <sid> <x> <y> [btn] [wheel] - IVPV status & mouse inject\n"
             "  nmi | reset | power-reset   - assert Ivory NMI (0o5101), VMEbus warm reset, or cold power reset\n"
             "  ckpt [take [lbl]|list|config|purge|pin|unpin|del|clear] - dirty-page COW checkpoints\n"
-            "  rewind [id|-N] | goto <instr> - time-travel restore / deterministic input replay\n"
+            "  rewind [id|-N] - time-travel restore\n"
             "  save <path> | load <path>   - persistent versioned sparse .snap save/load\n"
             "  reload [path]               - hot-reload libivory_core live\n"
             "  type <text> | key <name> | keydown <name> | keyup <name> | mouse <dx> <dy> [btn] | serial-rx <ch> <hex>\n"
@@ -1482,85 +1483,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                         target_id, cpu->instr_count,
                         pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer,
                         cpu->halted ? "true" : "false");
-    }
-
-    if (strcmp(line, "goto") == 0) {
-        if (!api || !srv->ckpts) {
-            return send_fmt(sink, "ERR goto core/checkpoints not ready\n");
-        }
-        uint64_t target_instr = 0U;
-        if (*rest == '\0' || !parse_u64_base(rest, 0, &target_instr)) {
-            return send_fmt(sink, "ERR goto invalid target instr '%s'\n", rest);
-        }
-        const IvoryCheckpoint *ck = ivory_ckpt_find_nearest(srv->ckpts, target_instr);
-        if (!ck) {
-            return send_fmt(sink, "ERR goto no checkpoint <= %" PRIu64 "\n", target_instr);
-        }
-        uint32_t ck_id = ck->id;
-        IvoryStatus st = ivory_ckpt_restore(srv->ckpts, ck_id, cpu, mem, board, api);
-        if (st != IVORY_OK) {
-            return send_fmt(sink, "ERR goto restore ckpt=%u status=%d (%s)\n",
-                            ck_id, (int)st, debug_ctl_status_name(st));
-        }
-        vram_metrics_cache_invalidate();
-        if (mem) {
-            api->ivory_mem_watch_clear_hit(mem);
-        }
-        size_t cursor = 0U;
-        while (cursor < srv->ckpts->input_count &&
-               srv->ckpts->input_log[cursor].instr_count < cpu->instr_count) {
-            cursor++;
-        }
-        uint32_t replayed = 0U;
-        const char *stopped = "target";
-        uint64_t executed = 0U;
-        while (cpu->instr_count < target_instr && !cpu->halted && !board->console.quit_requested) {
-            replayed += ivory_ckpt_replay_events_at(srv->ckpts, cpu->instr_count, &cursor,
-                                                    cpu, board, api);
-            uint32_t cur_pc = (uint32_t)cpu->pc.q.pointer;
-            if (executed > 0U && srv->num_breakpoints > 0U &&
-                debug_ctl_has_breakpoint(srv, cur_pc)) {
-                srv->break_hit = true;
-                srv->break_hit_vma = cur_pc;
-                stopped = "breakpoint";
-                break;
-            }
-            st = api->ivory_cpu_step(cpu);
-            executed++;
-            if (mem && mem->watch_hit) {
-                stopped = "watchpoint";
-                break;
-            }
-            if ((int)st < 0) {
-                stopped = "error";
-                break;
-            }
-            if (cpu->halted || st == IVORY_HALTED) {
-                stopped = "halted";
-                break;
-            }
-        }
-        srv->paused = !cpu->halted;
-        cpu->external_clock = srv->realtime_clock;
-        debug_ctl_clock_reset_anchor(srv);
-        if (srv->video_rec.active) {
-            srv->video_rec.has_last_us = false;
-        }
-        board->console.cpu_halted = cpu->halted;
-        board->console.cpu_paused = srv->paused;
-        debug_ctl_rebind_audio(srv, board, cpu);
-        if (sdl_opened) {
-            sdl_console_present(&board->console, mem);
-        }
-        if ((int)st < 0) {
-            return send_fmt(sink, "ERR goto status=%d (%s) instr=%" PRIu64 " pc=%s:0x%08X\n",
-                            (int)st, debug_ctl_status_name(st), cpu->instr_count,
-                            pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
-        }
-        return send_fmt(sink,
-                        "OK goto instr=%" PRIu64 " target=%" PRIu64 " ckpt=%u replayed=%u stopped=%s pc=%s:0x%08X\n",
-                        cpu->instr_count, target_instr, ck_id, replayed, stopped,
-                        pc_phase_str(cpu->pc), (uint32_t)cpu->pc.q.pointer);
     }
 
     if (strcmp(line, "save") == 0) {
@@ -1997,91 +1919,6 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
                         (unsigned)sid, (unsigned)x, (unsigned)y, (unsigned)btn, (int)whl);
     }
 
-    if (strcmp(line, "rpc-last") == 0) {
-        if (!g_last_rpc_reply.valid) {
-            return send_fmt(sink, "OK rpc-last valid=false\n");
-        }
-        return send_fmt(sink, "OK rpc-last call_id=%u status=%u len=%u %s\n",
-                        g_last_rpc_reply.call_id, g_last_rpc_reply.status,
-                        g_last_rpc_reply.payload_len, g_last_rpc_reply.summary);
-    }
-
-    if (strcmp(line, "rpc-ping") == 0) {
-        if (!srv->pv_rpc_host) {
-            return send_fmt(sink, "ERR rpc-ping IVPV host RPC engine not active\n");
-        }
-        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
-                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_PING,
-                                              NULL, 0U, debug_ctl_on_rpc_reply, NULL);
-        if (cid == 0U) {
-            return send_fmt(sink, "ERR rpc-ping guest RPC channel not ready or ring full\n");
-        }
-        return send_fmt(sink, "OK rpc-ping queued call_id=%u\n", cid);
-    }
-
-    if (strcmp(line, "rpc-eval") == 0) {
-        if (!srv->pv_rpc_host) {
-            return send_fmt(sink, "ERR rpc-eval IVPV host RPC engine not active\n");
-        }
-        char pkg[128] = "CL-USER";
-        const char *form = rest;
-        if (*rest == '\0') {
-            return send_fmt(sink, "ERR rpc-eval usage: rpc-eval <pkg> <form>\n");
-        }
-        const char *sp2 = rest;
-        while (*sp2 != '\0' && !isspace((unsigned char)*sp2)) {
-            sp2++;
-        }
-        if (*sp2 != '\0' && rest[0] != '(') {
-            size_t plen = (size_t)(sp2 - rest);
-            if (plen >= sizeof(pkg)) {
-                plen = sizeof(pkg) - 1U;
-            }
-            memcpy(pkg, rest, plen);
-            pkg[plen] = '\0';
-            while (*sp2 == ' ' || *sp2 == '\t') {
-                sp2++;
-            }
-            form = sp2;
-        }
-        uint8_t wbuf[4096];
-        size_t off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), 0U, pkg);
-        if (off > 0U) {
-            off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), off, form);
-        }
-        if (off == 0U) {
-            return send_fmt(sink, "ERR rpc-eval payload too large\n");
-        }
-        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
-                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_EVAL_STRING,
-                                              wbuf, (uint32_t)off, debug_ctl_on_rpc_reply, NULL);
-        if (cid == 0U) {
-            return send_fmt(sink, "ERR rpc-eval guest RPC channel not ready or ring full\n");
-        }
-        return send_fmt(sink, "OK rpc-eval queued call_id=%u pkg=%s\n", cid, pkg);
-    }
-
-    if (strcmp(line, "rpc-compile-load") == 0) {
-        if (!srv->pv_rpc_host) {
-            return send_fmt(sink, "ERR rpc-compile-load IVPV host RPC engine not active\n");
-        }
-        if (*rest == '\0') {
-            return send_fmt(sink, "ERR rpc-compile-load requires <host_path>\n");
-        }
-        uint8_t wbuf[1024];
-        size_t off = pv_rpc_append_wire_str(wbuf, sizeof(wbuf), 0U, rest);
-        if (off == 0U) {
-            return send_fmt(sink, "ERR rpc-compile-load path too long\n");
-        }
-        uint32_t cid = pv_rpc_host_call_guest((PvRpcHost *)srv->pv_rpc_host,
-                                              PV_RPC_MOD_GUEST_CONTROL, PV_GPROC_COMPILE_LOAD_HOST,
-                                              wbuf, (uint32_t)off, debug_ctl_on_rpc_reply, NULL);
-        if (cid == 0U) {
-            return send_fmt(sink, "ERR rpc-compile-load guest RPC channel not ready or ring full\n");
-        }
-        return send_fmt(sink, "OK rpc-compile-load queued call_id=%u path=%s\n", cid, rest);
-    }
-
     if (strcmp(line, "bug-report") == 0) {
         char out_path[512];
         if (*rest != '\0') {
@@ -2093,6 +1930,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         board->console.cpu_paused = cpu->halted ? false : srv->paused;
         IvoryBugReportParams brp;
         memset(&brp, 0, sizeof(brp));
+        brp.cfg = srv->cfg;
         brp.dbg = srv;
         brp.serial_host = (const Xl1200SerialHost *)srv->serial_host;
         brp.ckpts = srv->ckpts;
@@ -2102,7 +1940,7 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
         brp.api = api;
         brp.include_snapshot = true;
         char err[256] = "";
-        IvoryStatus st = ivory_bug_report_save_zip(out_path, &brp, err, sizeof(err));
+        IvoryStatus st = ivory_bug_report_save_dir(out_path, &brp, err, sizeof(err));
         if (st != IVORY_OK) {
             return send_fmt(sink, "ERR bug-report path=%s status=%d (%s)\n",
                             out_path, (int)st, err[0] ? err : debug_ctl_status_name(st));
@@ -2143,9 +1981,9 @@ static bool debug_ctl_exec_line(DebugCtlServer *srv, const DebugCtlSink *sink, c
     return send_fmt(sink, "ERR unknown command '%s'\n", line);
 }
 
-bool debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
-                    IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
-                    bool sdl_opened, bool batch_mode) {
+bool debug_ctl_exec_raw(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
+                        IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
+                        bool sdl_opened, bool batch_mode) {
     if (!srv || !line || !cpu || !board) {
         return false;
     }
@@ -2155,6 +1993,26 @@ bool debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *l
         return send_fmt(sink, "ERR command line too long\n");
     }
     return debug_ctl_exec_line(srv, sink, buf, cpu, board, mem, sdl_opened, batch_mode);
+}
+
+bool debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
+                    IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
+                    bool sdl_opened, bool batch_mode) {
+    if (!srv || !line || !cpu || !board) {
+        return false;
+    }
+    if (!batch_mode && srv->script_ctx != NULL && !srv->in_script_dispatch) {
+        char out[16384];
+        char err[512];
+        srv->in_script_dispatch = true;
+        bool ok = emu_script_dispatch_ctl((EmuScriptCtx *)srv->script_ctx, line,
+                                          out, sizeof(out), err, sizeof(err));
+        srv->in_script_dispatch = false;
+        if (ok) {
+            return (out[0] != '\0') ? send_fmt(sink, "%s", out) : true;
+        }
+    }
+    return debug_ctl_exec_raw(srv, sink, line, cpu, board, mem, sdl_opened, batch_mode);
 }
 
 /* ========================================================================== *
@@ -2234,8 +2092,8 @@ bool debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
                 while ((nl = strchr(start, '\n')) != NULL) {
                     *nl = '\0';
                     handled = true;
-                    bool ok = debug_ctl_exec_line(srv, &cl_sink, start, cpu, board, mem,
-                                                  sdl_opened, false);
+                    bool ok = debug_ctl_exec(srv, &cl_sink, start, cpu, board, mem,
+                                             sdl_opened, false);
                     if (!ok) {
                         emu_ipc_endpoint_close(&cl->ep);
                         cl->rx_len = 0U;

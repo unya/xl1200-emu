@@ -70,9 +70,9 @@ static s7_pointer run_debug_ctl_cmd_str(s7_scheme *sc, EmuScriptCtx *ctx, const 
     DebugCtlSink sink = { .write = script_buf_sink_write, .ctx = &bs };
 
     host_lock(ctx->host);
-    bool ok = debug_ctl_exec(ctx->host->dbg, &sink, cmd_str,
-                             ctx->host->cpu, ctx->host->board, ctx->host->mem,
-                             ctx->host->sdl_opened, true);
+    bool ok = debug_ctl_exec_raw(ctx->host->dbg, &sink, cmd_str,
+                                 ctx->host->cpu, ctx->host->board, ctx->host->mem,
+                                 ctx->host->sdl_opened, true);
     host_unlock(ctx->host);
 
     if (!bs.buf) {
@@ -103,6 +103,27 @@ s7_pointer scm_emu_cmd(s7_scheme *sc, s7_pointer args) {
         return s7_wrong_type_arg_error(sc, "emu/cmd", 1, p_str, "string");
     }
     return run_debug_ctl_cmd_str(sc, ctx, s7_string(p_str));
+}
+
+s7_pointer scm_emu_cmd_raw(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    s7_pointer p_str = s7_car(args);
+    if (!s7_is_string(p_str)) {
+        return s7_wrong_type_arg_error(sc, "emu/%cmd-raw", 1, p_str, "string");
+    }
+    if (!ctx || !ctx->host || !ctx->host->dbg || !ctx->host->cpu || !ctx->host->board) {
+        return s7_make_string(sc, "ERR emulator not initialized\n");
+    }
+    ScriptBufSink bs = { NULL, 0U, 0U };
+    DebugCtlSink sink = { .write = script_buf_sink_write, .ctx = &bs };
+    host_lock(ctx->host);
+    (void)debug_ctl_exec_raw(ctx->host->dbg, &sink, s7_string(p_str),
+                             ctx->host->cpu, ctx->host->board, ctx->host->mem,
+                             ctx->host->sdl_opened, true);
+    host_unlock(ctx->host);
+    s7_pointer res = s7_make_string(sc, bs.buf ? bs.buf : "");
+    free(bs.buf);
+    return res;
 }
 
 static const char *fep_format_kw_name(FepImageFormat fmt) {
@@ -911,6 +932,17 @@ s7_pointer scm_emu_warm_reset(s7_scheme *sc, s7_pointer args) {
     api->merlin_warm_reset(ctx->host->board);
     (void)api->ivory_cpu_assert_init(ctx->host->cpu);
     if (ctx->host->dbg) {
+        if (ctx->host->dbg->pv_rpc_host) {
+            pv_rpc_host_reset((PvRpcHost *)ctx->host->dbg->pv_rpc_host);
+        }
+        if (ctx->host->dbg->audio_host) {
+            Xl1200Audio *audio = (Xl1200Audio *)ctx->host->dbg->audio_host;
+            sdl_audio_set_clock_source(audio, &ctx->host->cpu->microsecond_clock);
+            Xl1200AudioCallback acb;
+            sdl_audio_fill_callback(audio, &acb);
+            merlin_set_audio_callback(ctx->host->board, &acb);
+            sdl_audio_set_silenced(audio, ctx->host->dbg->paused);
+        }
         ctx->host->dbg->break_hit = false;
         ctx->host->cpu->external_clock = ctx->host->dbg->realtime_clock;
         debug_ctl_clock_reset_anchor(ctx->host->dbg);
@@ -1401,5 +1433,54 @@ s7_pointer scm_emu_audio_beep(s7_scheme *sc, s7_pointer args) {
     }
     sdl_audio_test_beep(audio, dur_ms);
     return s7_t(sc);
+}
+
+s7_pointer scm_emu_export_bug_report(s7_scheme *sc, s7_pointer args) {
+    EmuScriptCtx *ctx = ctx_from_s7(sc);
+    if (!ctx || !ctx->host) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, "emu/export-bug-report: not initialized")));
+    }
+    const char *dir = NULL;
+    char def_dir[256];
+    if (s7_is_pair(args)) {
+        s7_pointer p_dir = s7_car(args);
+        if (!s7_is_string(p_dir)) {
+            return s7_wrong_type_arg_error(sc, "emu/export-bug-report", 1, p_dir, "string");
+        }
+        dir = s7_string(p_dir);
+    }
+    if (!dir || dir[0] == '\0') {
+        ivory_bug_report_default_filename(def_dir, sizeof(def_dir));
+        dir = def_dir;
+    }
+
+    char err[256] = {0};
+    host_lock(ctx->host);
+    const IvoryCoreApi *api = host_api(ctx->host);
+    IvoryBugReportParams brp;
+    memset(&brp, 0, sizeof(brp));
+    brp.cfg              = ctx->host->cfg;
+    brp.active_cfg_path  = ctx->host->active_config_path;
+    brp.dbg              = ctx->host->dbg;
+    brp.serial_host      = (ctx->host->dbg && ctx->host->dbg->serial_host)
+                               ? (const Xl1200SerialHost *)ctx->host->dbg->serial_host
+                               : NULL;
+    brp.ckpts            = (ctx->host->dbg) ? ctx->host->dbg->ckpts : NULL;
+    brp.cpu              = ctx->host->cpu;
+    brp.mem              = ctx->host->mem;
+    brp.board            = ctx->host->board;
+    brp.api              = api;
+    brp.include_snapshot = (api != NULL && ctx->host->cpu != NULL &&
+                            ctx->host->mem != NULL && ctx->host->board != NULL &&
+                            !(ctx->host->dbg && ctx->host->dbg->powered_off));
+    IvoryStatus st = ivory_bug_report_save_dir(dir, &brp, err, sizeof(err));
+    host_unlock(ctx->host);
+
+    if (st != IVORY_OK) {
+        return s7_error(sc, s7_make_symbol(sc, "emu-error"),
+                        s7_list(sc, 1, s7_make_string(sc, err[0] ? err : "bug report export failed")));
+    }
+    return s7_make_string(sc, dir);
 }
 

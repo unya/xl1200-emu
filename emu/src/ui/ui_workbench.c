@@ -229,7 +229,6 @@ void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_vme_ivfb = c->vme_ivfb ? 1 : 0;
     wb->setup_ivfb_heads = (c->ivfb_heads >= 1U && c->ivfb_heads <= 4U) ? (int)c->ivfb_heads : 1;
     snprintf(wb->buf_pv_host_dir, sizeof(wb->buf_pv_host_dir), "%s", c->pv_host_dir);
-    snprintf(wb->buf_pv_rpc_socket, sizeof(wb->buf_pv_rpc_socket), "%s", c->pv_rpc_socket);
     wb->chk_audio_enabled = c->audio_enabled ? 1 : 0;
     wb->setup_audio_volume = (c->audio_volume <= 100U)
                                  ? (int)c->audio_volume
@@ -346,7 +345,6 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
                         ? (uint32_t)wb->setup_ivfb_heads
                         : 1U;
     snprintf(c->pv_host_dir, sizeof(c->pv_host_dir), "%s", wb->buf_pv_host_dir);
-    snprintf(c->pv_rpc_socket, sizeof(c->pv_rpc_socket), "%s", wb->buf_pv_rpc_socket);
     c->audio_enabled = (wb->chk_audio_enabled != 0);
     c->audio_volume = (wb->setup_audio_volume >= 0 && wb->setup_audio_volume <= 100)
                           ? (uint32_t)wb->setup_audio_volume
@@ -1159,7 +1157,7 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0xF8007162");
 
     /* Load persistent user preferences (prefs.scm) and apply when present */
-    bool prefs_loaded = ui_prefs_load(&wb->prefs, NULL);
+    bool prefs_loaded = emu_prefs_load(&wb->prefs, NULL);
     if (prefs_loaded) {
         wb->large_font = wb->prefs.large_font;
         if (wb->host.con) {
@@ -1167,8 +1165,12 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
             sdl_console_set_crt_mode(wb->host.con, (Xl1200CrtMode)wb->prefs.crt_mode);
             sdl_console_set_release_hotkey(wb->host.con,
                                            (Xl1200ReleaseHotkey)wb->prefs.release_hotkey);
-            wb->host.con->overscan_trim = wb->prefs.overscan_trim;
-            wb->host.con->status_bar_enabled = wb->prefs.status_bar;
+            if (!wb->host.cli_has_overscan_trim) {
+                wb->host.con->overscan_trim = wb->prefs.overscan_trim;
+            }
+            if (!wb->host.cli_no_status_bar) {
+                wb->host.con->status_bar_enabled = wb->prefs.status_bar;
+            }
         }
         if (wb->prefs.audio_muted) {
             wb_set_audio_muted(wb, true);
@@ -1195,8 +1197,8 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     }
     if (wb->host.active_config_path && wb->host.active_config_path[0] != '\0') {
         const char *mname = (wb->host.cfg && wb->host.cfg->name[0]) ? wb->host.cfg->name : NULL;
-        ui_prefs_add_recent(&wb->prefs, wb->host.active_config_path, mname);
-        (void)ui_prefs_save(&wb->prefs, NULL);
+        emu_prefs_add_recent(&wb->prefs, wb->host.active_config_path, mname);
+        (void)emu_prefs_save(&wb->prefs, NULL);
     }
 
     ui_wizard_init(&wb->wizard, &wb->prefs, wb->host.cfg);
@@ -1295,7 +1297,7 @@ bool ui_workbench_save_bug_report(UiWorkbench *wb, const char *path,
     brp.board = wb->host.board;
     brp.api = wb->host.core_loader ? wb->host.core_loader->api : NULL;
     brp.include_snapshot = true;
-    IvoryStatus st = ivory_bug_report_save_zip(path, &brp, err_buf, err_cap);
+    IvoryStatus st = ivory_bug_report_save_dir(path, &brp, err_buf, err_cap);
     wb_unlock(wb);
     return st == IVORY_OK;
 }

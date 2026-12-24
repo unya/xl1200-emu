@@ -178,7 +178,7 @@ typedef struct EmuCliConfig {
     bool          has_ivfb_heads;
     uint32_t      ivfb_heads;
     const char   *pv_host_dir;
-    const char   *pv_rpc_socket;
+    bool          load_user_actions;
     bool          has_audio;
     bool          audio_enabled;
     bool          has_audio_volume;
@@ -305,6 +305,7 @@ typedef struct MainScriptCtx {
     MerlinBoard     *board;
     DebugCtlServer  *dbg;
     EmuRuntime      *rt;
+    int             *lock_depth;
     uint32_t         break_vma;
     bool             has_break;
     bool             sdl_opened;

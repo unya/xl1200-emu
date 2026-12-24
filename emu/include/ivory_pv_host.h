@@ -330,17 +330,6 @@ typedef enum PvRpcErrorCode {
 #define PV_FS_XLATE_LISP_CHARS           UINT32_C(3) /* 1 DTP_CHARACTER/word + unix xlate */
 #define PV_FS_XLATE_FLAG_VMA             (UINT32_C(1) << 8) /* force VMA translation on buf_addr */
 
-/* External RPC Sidecar Proxy framed binary protocol (docs/genera-pv.md §3.4b) */
-#define PV_SIDECAR_FRAME_MAGIC           UINT32_C(0x50565250) /* "PVRP" LE */
-#define PV_SIDECAR_HEADER_BYTES          16U
-#define PV_SIDECAR_MAX_PAYLOAD_BYTES     UINT32_C(65536)
-
-#define PV_SIDECAR_FRAME_REGISTER_MOD    UINT32_C(1) /* payload: u32 module_id + string name */
-#define PV_SIDECAR_FRAME_UNREGISTER_MOD  UINT32_C(2) /* payload: u32 module_id */
-#define PV_SIDECAR_FRAME_RPC_CALL        UINT32_C(3) /* payload: u32 mod, u32 proc, u32 status, raw... */
-#define PV_SIDECAR_FRAME_RPC_REPLY       UINT32_C(4) /* payload: u32 mod, u32 proc, u32 status, raw... */
-#define PV_SIDECAR_FRAME_CTRL_ACK        UINT32_C(5) /* payload: u32 status, u32 detail */
-
 /* ========================================================================== *
  * 4. CORE VME CARD API (vme_ivpv.c & vme_ivfb.c — pure ISO C11, CORE_SRCS)   *
  * ========================================================================== */
@@ -427,7 +416,6 @@ typedef struct PvRpcHostCallbacks {
 typedef struct PvRpcHostConfig {
     IvoryMem           *mem;                     /* Fast-path direct main RAM pointer (optional if raw_read/write set) */
     const char         *host_fs_root;            /* Sandboxed root dir for HOST: (NULL/empty disables HOST:) */
-    const char         *sidecar_listen;          /* AF_UNIX path, Win32 pipe, or "tcp:host:port" / "host:port" (NULL disables) */
     bool                clipboard_main_thread_only; /* true in SDL3 GUI: defer clipboard callbacks to pv_rpc_host_poll_main_thread */
     PvRpcHostCallbacks  cb;
 } PvRpcHostConfig;
@@ -436,10 +424,6 @@ typedef struct PvRpcHostStats {
     bool     chan_valid;
     bool     vma_mode;
     bool     host_fs_enabled;
-    bool     sidecar_listening;
-    uint16_t sidecar_tcp_port;
-    uint32_t sidecar_clients;
-    uint32_t sidecar_modules;
     uint32_t open_files;
     uint64_t g2h_calls_total;
     uint64_t h2g_calls_total;
@@ -447,7 +431,6 @@ typedef struct PvRpcHostStats {
     uint64_t dma_bytes_written;
     uint64_t sandbox_rejections;
     char     host_fs_root[256];
-    char     sidecar_endpoint[256U];
 } PvRpcHostStats;
 
 PvRpcHost *pv_rpc_host_create(const PvRpcHostConfig *cfg, char *err_buf, size_t err_cap);

@@ -482,61 +482,6 @@ bool handle_cmd_color_dump(const DebugCtlSink *sink, const IvoryCoreApi *api,
                     dinfo.active ? "true" : "false");
 }
 
-DebugCtlLastRpcReply g_last_rpc_reply;
-
-void debug_ctl_on_rpc_reply(void *user_ctx, uint32_t call_id, uint32_t status,
-                                   const uint8_t *payload, uint32_t payload_len) {
-    (void)user_ctx;
-    g_last_rpc_reply.valid = true;
-    g_last_rpc_reply.call_id = call_id;
-    g_last_rpc_reply.status = status;
-    g_last_rpc_reply.payload_len = payload_len;
-    g_last_rpc_reply.summary[0] = '\0';
-    if (payload && payload_len >= 4U) {
-        size_t pos = 0U;
-        size_t out = 0U;
-        uint32_t first_u32 = (uint32_t)payload[0] | ((uint32_t)payload[1] << 8) |
-                             ((uint32_t)payload[2] << 16) | ((uint32_t)payload[3] << 24);
-        /* Extract printable ASCII segments for quick inspection */
-        int n = snprintf(g_last_rpc_reply.summary, sizeof(g_last_rpc_reply.summary),
-                         "u32[0]=%u len=%u text=\"", first_u32, payload_len);
-        if (n > 0 && (size_t)n < sizeof(g_last_rpc_reply.summary)) {
-            out = (size_t)n;
-        }
-        while (pos < (size_t)payload_len && out + 3U < sizeof(g_last_rpc_reply.summary)) {
-            unsigned char c = payload[pos++];
-            if (c >= 0x20U && c < 0x7FU && c != '"') {
-                g_last_rpc_reply.summary[out++] = (char)c;
-            } else if (c == '\n' || c == '\t') {
-                g_last_rpc_reply.summary[out++] = ' ';
-            }
-        }
-        if (out + 2U < sizeof(g_last_rpc_reply.summary)) {
-            g_last_rpc_reply.summary[out++] = '"';
-            g_last_rpc_reply.summary[out] = '\0';
-        }
-    }
-}
-
-size_t pv_rpc_append_wire_str(uint8_t *dst, size_t cap, size_t off, const char *s) {
-    size_t slen = s ? strlen(s) : 0U;
-    size_t padded = (slen + 3U) & ~3U;
-    if (off + 4U + padded > cap) {
-        return 0U;
-    }
-    dst[off + 0U] = (uint8_t)(slen & 0xFFU);
-    dst[off + 1U] = (uint8_t)((slen >> 8) & 0xFFU);
-    dst[off + 2U] = (uint8_t)((slen >> 16) & 0xFFU);
-    dst[off + 3U] = (uint8_t)((slen >> 24) & 0xFFU);
-    if (slen > 0U) {
-        memcpy(dst + off + 4U, s, slen);
-    }
-    if (padded > slen) {
-        memset(dst + off + 4U + slen, 0, padded - slen);
-    }
-    return off + 4U + padded;
-}
-
 bool handle_cmd_pv_status(const DebugCtlSink *sink, const DebugCtlServer *srv,
                                  const IvoryCoreApi *api, const MerlinBoard *board) {
     if (!api || !board) {
@@ -576,12 +521,10 @@ bool handle_cmd_pv_status(const DebugCtlSink *sink, const DebugCtlServer *srv,
         memset(&ps, 0, sizeof(ps));
         pv_rpc_host_get_stats((const PvRpcHost *)srv->pv_rpc_host, &ps);
         if (!send_fmt(sink,
-                      "  rpc     : chan_valid=%s vma_mode=%s fs=%s sidecar=%s(port=%u clients=%u mods=%u) open_files=%u\n",
+                      "  rpc     : chan_valid=%s vma_mode=%s fs=%s open_files=%u\n",
                       ps.chan_valid ? "true" : "false",
                       ps.vma_mode ? "true" : "false",
                       ps.host_fs_enabled ? "true" : "false",
-                      ps.sidecar_listening ? "true" : "false",
-                      (unsigned)ps.sidecar_tcp_port, ps.sidecar_clients, ps.sidecar_modules,
                       ps.open_files)) {
             return false;
         }

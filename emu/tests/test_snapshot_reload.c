@@ -951,7 +951,7 @@ static void snap_test_put_le64(uint8_t *dst, uint64_t v) {
     }
 }
 
-static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api) {
+static void test_multibank_cow_and_snap_v2(const IvoryCoreApi *api) {
     const uint32_t MW = UINT32_C(1048576);
     char tmp_dir[256];
     emu_temp_dir(tmp_dir, sizeof(tmp_dir));
@@ -1138,7 +1138,7 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
         }
 
         size_t v1_payload_len = (size_t)fsz - 24U - ebnk_empty_bytes - vme0_empty_bytes;
-        snap_test_put_le32(&buf[4], IVORY_SNAP_VERSION_V1);
+        snap_test_put_le32(&buf[4], 1U); /* legacy v1 */
         snap_test_put_le64(&buf[8], (uint64_t)v1_payload_len);
         snap_test_put_le64(&buf[16], snap_test_fnv1a_64(&buf[24], v1_payload_len));
 
@@ -1154,17 +1154,9 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
         emu_aligned_free(m8);
         emu_aligned_free(b8);
 
-        /* Load v1 .snap onto the live 20 MW machine (with dirty expansion banks) */
-        assert(api->ivory_mem_raw_write_pma(mem, pma_b1, v_trash) == IVORY_OK);
-        assert(api->ivory_mem_raw_write_pma(mem, pma_b2, v_trash) == IVORY_OK);
-        assert(api->ivory_mem_raw_write_pma(mem, pma_b3, v_trash) == IVORY_OK);
-
-        assert(ivory_snap_load_file(snap_v1_path, cpu, mem, board, &store, api) == IVORY_OK);
-        assert(cpu->instr_count == 4321U);
-        assert(api->ivory_mem_raw_read_pma(mem, pma_b0, &got) == IVORY_OK && got.raw == v1_legacy_w.raw);
-        assert(api->ivory_mem_raw_read_pma(mem, pma_b1, &got) == IVORY_OK && got.raw == 0U);
-        assert(api->ivory_mem_raw_read_pma(mem, pma_b2, &got) == IVORY_OK && got.raw == 0U);
-        assert(api->ivory_mem_raw_read_pma(mem, pma_b3, &got) == IVORY_OK && got.raw == 0U);
+        /* Legacy v1 .snap must be cleanly rejected with IVORY_ERR_BAD_FORMAT */
+        assert(ivory_snap_load_file(snap_v1_path, cpu, mem, board, &store, api) ==
+               IVORY_ERR_BAD_FORMAT);
     }
 
     ivory_ckpt_destroy(&store);
@@ -1174,7 +1166,7 @@ static void test_multibank_cow_and_snap_v2_and_v1_compat(const IvoryCoreApi *api
     emu_aligned_free(board);
     emu_unlink_file(snap_v2_path);
     emu_unlink_file(snap_v1_path);
-    printf("PASS: test_multibank_cow_and_snap_v2_and_v1_compat\n");
+    printf("PASS: test_multibank_cow_and_snap_v2\n");
 }
 
 /* ========================================================================== *
@@ -2023,7 +2015,7 @@ int main(void) {
     test_deterministic_input_log_and_replay(loader.api);
     test_pma_and_vma_watchpoints(loader.api);
     test_snap_file_save_load_and_corruption(loader.api);
-    test_multibank_cow_and_snap_v2_and_v1_compat(loader.api);
+    test_multibank_cow_and_snap_v2(loader.api);
     test_framethrower_cow_rewind_and_snap_head_reset(loader.api);
     test_framethrower_next_ca_isr_and_ramdac_lanes(loader.api);
 

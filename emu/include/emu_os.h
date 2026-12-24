@@ -41,9 +41,11 @@
 #  endif
 #  include <winsock2.h>
 #  include <windows.h>
+#  include <direct.h>
 #  include <malloc.h>
 #  include <process.h>
 #else
+#  include <dirent.h>
 #  include <dlfcn.h>
 #  include <errno.h>
 #  if defined(__APPLE__)
@@ -51,6 +53,8 @@
 #  endif
 #  include <pthread.h>
 #  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <sys/types.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -554,6 +558,254 @@ static inline bool emu_unlink_file(const char *path) {
 #else
     return unlink(path) == 0;
 #endif
+}
+
+static inline bool emu_os_mkdir_one(const char *dir) {
+    if (!dir || dir[0] == '\0') {
+        return true;
+    }
+#if defined(_WIN32)
+    if (_mkdir(dir) == 0 || errno == EEXIST) {
+        return true;
+    }
+    DWORD attr = GetFileAttributesA(dir);
+    return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0U);
+#else
+    if (mkdir(dir, 0755) == 0 || errno == EEXIST) {
+        return true;
+    }
+    struct stat st;
+    return (stat(dir, &st) == 0) && S_ISDIR(st.st_mode);
+#endif
+}
+
+static inline bool emu_os_mkdir_p(const char *dir) {
+    if (!dir || dir[0] == '\0') {
+        return true;
+    }
+    char buf[1024];
+    size_t len = strlen(dir);
+    if (len >= sizeof(buf)) {
+        return false;
+    }
+    memcpy(buf, dir, len + 1U);
+    while (len > 1U && (buf[len - 1U] == '/' || buf[len - 1U] == '\\')) {
+        if (len == 3U && buf[1] == ':') {
+            break;
+        }
+        buf[--len] = '\0';
+    }
+    size_t start = 0U;
+    if (buf[0] == '/' || buf[0] == '\\') {
+        start = 1U;
+    } else if (len >= 2U && buf[1] == ':') {
+        start = (len >= 3U && (buf[2] == '/' || buf[2] == '\\')) ? 3U : 2U;
+    }
+    for (size_t i = start; i < len; i++) {
+        if (buf[i] == '/' || buf[i] == '\\') {
+            char saved = buf[i];
+            buf[i] = '\0';
+            if (buf[0] != '\0' && !emu_os_mkdir_one(buf)) {
+                buf[i] = saved;
+                return false;
+            }
+            buf[i] = saved;
+        }
+    }
+    return emu_os_mkdir_one(buf);
+}
+
+static inline bool emu_os_user_config_dir(char *buf, size_t cap) {
+    if (!buf || cap < 2U) {
+        return false;
+    }
+    buf[0] = '\0';
+#if defined(_WIN32)
+    const char *appdata = getenv("APPDATA");
+    if (appdata && appdata[0] != '\0') {
+        int n = snprintf(buf, cap, "%.*s\\ivory-xl1200",
+                         (int)(cap > 20U ? cap - 20U : 0U), appdata);
+        return (n > 0 && (size_t)n < cap);
+    }
+    const char *profile = getenv("USERPROFILE");
+    if (profile && profile[0] != '\0') {
+        int n = snprintf(buf, cap, "%.*s\\.config\\ivory-xl1200",
+                         (int)(cap > 28U ? cap - 28U : 0U), profile);
+        return (n > 0 && (size_t)n < cap);
+    }
+#elif defined(__APPLE__)
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int n = snprintf(buf, cap, "%.*s/Library/Application Support/ivory-xl1200",
+                         (int)(cap > 52U ? cap - 52U : 0U), home);
+        return (n > 0 && (size_t)n < cap);
+    }
+#else
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(buf, cap, "%.*s/ivory-xl1200",
+                         (int)(cap > 20U ? cap - 20U : 0U), xdg);
+        return (n > 0 && (size_t)n < cap);
+    }
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        int n = snprintf(buf, cap, "%.*s/.config/ivory-xl1200",
+                         (int)(cap > 28U ? cap - 28U : 0U), home);
+        return (n > 0 && (size_t)n < cap);
+    }
+#endif
+    return false;
+}
+
+static inline bool emu_os_prefs_default_path(char *buf, size_t cap) {
+    if (!buf || cap < 2U) {
+        return false;
+    }
+    buf[0] = '\0';
+    const char *env_override = getenv("IVORY_PREFS_PATH");
+    if (env_override && env_override[0] != '\0') {
+        size_t elen = strlen(env_override);
+        if (elen >= cap) {
+            return false;
+        }
+        memcpy(buf, env_override, elen + 1U);
+        return true;
+    }
+    char dir[1024];
+    if (emu_os_user_config_dir(dir, sizeof(dir))) {
+#if defined(_WIN32)
+        int n = snprintf(buf, cap, "%.*s\\prefs.scm",
+                         (int)(cap > 16U ? cap - 16U : 0U), dir);
+#else
+        int n = snprintf(buf, cap, "%.*s/prefs.scm",
+                         (int)(cap > 16U ? cap - 16U : 0U), dir);
+#endif
+        return (n > 0 && (size_t)n < cap);
+    }
+    if (cap < sizeof("prefs.scm")) {
+        return false;
+    }
+    memcpy(buf, "prefs.scm", sizeof("prefs.scm"));
+    return true;
+}
+
+static inline int emu_os_str_cmp_ptr(const void *a, const void *b) {
+    const char *const *sa = (const char *const *)a;
+    const char *const *sb = (const char *const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static inline void emu_os_list_dir_free(char **names, size_t count) {
+    if (!names) {
+        return;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        free(names[i]);
+    }
+    free(names);
+}
+
+static inline bool emu_os_list_dir(const char *dir, char ***out_names, size_t *out_count) {
+    if (out_names) {
+        *out_names = NULL;
+    }
+    if (out_count) {
+        *out_count = 0U;
+    }
+    if (!dir || dir[0] == '\0' || !out_names || !out_count) {
+        return false;
+    }
+
+    char **items = NULL;
+    size_t count = 0U;
+    size_t cap = 0U;
+
+#if defined(_WIN32)
+    char pattern[1024];
+    size_t dlen = strlen(dir);
+    if (dlen + 3U >= sizeof(pattern)) {
+        return false;
+    }
+    int pn = snprintf(pattern, sizeof(pattern), "%s%s*",
+                      dir, (dlen > 0U && (dir[dlen - 1U] == '\\' || dir[dlen - 1U] == '/')) ? "" : "\\");
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+        return false;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    do {
+        const char *name = fd.cFileName;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        size_t nlen = strlen(name);
+        char *dup = (char *)malloc(nlen + 1U);
+        if (!dup) {
+            FindClose(h);
+            emu_os_list_dir_free(items, count);
+            return false;
+        }
+        memcpy(dup, name, nlen + 1U);
+        if (count == cap) {
+            size_t ncap = cap ? (cap * 2U) : 16U;
+            char **ni = (char **)realloc(items, ncap * sizeof(*ni));
+            if (!ni) {
+                free(dup);
+                FindClose(h);
+                emu_os_list_dir_free(items, count);
+                return false;
+            }
+            items = ni;
+            cap = ncap;
+        }
+        items[count++] = dup;
+    } while (FindNextFileA(h, &fd) != 0);
+    FindClose(h);
+#else
+    DIR *dp = opendir(dir);
+    if (!dp) {
+        return false;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        size_t nlen = strlen(name);
+        char *dup = (char *)malloc(nlen + 1U);
+        if (!dup) {
+            closedir(dp);
+            emu_os_list_dir_free(items, count);
+            return false;
+        }
+        memcpy(dup, name, nlen + 1U);
+        if (count == cap) {
+            size_t ncap = cap ? (cap * 2U) : 16U;
+            char **ni = (char **)realloc(items, ncap * sizeof(*ni));
+            if (!ni) {
+                free(dup);
+                closedir(dp);
+                emu_os_list_dir_free(items, count);
+                return false;
+            }
+            items = ni;
+            cap = ncap;
+        }
+        items[count++] = dup;
+    }
+    closedir(dp);
+#endif
+
+    if (count > 1U) {
+        qsort(items, count, sizeof(*items), emu_os_str_cmp_ptr);
+    }
+    *out_names = items;
+    *out_count = count;
+    return true;
 }
 
 /* -------------------------------------------------------------------------- *
