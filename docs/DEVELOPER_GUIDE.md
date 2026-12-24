@@ -248,16 +248,15 @@ nix develop .#mingw --command make -C emu TARGET_OS=windows dist-win test-win te
   --rom ivory-fep-roms/fep330/rom.dump --script emu/tests/e2e_suite.scm
 
 # Inspect, disassemble, profile, or hot-reload a running instance via debug IPC
-./scripts/xl1200-ctl.sh status
+python3 scripts/xl1200-ctl.py status
 python3 scripts/xl1200-ctl.py bt-sym 16
 python3 scripts/xl1200-ctl.py sample-sym 300 100 /tmp/genera.folded
-./scripts/xl1200-ctl.sh reload
+python3 scripts/xl1200-ctl.py reload
 
 # FEP disk, MacIvory APM/HFS converter & offline file injection toolkit
 ./emu/build/ivory-fep-convert --info disks/genera83.raw
 ./emu/build/ivory-fep-convert macivory-disk.img xl1200.raw
 ./emu/build/ivory-fep-convert --inject disks/my-fep.raw prom/build/custom-diag.flod CUSTOM-DIAG FLOD 1
-./scripts/xl1200-disk.sh batch scratch:512 backup:tape --dir disks/
 ```
 
 ### 7.4 Version Control & Worklogs

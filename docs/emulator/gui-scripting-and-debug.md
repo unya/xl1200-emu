@@ -1,6 +1,6 @@
 # Host Runtime, GUI Workbench, `s7` Scripting, Live Debug IPC & Snapshots
 
-This document covers the Host Shell subsystem of `emu/`: OS portability (`emu_os.h`, `emu_io.h`, `emu_ipc.h`/`emu_ipc.c`), the 2-thread coordinator (`main.c`), SDL3 multi-head console, Wayland→X11 fallback & LED strip (`sdl_console.c`, `sdl_audio.c`, `keymap.c`), `microui` workbench (`ui_workbench.c`), `s7` Scheme machine configuration and `call/cc` automation (`emu_script.c`), live debug/puppet IPC (`debug_ctl.c`, `scripts/xl1200-ctl.sh`, `scripts/xl1200-ctl.py`), `Bug Dump` (`bug_report.c`), and COW checkpointing / time-travel / sparse `.snap` v2 persistence (`snapshot.c`).
+This document covers the Host Shell subsystem of `emu/`: OS portability (`emu_os.h`, `emu_io.h`, `emu_ipc.h`/`emu_ipc.c`), the 2-thread coordinator (`main.c`), SDL3 multi-head console, Wayland→X11 fallback & LED strip (`sdl_console.c`, `sdl_audio.c`, `keymap.c`), `microui` workbench (`ui_workbench.c`), `s7` Scheme machine configuration and `call/cc` automation (`emu_script.c`), live debug/puppet IPC (`debug_ctl.c`, `scripts/xl1200-ctl.py`), `Bug Dump` (`bug_report.c`), and COW checkpointing / time-travel / sparse `.snap` v2 persistence (`snapshot.c`).
 
 ---
 
@@ -210,7 +210,7 @@ Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) i
 
 ## 5. Live Debug IPC, Puppet Mode & Time-Travel Snapshots
 
-### Unified `DebugCtlSink` Transports ([debug_ctl.c](../../emu/src/shell/debug_ctl.c), [scripts/xl1200-ctl.sh](../../scripts/xl1200-ctl.sh))
+### Unified `DebugCtlSink` Transports ([debug_ctl.c](../../emu/src/shell/debug_ctl.c), [scripts/xl1200-ctl.py](../../scripts/xl1200-ctl.py))
 Every command handler writes into a unified `DebugCtlSink` spanning four frontends simultaneously:
 1. **Local socket / pipe** (enabled by default unless `--no-debug-sock` / `:debug-local #f`):
    - POSIX: `AF_UNIX` stream socket `/tmp/ivory-xl1200-<pid>.sock` (cleaned up on exit)
@@ -219,7 +219,7 @@ Every command handler writes into a unified `DebugCtlSink` spanning four fronten
 3. **Puppet mode** (`--puppet "<cmds>"`, `--puppet-file`, `--puppet-stdio`): semicolon/newline script execution against the exact same parser.
 4. **`s7` bridge** (`emu/cmd "..."`): direct in-process invocation without socket overhead.
 
-Client convenience helpers: `./scripts/xl1200-ctl.sh [--list | --sock PATH] [COMMAND...]` (POSIX shell) and `python3 scripts/xl1200-ctl.py [--list | --sock PATH | --pipe NAME | --tcp HOST:PORT] [COMMAND...]` (cross-platform Linux/macOS/Windows; see [`docs/TROUBLESHOOTING.md`](../TROUBLESHOOTING.md)).
+Client convenience helper: `python3 scripts/xl1200-ctl.py [--list | --sock PATH | --pipe NAME | --tcp HOST:PORT] [COMMAND...]` (cross-platform Linux/macOS/Windows one-shot & interactive REPL; see [`docs/TROUBLESHOOTING.md`](../TROUBLESHOOTING.md)).
 
 ### Live Debug Command Reference (`debug_ctl.c` `help`)
 | Group | Commands |

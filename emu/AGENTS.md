@@ -17,4 +17,4 @@
 
 ## 3. Live User Emulator Safety
 - Never kill, interrupt, pause, reset, or inject keyboard/console input into a running user `ivory-xl1200` instance (`/tmp/ivory-xl1200-*.sock`) unless explicitly requested.
-- Perform inspection strictly read-only via `./scripts/xl1200-ctl.sh`, and only issue `reload` with explicit user approval after `make -C emu clean all test test-e2e` and ELF hygiene checks pass.
+- Perform inspection strictly read-only via `python3 scripts/xl1200-ctl.py`, and only issue `reload` with explicit user approval after `make -C emu clean all test test-e2e` and ELF hygiene checks pass.

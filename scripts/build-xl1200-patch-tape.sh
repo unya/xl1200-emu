@@ -214,6 +214,9 @@ add_manifest "SYS:XL1200-EMU;PV-RPC.LISP.1"    "$EMU_LISP_DIR/pv-rpc.lisp"      
 add_manifest "SYS:XL1200-EMU;PV-HOST-FS.LISP.1" "$EMU_LISP_DIR/pv-host-fs.lisp"  "text" "XL1200-EMU"
 add_manifest "SYS:XL1200-EMU;IVFB.LISP.1"      "$EMU_LISP_DIR/ivfb.lisp"         "text" "XL1200-EMU"
 add_manifest "SYS:XL1200-EMU;COMMANDS.LISP.1"  "$EMU_LISP_DIR/commands.lisp"     "text" "XL1200-EMU"
+if [[ -f "$EMU_LISP_DIR/framethrower-hd-sync.lisp" ]]; then
+  add_manifest "SYS:XL1200-EMU;FRAMETHROWER-HD-SYNC.LISP.1" "$EMU_LISP_DIR/framethrower-hd-sync.lisp" "text" "XL1200-EMU-EXTRAS"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Full 4-system patch bundle (when not --emu-only)

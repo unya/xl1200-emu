@@ -42,9 +42,9 @@ help:
 		'  make site-serve        Start Hugo live-reload dev server at http://$(HUGO_BIND):$(HUGO_PORT)/' \
 		'  make serve | make dev  Aliases for site-serve' \
 		'' \
-		'Distribution & Cross-Platform Builds (via scripts/build.sh / Nix):' \
+		'Distribution & Cross-Platform Builds (via Nix):' \
 		'  make linux             Build & stage Linux x86_64 binaries into dist/linux-x86_64/' \
-		'  make windows           Cross-compile Windows x86_64 binaries + DLLs + .zip via .#mingw' \
+		'  make windows           Cross-compile Windows x86_64 binaries + DLLs + .zip via .#windows' \
 		'  make linux-bundle      Build self-contained Linux .tar.gz + .run via Nix .#linux-bundle' \
 		'  make dist-all          Build all distribution artifacts (linux, windows, linux-bundle, site, prom)' \
 		'' \
@@ -80,16 +80,24 @@ serve: site-serve
 dev: site-serve
 
 linux:
-	./scripts/build.sh linux
+	@mkdir -p "$(CURDIR)/dist/linux-x86_64"
+	$(NIX) build .#default --no-link --print-out-paths | tail -n 1 | xargs -I{} sh -c 'cp -f "{}/bin/"* "$(CURDIR)/dist/linux-x86_64/"'
 
 windows:
-	./scripts/build.sh windows
+	@mkdir -p "$(CURDIR)/dist"
+	VER="$$(tr -d '[:space:]' < "$(CURDIR)/VERSION")"; \
+	OUT="$$($(NIX) build .#windows --no-link --print-out-paths | tail -n 1)"; \
+	STAGE="$$(mktemp -d)"; trap 'rm -rf "$$STAGE"' EXIT; \
+	cp -r "$$OUT/bin" "$$STAGE/ivory-xl1200-$$VER-windows-x86_64"; \
+	chmod -R u+w "$$STAGE"; \
+	(cd "$$STAGE" && zip -rq "$(CURDIR)/dist/ivory-xl1200-$$VER-windows-x86_64.zip" "ivory-xl1200-$$VER-windows-x86_64")
 
 linux-bundle:
-	./scripts/build.sh linux-bundle
+	@mkdir -p "$(CURDIR)/dist"
+	OUT="$$($(NIX) build .#linux-bundle --no-link --print-out-paths | tail -n 1)"; \
+	cp -f "$$OUT/"* "$(CURDIR)/dist/" && chmod u+w "$(CURDIR)/dist/"*
 
-dist-all: prom
-	./scripts/build.sh all
+dist-all: prom linux windows linux-bundle site
 
 release-all: dist-all
 

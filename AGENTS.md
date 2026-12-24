@@ -20,7 +20,7 @@ Keep always-on files small and place new rules, invariants, or `/learn` updates 
 | FrameThrower LLE/FPU/JIT, Mode-0 DP, RAS-WR latch, VME hot-reload, S-Graphics | `.agents/rules/xl1200-framethrower.md` | Conditional (`model_decision`) |
 | SDL3 console, `microui` UI, host shell, GUI power state, MinGW/Wine | `.agents/rules/xl1200-ui-shell.md` | Conditional (`model_decision`) |
 | Hugo static site (`site/`), public docs (`deslopify`), datasheets archive, Nix packaging | `.agents/rules/docs-site-packaging.md` | Conditional (`model_decision`) |
-| Live IPC (`xl1200-ctl.sh`), Genera/FEPFS/LMFS debugging, hot-reload runbooks | `.agents/skills/xl1200-live-debug/SKILL.md` | Skill (on-demand) |
+| Live IPC (`xl1200-ctl.py`), Genera/FEPFS/LMFS debugging, hot-reload runbooks | `.agents/skills/xl1200-live-debug/SKILL.md` | Skill (on-demand) |
 
 ---
 
@@ -54,12 +54,11 @@ Whenever an agent completes a work session, milestone, or significant investigat
   nix build .#windows                                   # MinGW-w64 Windows x86_64 distribution bundle
   nix build .#linux-bundle                              # self-contained Linux .tar.gz + .run (zero FUSE)
   nix build .#site                                      # pure Hugo static website (also used by Pages CI)
-  ./scripts/build.sh linux|windows|linux-bundle|site    # selectable Nix build & packaging helper
   nix develop .#mingw --command make -C emu TARGET_OS=windows -j all dist-win test-win  # Wine CI
   ```
 - **Common Lisp (SBCL)**: `sbcl` is available on the host for evaluating Common Lisp snippets, macro expansions, and Zetalisp/CL analysis.
 - **Common Lisp Dependencies (`vendor/lisp/`)**: For standalone Common Lisp tools that need portable libraries (e.g., `mcclim` in `tools/doc-examiner/`, `usocket` + `bordeaux-threads` in `tools/gns/`), fetch recent upstream repos into git-ignored `vendor/lisp/` via a `Makefile` `deps` target and load them via `asdf:initialize-source-registry` (`(:tree "<repo>/vendor/lisp/")`) with zero Quicklisp required; never `jj file track` `vendor/lisp/`.
-- **Native Tooling Priority**: Implement analysis, disk conversion, scripting, and diagnostics inside `emu/` (`ivory-fep-convert`, `s7` Scheme workbench, `scripts/xl1200-ctl.sh` debug IPC) rather than throwaway scripts.
+- **Native Tooling Priority**: Implement analysis, disk conversion, scripting, and diagnostics inside `emu/` (`ivory-fep-convert`, `s7` Scheme workbench, `scripts/xl1200-ctl.py` debug IPC) rather than throwaway scripts.
 - **Headless Genera Test Loop**: Always use `scripts/xl1200-test-eval.sh` (`scripts/boot-and-eval.scm`) with `--snap /tmp/xl1200-snaps/<name>.snap` for headless Genera Lisp/hardware tests (~0.2 s snapshot resume + Serial Ch.B eval) instead of writing ad-hoc Python/socket boot scripts; see `.agents/skills/xl1200-live-debug/SKILL.md` §5.
 
 ---

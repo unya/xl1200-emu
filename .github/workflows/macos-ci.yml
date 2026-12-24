@@ -110,21 +110,7 @@ jobs:
           make -C emu CC=clang -j"${NCPU}" all tests-build
 
       - name: Verify libivory_core Mach-O hygiene
-        run: |
-          set -euo pipefail
-          echo "--- otool -L emu/build/libivory_core.so ---"
-          otool -L emu/build/libivory_core.so
-          if otool -L emu/build/libivory_core.so | grep -iE 'SDL3|slirp|glib'; then
-            echo "ERROR: libivory_core.so must not link SDL3, libslirp, or glib" >&2
-            exit 1
-          fi
-          echo "--- nm -gU emu/build/libivory_core.so ---"
-          EXPORTS="$(nm -gU emu/build/libivory_core.so | awk 'NF >= 3 { print $3 }')"
-          echo "$EXPORTS"
-          if [ "$EXPORTS" != "_ivory_core_get_api" ]; then
-            echo "ERROR: expected sole export _ivory_core_get_api, got: $EXPORTS" >&2
-            exit 1
-          fi
+        run: make -C emu CC=clang check-core-hygiene
 
       - name: Run unit test suite (headless dummy SDL)
         run: |

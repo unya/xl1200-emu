@@ -212,6 +212,6 @@ nix develop --command make -C prom
 ./emu/build/ivory-xl1200 --headless --rom path/to/115988-e.bin --rom-hi path/to/115989-e.bin
 
 # 5. Attach interactively to a running emulator's live debug socket
-./scripts/xl1200-ctl.sh --list
-./scripts/xl1200-ctl.sh
+python3 scripts/xl1200-ctl.py --list
+python3 scripts/xl1200-ctl.py
 ```

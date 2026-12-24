@@ -185,9 +185,8 @@ jobs:
         run: |
           set -euo pipefail
           NCPU="$(nproc)"
-          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump -j"${NCPU}" all
-          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump WIN_DLL_SEARCH_PATH="/ucrt64/bin" dist-win
-          make -C emu TARGET_OS=windows CC=gcc OBJDUMP=objdump test
+          make -C emu TARGET_OS=windows CC=gcc AR=ar OBJDUMP=objdump WIN_DLL_SEARCH_PATH="/ucrt64/bin" -j"${NCPU}" all dist-win
+          make -C emu TARGET_OS=windows CC=gcc AR=ar OBJDUMP=objdump -j"${NCPU}" test
 
       - name: Stage unpack-and-run Windows archive and smoke-test
         env:
@@ -344,16 +343,7 @@ jobs:
         run: |
           set -euo pipefail
           NCPU="$(sysctl -n hw.ncpu)"
-          make -C emu CC=clang -j"${NCPU}" all tests-build
-          if otool -L emu/build/libivory_core.so | grep -iE 'SDL3|slirp|glib'; then
-            echo "ERROR: libivory_core.so must not link SDL3, libslirp, or glib" >&2
-            exit 1
-          fi
-          EXPORTS="$(nm -gU emu/build/libivory_core.so | awk 'NF >= 3 { print $3 }')"
-          if [ "$EXPORTS" != "_ivory_core_get_api" ]; then
-            echo "ERROR: expected sole export _ivory_core_get_api, got: $EXPORTS" >&2
-            exit 1
-          fi
+          make -C emu CC=clang -j"${NCPU}" all tests-build check-core-hygiene
           make -C emu CC=clang test
 
       - name: Stage self-contained macOS archive and smoke-test

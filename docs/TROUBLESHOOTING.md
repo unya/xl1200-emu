@@ -10,7 +10,7 @@ When reporting a crash, hang, graphics glitch, or Genera error, capture a self-c
 
 - **GUI**: Click **`Bug Dump`** in the top menu bar, open **Debug → Save Bug Dump (.zip)...**, or open **Debug → Debug & Snapshots** and click **`Save Bug Dump (.zip)...`**.
 - **Live IPC**:
-  - Unix: `./scripts/xl1200-ctl.sh bug-report /tmp/xl1200-bug.zip`
+  - Unix: `python3 scripts/xl1200-ctl.py bug-report /tmp/xl1200-bug.zip`
   - Windows / TCP: `python3 scripts/xl1200-ctl.py bug-report C:\Temp\xl1200-bug.zip`
 
 ### Privacy Guarantees

@@ -35,6 +35,8 @@
   :autostart    #f                       ; GUI: start powered off (set #t to boot immediately)
   :clock        :realtime                ; :realtime | :deterministic
   :idle-yield   #t
+  :audio        #t
+  :audio-volume 60
   :overscan     :trim                    ; :trim (1084x812) | :full (1152x896)
   :keymap       :xl1200                  ; xl1200 | ncd-n101 | sun-type-4 | ...
   :mouse-mode   :capture                 ; :capture | :relative

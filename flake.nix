@@ -11,6 +11,7 @@
       let
         pkgs = import nixpkgs { inherit system; };
         lib = pkgs.lib;
+        version = lib.strings.trim (builtins.readFile ./VERSION);
 
         # Scope emulator sources strictly to ./emu so Nix never hashes >10 GiB
         # of disk images or Genera media into /nix/store.
@@ -35,11 +36,9 @@
             ./scripts/stage-release-extras.sh
             ./scripts/genera-autoinstall.scm
             ./scripts/run-genera-autoinstall.sh
-            ./scripts/build-complete-genera-image.sh
             ./scripts/build-xl1200-patch-tape.sh
-            ./scripts/install-genera-8.3-from-cdrom.sh
-            ./scripts/xl1200-ctl.sh
             ./scripts/xl1200-ctl.py
+            ./emu/xl1200.scm.example
             ./lisp/xl1200-emu
             ./.agents/skills/xl1200-live-debug/SKILL.md
             ./LICENSE
@@ -144,7 +143,7 @@
         packages = {
           default = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200";
-            version = "0.12.3";
+            inherit version;
             src = emuSrc;
 
             nativeBuildInputs = [ pkgs.pkg-config ];
@@ -171,7 +170,7 @@
 
           boot-prom = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-boot-prom";
-            version = "0.12.3";
+            inherit version;
             src = promSrc;
 
             nativeBuildInputs = [ pkgs.sbcl ];
@@ -193,7 +192,7 @@
 
           windows = mingwPkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-windows";
-            version = "0.12.3";
+            inherit version;
             src = emuSrc;
             dontPatchShebangs = true;
 
@@ -226,7 +225,7 @@
                 --prom-dir "${self.packages.${system}.boot-prom}" \
                 --platform windows \
                 --arch x86_64 \
-                --version "0.12.3" \
+                --version "${version}" \
                 --repo-root "${releaseExtrasSrc}"
               runHook postInstall
             '';
@@ -234,7 +233,7 @@
 
           linux-bundle = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-linux-bundle";
-            version = "0.12.3";
+            inherit version;
             dontUnpack = true;
             dontStrip = true;
             dontPatchELF = true;
@@ -323,7 +322,7 @@
                 --prom-dir "${self.packages.${system}.boot-prom}" \
                 --platform linux \
                 --arch "${linuxArch}" \
-                --version "0.12.3" \
+                --version "${version}" \
                 --repo-root "${releaseExtrasSrc}"
 
               runHook postBuild
@@ -344,7 +343,7 @@
 
           site = pkgs.stdenv.mkDerivation {
             pname = "ivory-xl1200-site";
-            version = "0.12.3";
+            inherit version;
             src = siteSrc;
 
             nativeBuildInputs = [ pkgs.hugo ];

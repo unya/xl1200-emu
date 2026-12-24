@@ -414,6 +414,22 @@ case "${PHASE}" in
         FORCE_CREATE=0
         run_phase "layered" 0 "${lay_y4m}"
         run_phase "personalize" 0 "${pers_y4m}"
+        echo ""
+        echo "========================================================================"
+        echo " COMPLETE GENERA 8.3 IMAGE BUILD SUCCEEDED"
+        echo "  Disk image : ${DISK_PATH}"
+        echo "  Host size  : $(ls -lh "${DISK_PATH}" 2>/dev/null | awk '{print $5}' || echo '?')"
+        if [[ -n "${LOG_FILE:-}" && -f "${LOG_FILE}" ]] && grep -q 'XL_SYS:' "${LOG_FILE}"; then
+            echo "--- Verified Genera 8.3 Systems ---"
+            grep -oE 'XL_SYS:[^[:space:]]+' "${LOG_FILE}" | sort -u | while IFS=: read -r _ sname sver; do
+                printf '  %-24s %s\n' "${sname}" "${sver}"
+            done
+        fi
+        if [[ -x "${CONVERT_BIN:-}" && -f "${DISK_PATH}" ]]; then
+            echo "--- FEPFS Partition Inventory ---"
+            "${CONVERT_BIN}" --info "${DISK_PATH}"
+        fi
+        echo "========================================================================"
         ;;
     all)
         base_y4m=""

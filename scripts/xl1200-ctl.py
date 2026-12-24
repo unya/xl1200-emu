@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-Cross-platform live IPC control client for the C11 XL1200 emulator.
+Cross-platform live IPC control client (one-shot & interactive REPL) for
+a running ivory-xl1200 emulator.
 
 Supports:
-  - POSIX AF_UNIX sockets (/tmp/ivory-xl1200-<pid>.sock)
+  - POSIX AF_UNIX sockets (/tmp/ivory-xl1200-<pid>.sock, or XL1200_SOCK)
   - Dual-stack TCP (--tcp host:port, e.g. --tcp 127.0.0.1:12345)
   - Windows Named Pipes (\\\\.\\pipe\\ivory-xl1200-<pid>)
 """
@@ -15,8 +16,20 @@ import socket
 import sys
 
 
+def is_live_unix_socket(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def discover_unix_sockets():
-    return sorted(glob.glob("/tmp/ivory-xl1200-*.sock"))
+    return [p for p in sorted(glob.glob("/tmp/ivory-xl1200-*.sock")) if is_live_unix_socket(p)]
 
 
 def discover_win_pipes():
@@ -43,6 +56,10 @@ def parse_host_port(spec):
     return host, int(port_s)
 
 
+def _is_term(line):
+    return line == "OK" or line.startswith("OK ") or line == "ERR" or line.startswith("ERR ")
+
+
 def send_over_socket(sock, cmd, timeout):
     sock.settimeout(timeout)
     sock.sendall((cmd.rstrip("\r\n") + "\n").encode("utf-8"))
@@ -57,7 +74,7 @@ def send_over_socket(sock, cmd, timeout):
             raw_line, buf = buf.split(b"\n", 1)
             line = raw_line.decode("utf-8", errors="replace").rstrip("\r")
             lines.append(line)
-            if line.startswith("OK ") or line == "OK" or line.startswith("ERR ") or line == "ERR":
+            if _is_term(line):
                 return lines
     if buf:
         lines.append(buf.decode("utf-8", errors="replace").rstrip("\r"))
@@ -78,11 +95,78 @@ def send_over_pipe(pipe_path, cmd):
                 line = buf.decode("utf-8", errors="replace").rstrip("\r\n")
                 buf = b""
                 lines.append(line)
-                if line.startswith("OK ") or line == "OK" or line.startswith("ERR ") or line == "ERR":
+                if _is_term(line):
                     return lines
         if buf:
             lines.append(buf.decode("utf-8", errors="replace").rstrip("\r\n"))
         return lines
+
+
+def resolve_endpoint(args):
+    if args.tcp:
+        return ("tcp", args.tcp)
+    if args.pipe or (os.name == "nt" and not args.sock):
+        pipe = args.pipe
+        if not pipe:
+            pipes = discover_win_pipes()
+            if len(pipes) == 1:
+                pipe = pipes[0]
+            elif not pipes:
+                raise RuntimeError("no live ivory-xl1200 Windows Named Pipes found (or use --tcp)")
+            else:
+                listing = "\n  ".join(pipes)
+                raise RuntimeError(f"multiple instances running; pass --pipe:\n  {listing}")
+        return ("pipe", pipe)
+    sock_path = args.sock or os.environ.get("XL1200_SOCK") or ""
+    if not sock_path:
+        socks = discover_unix_sockets()
+        if len(socks) == 1:
+            sock_path = socks[0]
+        elif not socks:
+            raise RuntimeError("no live /tmp/ivory-xl1200-*.sock found (or use --sock / --tcp)")
+        else:
+            listing = "\n  ".join(socks)
+            raise RuntimeError(f"multiple instances running; pass --sock:\n  {listing}")
+    return ("unix", sock_path)
+
+
+def run_repl(kind, target, timeout):
+    sys.stderr.write(f"Connected to {target} (type 'help', an s7 '(...)' expr, or Ctrl-D to exit)\n")
+    try:
+        import readline  # noqa: F401
+    except ImportError:
+        pass
+    sock = None
+    try:
+        if kind == "tcp":
+            host, port = parse_host_port(target)
+            sock = socket.create_connection((host, port), timeout=timeout)
+        elif kind == "unix":
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.connect(target)
+        while True:
+            try:
+                line = input("xl1200> ")
+            except EOFError:
+                sys.stderr.write("\n")
+                break
+            except KeyboardInterrupt:
+                sys.stderr.write("\n")
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if sock is not None:
+                lines = send_over_socket(sock, stripped, timeout)
+            else:
+                lines = send_over_pipe(target, stripped)
+            for ln in lines:
+                print(ln)
+            if stripped == "quit":
+                break
+    finally:
+        if sock is not None:
+            sock.close()
 
 
 def main():
@@ -90,11 +174,11 @@ def main():
         description="Send debug_ctl IPC commands to a running ivory-xl1200 instance."
     )
     p.add_argument("--list", action="store_true", help="List live local IPC endpoints")
-    p.add_argument("--sock", help="Explicit POSIX AF_UNIX socket path")
+    p.add_argument("--sock", help="Explicit POSIX AF_UNIX socket path (or XL1200_SOCK)")
     p.add_argument("--pipe", help=r"Explicit Windows Named Pipe path (\\.\pipe\ivory-xl1200-<pid>)")
     p.add_argument("--tcp", help="Connect over TCP host:port (e.g. 127.0.0.1:12345)")
     p.add_argument("--timeout", type=float, default=15.0, help="Socket read timeout in seconds")
-    p.add_argument("command", nargs="*", help="Debug command and arguments (e.g. state, regs, disasm)")
+    p.add_argument("command", nargs="*", help="Debug command and arguments (omit for interactive REPL)")
     args = p.parse_args()
 
     if args.list:
@@ -106,48 +190,24 @@ def main():
             print(ep)
         return 0
 
-    if not args.command:
-        p.print_help(sys.stderr)
-        return 2
-
-    cmd = " ".join(args.command)
-
     try:
-        if args.tcp:
-            host, port = parse_host_port(args.tcp)
+        kind, target = resolve_endpoint(args)
+        if not args.command:
+            if not sys.stdin.isatty():
+                p.print_help(sys.stderr)
+                return 2
+            run_repl(kind, target, args.timeout)
+            return 0
+        cmd = " ".join(args.command)
+        if kind == "tcp":
+            host, port = parse_host_port(target)
             with socket.create_connection((host, port), timeout=args.timeout) as s:
                 lines = send_over_socket(s, cmd, args.timeout)
-        elif args.pipe or (os.name == "nt" and not args.sock):
-            pipe = args.pipe
-            if not pipe:
-                pipes = discover_win_pipes()
-                if len(pipes) == 1:
-                    pipe = pipes[0]
-                elif not pipes:
-                    print("ERROR: no live ivory-xl1200 Windows Named Pipes found (or use --tcp).", file=sys.stderr)
-                    return 1
-                else:
-                    print("ERROR: multiple instances running; pass --pipe:", file=sys.stderr)
-                    for ep in pipes:
-                        print(" ", ep, file=sys.stderr)
-                    return 1
-            lines = send_over_pipe(pipe, cmd)
+        elif kind == "pipe":
+            lines = send_over_pipe(target, cmd)
         else:
-            sock_path = args.sock
-            if not sock_path:
-                socks = discover_unix_sockets()
-                if len(socks) == 1:
-                    sock_path = socks[0]
-                elif not socks:
-                    print("ERROR: no live /tmp/ivory-xl1200-*.sock found (or use --tcp).", file=sys.stderr)
-                    return 1
-                else:
-                    print("ERROR: multiple instances running; pass --sock:", file=sys.stderr)
-                    for ep in socks:
-                        print(" ", ep, file=sys.stderr)
-                    return 1
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                s.connect(sock_path)
+                s.connect(target)
                 lines = send_over_socket(s, cmd, args.timeout)
     except Exception as exc:
         print(f"ERROR: IPC failed: {exc}", file=sys.stderr)

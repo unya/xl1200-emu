@@ -21,7 +21,10 @@
 #include <string.h>
 
 #if !defined(_WIN32)
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #define ASSERT_TRUE(cond, msg)                                                 \
@@ -1284,6 +1287,77 @@ int main(void) {
     debug_ctl_close(&srv);
 #if !defined(_WIN32)
     ASSERT_TRUE(!path_exists(sock_path), "debug_ctl_close did not unlink socket");
+
+    /* 23. SIGINT while paused cleanly exits and unlinks socket (ported from test_e2e_puppet.sh) */
+    if (path_exists("build/ivory-xl1200") && path_exists("../prom/build/custom-rom.dump")) {
+        char int_sock[160];
+        snprintf(int_sock, sizeof(int_sock), "/tmp/test_debug_ctl_sigint_%d.sock", (int)getpid());
+        (void)unlink(int_sock);
+        pid_t pid = fork();
+        ASSERT_TRUE(pid >= 0, "fork failed");
+        if (pid == 0) {
+            execl("./build/ivory-xl1200", "./build/ivory-xl1200",
+                  "--headless", "--debug-sock", int_sock,
+                  "--rom", "../prom/build/custom-rom.dump", (char *)NULL);
+            _exit(127);
+        }
+        bool ready = false;
+        for (int i = 0; i < 100; i++) {
+            struct stat st;
+            if (stat(int_sock, &st) == 0) {
+                ready = true;
+                break;
+            }
+            int wstatus = 0;
+            if (waitpid(pid, &wstatus, WNOHANG) == pid) {
+                break;
+            }
+            emu_sleep_us(50000U);
+        }
+        ASSERT_TRUE(ready, "child --debug-sock did not appear");
+        EmuEndpoint ci;
+        emu_ipc_endpoint_init(&ci);
+        char cerr[128] = "";
+        ASSERT_TRUE(emu_ipc_local_connect(int_sock, &ci, cerr, sizeof(cerr)),
+                    "connect to child debug socket failed");
+        static const char pause_cmd[] = "pause\n";
+        ASSERT_TRUE(emu_ipc_write_all(&ci, pause_cmd, sizeof(pause_cmd) - 1U),
+                    "send pause failed");
+        char pbuf[256] = "";
+        size_t plen = 0U;
+        for (int tries = 0; tries < 200 && plen + 1U < sizeof(pbuf); tries++) {
+            char ch = 0;
+            int64_t r = emu_ipc_read_nonblock(&ci, &ch, 1U);
+            if (r > 0) {
+                pbuf[plen++] = ch;
+                if (ch == '\n') break;
+            } else if (r == 0) {
+                emu_sleep_us(10000U);
+            } else {
+                break;
+            }
+        }
+        pbuf[plen] = '\0';
+        ASSERT_TRUE(strstr(pbuf, "OK pause paused=true") != NULL, "pause resp mismatch");
+        emu_ipc_endpoint_close(&ci);
+        ASSERT_TRUE(kill(pid, SIGINT) == 0, "kill(SIGINT) failed");
+        int wstatus = 0;
+        bool exited = false;
+        for (int i = 0; i < 40; i++) {
+            if (waitpid(pid, &wstatus, WNOHANG) == pid) {
+                exited = true;
+                break;
+            }
+            emu_sleep_us(50000U);
+        }
+        if (!exited) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &wstatus, 0);
+        }
+        ASSERT_TRUE(exited && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+                    "paused child did not exit 0 on SIGINT");
+        ASSERT_TRUE(!path_exists(int_sock), "debug socket not unlinked after SIGINT while paused");
+    }
 #endif
 
     emu_unlink_file(pbm_path);
