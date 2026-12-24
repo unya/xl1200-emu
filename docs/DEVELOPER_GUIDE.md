@@ -181,8 +181,8 @@ ivory/
 │   └── doc-examiner/              # McCLIM 6-pane Symbolics Document Examiner desktop viewer
 ├── docs/
 │   ├── emulator/                  # C11 emulator component specifications
-│   ├── hardware-reference/        # 7-volume hardware reference + ivory_hw.h
-│   ├── plans/                     # Completed and next-phase implementation plans
+│   ├── hardware-reference/        # 7-volume hardware reference (canonical header: emu/include/ivory_hw.h)
+│   ├── archive/plans/             # Archived completed architectural plans (Hugo aliases keep old URLs live)
 │   └── *.md                       # Architecture index, Boot PROM & ivasm manuals, Chaosnet wire protocols, TROUBLESHOOTING, guides
 ├── scripts/                       # Build, release, auto-install, snapshot-eval (xl1200-test-eval.sh), and debug helpers (see scripts/README.md)
 ├── .github/workflows/             # pages.yml (Hugo site), macos-ci.yml (macOS arm64 + x86_64 CI), release.yml (tag Release CI)
@@ -297,7 +297,28 @@ Additional local-only media (when present): `genera-original/worlds/genera_8_3.i
 
 ---
 
-## 10. Platform Verification Standards (Anti-Cheating Invariant)
+## 10. Core ABI & VMEbus A32 Address Registry
+
+Hot-reloadable `libivory_core.{so,dll}` maintains frozen struct sizes enforced by C11 `_Static_assert` in `emu/src/cpu/cpu.c` and `emu/AGENTS.md`:
+
+| Struct | Frozen Size | Currently Available `_reserved` | Notes |
+| :--- | :---: | :--- | :--- |
+| **`IvoryCpu`** | `4096U` | `_reserved[248]` (`1,984 B`) | Keep all new state out-of-line or in `_reserved`. |
+| **`IvoryMem`** | `32768U` | `_reserved[935]` (`7,480 B`) | `IvoryMemBanks *banks` + `code_map_epoch` allocated. |
+| **`MerlinBoard`** | `278528U` | `_reserved[1038]` (`8,304 B`) | VME boards attach via heap-allocated `VmeBus *vme`. |
+
+### Disjoint VMEbus A32 Address Windows
+
+| VME A32 Byte Range | Direct Ivory PMA (`:shuffle :none`) | Owner Card |
+| :--- | :--- | :--- |
+| `0xFE00_0000 .. 0xFE00_03FF` (`1 KiB`) | `0xCF80_0000 .. 0xCF80_00FF` (`direct_am.addr = 3`) | `IVPV` Paravirtual Control / Idle / Mouse / RPC |
+| `0xF800_0000 .. 0xFA00_FFFF` (`32 MiB` + `64 KiB` ctrl) | `0xCE00_0000 .. 0xCE80_3FFF` (`direct_am.addr = 3`) | Decoupled `IVFB` Linear Color Card (Heads 1–4) |
+| `0x9000_0000 .. 0x90FF_FFFF` (`16 MiB`) | Direct window (`direct_am.addr = 2`) | Univision UDC-3400 Color Board |
+| `0x2000_0000 .. 0x3FFF_FFFF` (dual-head, sys 8) or `0x0000_0000 .. 0x1FFF_FFFF` (`--color-primary` CCU, sys 0) | Direct window (`direct_am.addr = 0`) | Symbolics FrameThrower (Photon + AVP, dynamic `16..128 MW` via `MAIN-CONTROL.SYSTEM-SIZE`) |
+
+---
+
+## 11. Platform Verification Standards (Anti-Cheating Invariant)
 
 1. **Authentic Binaries Only**: All platform and E2E verification (`test_e2e_puppet.sh`, `e2e_suite.scm`) must load and execute genuine user-supplied firmware (`115988`+`115989` / `rom.dump`, authentic FEP kernels, `.ilod` worlds). Never inject synthetic bootloaders, fake FEP prompts, or trampoline patches.
 2. **Real Guest Progression**: Assert genuine `instr_count` / `cycle_count` advancement, authentic PC/SP/FP/LP trajectories, real monochrome VRAM hashes, and authentic SCSI/serial/Ethernet DMA transactions.

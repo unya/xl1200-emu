@@ -65,7 +65,7 @@ Peripherals are addressed via `DTP-PHYSICAL-ADDRESS`; Zone 31 (`0xF8000000`–`0
 - **[Vol. 5: XL1200 Workstation Peripherals](hardware-reference/05-xl1200-workstation-peripherals.md)** — WD33C93A SCSI, Intel 82586 Ethernet, SCN68562 DUSCC + 8237A DMAC, SLB keyboard/mouse, and 1152×880 monochrome video.
 - **[Vol. 6: UX1200S Embedded Life Support](hardware-reference/06-ux1200s-embedded-life-support.md)** — Historical coprocessor shared-memory channel protocol (`embCommunicationArea`).
 - **[Vol. 7: VME Color Graphics & FrameThrower](hardware-reference/07-vme-color-graphics.md)** — Univision UDC-3400 (Bt458 RAMDACs + Intel 82786 GP/DP) and Symbolics FrameThrower (Photon `PCBA 170857` Weitek `XL-8136`/`XL-8137` + `PHOTON ASQ` ASIC + optional TI `TMS34082` FPU + decoded 56-bit ASQ ISA) hardware specification.
-- **[`docs/hardware-reference/ivory_hw.h`](hardware-reference/ivory_hw.h)**: Synchronized C11 hardware register, opcode, trap, and microstate header.
+- **[`emu/include/ivory_hw.h`](../emu/include/ivory_hw.h)**: Canonical C11 hardware register, opcode, trap, and microstate header.
 
 ### 3. Guides & Topic Deep-Dives
 - **[Developer Master Guide (`docs/DEVELOPER_GUIDE.md`)](DEVELOPER_GUIDE.md)**: Low-level invariants, codebase map, Nix/Linux/Windows+Wine workflow, and anti-cheating verification standards.

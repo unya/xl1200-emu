@@ -2,7 +2,7 @@
 
 This volume specifies the Ivory 32-bit virtual memory architecture, the proven **XL1200 Merlin-II physical address map**, the Page Hash Table (PHT) and hardware BAR hash box, the 13 hardware memory cycle types (Table 13), generational/ephemeral GC barriers, and emulator Map Cache / `IvoryDcache` coherence.
 
-All addresses, bitfields, and cycle rules match [ivory_hw.h](ivory_hw.h) and `emu/src/{mem.c,cpu_decode.c,cpu_zen4_avx512.c}`.
+All addresses, bitfields, and cycle rules match [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h) and `emu/src/cpu/{mem.c,cpu_decode.c}`.
 
 **Primary Reference Sources (local-only when present):**
 - `genera-original/sys.sct/i-sys/{sysdef.lisp,sysdf1.lisp}` — PHT0/PHT1 layouts, zones, 13 memory cycles, oldspace registers.
@@ -110,7 +110,7 @@ Software manages the hardware Map Cache via `LOAD-MAP-0..3` (`#o033..#o633`), `L
 
 ## 4. The 13 Hardware Memory Cycle Types (Table 13)
 
-Ivory encodes memory-forwarding, trap, and GC transport rules directly in hardware across **13 distinct cycle types** (`IvoryMemoryCycleType` in [ivory_hw.h](ivory_hw.h), `sysdef.lisp:1620-1634`):
+Ivory encodes memory-forwarding, trap, and GC transport rules directly in hardware across **13 distinct cycle types** (`IvoryMemoryCycleType` in [`emu/include/ivory_hw.h`](../../emu/include/ivory_hw.h), `sysdef.lisp:1620-1634`):
 
 | Code | Cycle Name | Follows `HFWD` | Follows `EFWD`/`1FWD` | Follows `EVCP` | `MFWD` Action | `GC_FWD` Action | `DTP_LOGIC_VAR` Action | `DTP_NULL` Action | GC Transport |
 | :---: | :--- | :---: | :---: | :---: | :--- | :--- | :--- | :--- | :---: |

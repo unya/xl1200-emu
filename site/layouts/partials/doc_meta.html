@@ -24,9 +24,9 @@
 {{- else if strings.HasPrefix $relMd "hardware-reference/" -}}
   {{- $section = "Hardware Reference" -}}
   {{- $order = cond (eq $relMd "hardware-reference/README.md") 0 10 -}}
-{{- else if strings.HasPrefix $relMd "history/" -}}
+{{- else if or (strings.HasPrefix $relMd "history/") (strings.HasPrefix $relMd "archive/") -}}
   {{- $section = "Archive & Legacy Notes" -}}
-  {{- $order = 10 -}}
+  {{- $order = int (index $catalog.planOrder $relMd | default 10) -}}
 {{- else if or (isset $catalog.planOrder $relMd) (strings.HasSuffix $relMd "-plan.md") (eq $relMd "genera-pv.md") -}}
   {{- $section = "Plans & Roadmap Specs" -}}
   {{- $order = int (index $catalog.planOrder $relMd | default 200) -}}

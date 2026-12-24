@@ -26,39 +26,37 @@ homeSections = [
 "architecture.md" = 60
 
 [planOrder]
-"plans/cpu-acceleration-plan.md" = 10
-"plans/gui-scripting-windows-plan.md" = 20
-"plans/debugger-profiler-plan.md" = 30
-"plans/assembler-disassembler-plan.md" = 35
-"plans/custom-boot-prom-plan.md" = 40
-"plans/memory-expansion-plan.md" = 50
-"plans/vme-bus-plan.md" = 60
-"plans/audio-plan.md" = 70
+"archive/plans/cpu-acceleration-plan.md" = 10
+"archive/plans/gui-scripting-windows-plan.md" = 20
+"archive/plans/debugger-profiler-plan.md" = 30
+"archive/plans/assembler-disassembler-plan.md" = 35
+"archive/plans/custom-boot-prom-plan.md" = 40
+"archive/plans/memory-expansion-plan.md" = 50
+"archive/plans/vme-bus-plan.md" = 60
+"archive/plans/audio-plan.md" = 70
 "genera-pv.md" = 80
-"plans/color-graphics-plan.md" = 90
+"archive/plans/color-graphics-plan.md" = 90
 "framethrower-lle-design.md" = 95
-"plans/genera-autoinstall-plan.md" = 100
-"plans/networking-chaosnet-plan.md" = 110
-"plans/platforms-and-ci-plan.md" = 120
-"plans/multithreaded-io-plan.md" = 130
+"archive/plans/genera-autoinstall-plan.md" = 100
+"archive/plans/networking-chaosnet-plan.md" = 110
+"archive/plans/platforms-and-ci-plan.md" = 120
 
 [statusOverrides]
-"plans/cpu-acceleration-plan.md" = "done"
-"plans/gui-scripting-windows-plan.md" = "done"
-"plans/debugger-profiler-plan.md" = "done"
-"plans/assembler-disassembler-plan.md" = "done"
-"plans/custom-boot-prom-plan.md" = "done"
-"plans/memory-expansion-plan.md" = "done"
+"archive/plans/cpu-acceleration-plan.md" = "done"
+"archive/plans/gui-scripting-windows-plan.md" = "done"
+"archive/plans/debugger-profiler-plan.md" = "done"
+"archive/plans/assembler-disassembler-plan.md" = "done"
+"archive/plans/custom-boot-prom-plan.md" = "done"
+"archive/plans/memory-expansion-plan.md" = "done"
 "avx512.md" = "done"
-"plans/networking-chaosnet-plan.md" = "done"
-"plans/platforms-and-ci-plan.md" = "partial"
-"plans/genera-autoinstall-plan.md" = "done"
-"plans/audio-plan.md" = "done"
-"plans/vme-bus-plan.md" = "done"
+"archive/plans/networking-chaosnet-plan.md" = "done"
+"archive/plans/platforms-and-ci-plan.md" = "done"
+"archive/plans/genera-autoinstall-plan.md" = "done"
+"archive/plans/audio-plan.md" = "done"
+"archive/plans/vme-bus-plan.md" = "done"
 "genera-pv.md" = "done"
-"plans/color-graphics-plan.md" = "done"
+"archive/plans/color-graphics-plan.md" = "done"
 "framethrower-lle-design.md" = "done"
-"plans/multithreaded-io-plan.md" = "todo"
 
 [statusMeta.done]
 label = "DONE"

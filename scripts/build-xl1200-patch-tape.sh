@@ -7,14 +7,14 @@
 #
 # Usage: scripts/build-xl1200-patch-tape.sh [OPTIONS]
 #
-#   --fetch                 auto-fetch external patch repos into patches/external/
+#   --fetch                 auto-fetch external patch repos into cache dir
 #                           if absent (default unless --no-fetch or --emu-only)
-#   --no-fetch              fail if patches/external/ is missing instead of
+#   --no-fetch              fail if external patch repos are missing instead of
 #                           running git clone
 #   --emu-only              build a standalone MIT-only tape containing only
 #                           XL1200-EMU + INSTPTCH.LISP (no external patches)
 #   --out-dir <dir>         output directory for PATCHES.TAPE and INSTPTCH.LISP
-#                           (default: patches/build)
+#                           (default: dist/patches)
 #   --inject-disk <disk>    inject PATCHES.TAPE (binary) + INSTPTCH.LISP (--text)
 #                           into an existing FEPFS disk image
 #   --create-fep-disk <out> create a standalone FEPFS disk image (FEP8:) and
@@ -47,13 +47,20 @@ PATCHES_REPO_SHA="0eaf0cff00114d29513a1b5c9c6a80e404976bb3"
 SRC_REPO_URL="https://github.com/LispEngineer/genera-src.git"
 SRC_REPO_SHA="5890d062a23c1c9fd65cb3422ad2c121c82d86e0"
 
-PATCHES_DIR="$ROOT/patches/external/lisp-engineer-genera-patches"
-SRC_DIR="$ROOT/patches/external/lisp-engineer-genera-src"
+PATCHES_CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}/ivory-patches/external"
+PATCHES_DIR="$PATCHES_CACHE_ROOT/lisp-engineer-genera-patches"
+SRC_DIR="$PATCHES_CACHE_ROOT/lisp-engineer-genera-src"
+if [[ -d "$ROOT/patches/external/lisp-engineer-genera-patches" && ! -d "$PATCHES_DIR" ]]; then
+  PATCHES_DIR="$ROOT/patches/external/lisp-engineer-genera-patches"
+fi
+if [[ -d "$ROOT/patches/external/lisp-engineer-genera-src" && ! -d "$SRC_DIR" ]]; then
+  SRC_DIR="$ROOT/patches/external/lisp-engineer-genera-src"
+fi
 EMU_LISP_DIR="$ROOT/lisp/xl1200-emu"
 
 fetch_mode="auto"
 emu_only=0
-out_dir="$ROOT/patches/build"
+out_dir="$ROOT/dist/patches"
 inject_disk=""
 create_fep_disk=""
 fep_size_mb=4

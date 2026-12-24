@@ -214,7 +214,7 @@ All documentation below is also published on the **[GitHub Pages documentation s
 - **[IFEP Internals & Dynamic Overlays](docs/fep-internals-and-overlays.md)** — IFEP 328 memory map, Kernel UID matching, resident service ABI, and writing custom `.flod` commands.
 - **[Troubleshooting & Live Debug Guide](docs/TROUBLESHOOTING.md)** — One-click `Bug Dump`, cross-platform `xl1200-ctl.py` (Unix sockets, Windows Named Pipes, TCP), `sample-sym` flamegraphs, and beta-tester playbook.
 - **[C11 Emulator Architecture](docs/emulator/README.md)** — Core & acceleration, peripherals/backends, SDL3/`microui` GUI, `s7` scripting, snapshots, and debug IPC.
-- **[Ivory & Merlin-II Hardware Reference](docs/hardware-reference/README.md)** — 7-volume hardware manual (`01`–`07`, including VME Color Graphics & FrameThrower) + canonical `ivory_hw.h`.
+- **[Ivory & Merlin-II Hardware Reference](docs/hardware-reference/README.md)** — 7-volume hardware manual (`01`–`07`, including VME Color Graphics & FrameThrower); canonical header at [`emu/include/ivory_hw.h`](emu/include/ivory_hw.h).
 - **[Developer Guide](docs/DEVELOPER_GUIDE.md)** — Hardware invariants, codebase map, and build/test workflows.
 - **[Keyboard Reference](docs/KEYBOARD_REFERENCE.md)** — Symbolics 88-key SLB mapping, 9 switchable host profiles, and mouse capture controls.
 - **[Genera 8.3 CD-ROM Install Guide](docs/genera-8.3-cdrom-install.md)** — Installing Genera 8.3 onto a fresh FEPFS disk (manual, via `s7` Scheme auto-installer [`scripts/run-genera-autoinstall.sh`](scripts/run-genera-autoinstall.sh), 1.2G complete patched + all-layered-products builder [`scripts/build-complete-genera-image.sh`](scripts/build-complete-genera-image.sh), and patch tape builder [`scripts/build-xl1200-patch-tape.sh`](scripts/build-xl1200-patch-tape.sh)).
@@ -242,7 +242,7 @@ All documentation below is also published on the **[GitHub Pages documentation s
 ├── docs/
 │   ├── assets/screenshots/  # Emulator screenshots (shared by README and static site)
 │   ├── emulator/            # C11 emulator architecture, acceleration, backends, GUI & scripting
-│   ├── hardware-reference/  # 7-volume hardware specs (Volumes 1–7 + ivory_hw.h)
+│   ├── hardware-reference/  # 7-volume hardware specs (Volumes 1–7; header in emu/include/ivory_hw.h)
 │   ├── plans/               # Completed and roadmap implementation plans
 │   └── *.md                 # HISTORY, ROADMAP, custom-boot-prom, ivory-assembler, TROUBLESHOOTING, guides
 ├── site/                    # Hugo static site (hugo.toml, content/, data/, layouts/, static/)

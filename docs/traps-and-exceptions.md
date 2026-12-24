@@ -15,7 +15,7 @@ For complete ISA instruction semantics see [Volume 2: ISA & Execution Semantics]
 
 ## 1. Trap Modes & Control Register Priority Hierarchy
 
-The 2-bit `trap_mode` field in `%REGISTER-CONTROL-REGISTER` (`#o14`, bits `<31:30>`) defines a four-level privilege and fault-handling hierarchy (`IvoryTrapMode` in [ivory_hw.h](hardware-reference/ivory_hw.h)):
+The 2-bit `trap_mode` field in `%REGISTER-CONTROL-REGISTER` (`#o14`, bits `<31:30>`) defines a four-level privilege and fault-handling hierarchy (`IvoryTrapMode` in [ivory_hw.h](../emu/include/ivory_hw.h)):
 
 | `trap_mode` | Enum Constant | Environment | Trap Vector Base |
 | :---: | :--- | :--- | :--- |
@@ -107,7 +107,7 @@ When one of these instructions takes an **arithmetic post-trap** (e.g., mixed bi
 
 Both Ivory Rev 4 and Rev 4A report `%REGISTER-CHIP-REVISION = 4` and share the identical 2,048-entry Genera 8.3 `*TRAP-DISPATCH-TABLE*` (`#o0000..#o3777`). When `IVORY_TRAP_ERROR` (`#o5100`) fires, the debugger indexes `*TRAP-DISPATCH-TABLE*` by the hardware microstate code to classify the exact Lisp error (including `CLOS:SLOT-UNBOUND` on `DTP_NULL` memory reads).
 
-Key microstate constants defined in [ivory_hw.h](hardware-reference/ivory_hw.h):
+Key microstate constants defined in [ivory_hw.h](../emu/include/ivory_hw.h):
 
 | Hex | Octal | Constant | `vma_valid` | Condition / Debugger Action |
 | :---: | :---: | :--- | :---: | :--- |

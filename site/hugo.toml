@@ -79,68 +79,63 @@ disableKinds = ["taxonomy", "term", "RSS", "sitemap"]
     source = "../scripts/assets.tsv"
     target = "assets/data/assets.tsv"
 
-# Preserve legacy /docs/<plan-stem>/ URLs without adding frontmatter to docs/**/*.md
+# Preserve legacy /docs/<plan-stem>/ and /docs/plans/<plan-stem>/ URLs without adding frontmatter to docs/**/*.md
 [[cascade]]
-  aliases = ["/docs/assembler-disassembler-plan/"]
+  aliases = ["/docs/assembler-disassembler-plan/", "/docs/plans/assembler-disassembler-plan/"]
   [cascade.target]
-    path = "/docs/plans/assembler-disassembler-plan"
+    path = "/docs/archive/plans/assembler-disassembler-plan"
 
 [[cascade]]
-  aliases = ["/docs/audio-plan/"]
+  aliases = ["/docs/audio-plan/", "/docs/plans/audio-plan/"]
   [cascade.target]
-    path = "/docs/plans/audio-plan"
+    path = "/docs/archive/plans/audio-plan"
 
 [[cascade]]
-  aliases = ["/docs/color-graphics-plan/"]
+  aliases = ["/docs/color-graphics-plan/", "/docs/plans/color-graphics-plan/"]
   [cascade.target]
-    path = "/docs/plans/color-graphics-plan"
+    path = "/docs/archive/plans/color-graphics-plan"
 
 [[cascade]]
-  aliases = ["/docs/cpu-acceleration-plan/"]
+  aliases = ["/docs/cpu-acceleration-plan/", "/docs/plans/cpu-acceleration-plan/"]
   [cascade.target]
-    path = "/docs/plans/cpu-acceleration-plan"
+    path = "/docs/archive/plans/cpu-acceleration-plan"
 
 [[cascade]]
-  aliases = ["/docs/custom-boot-prom-plan/"]
+  aliases = ["/docs/custom-boot-prom-plan/", "/docs/plans/custom-boot-prom-plan/"]
   [cascade.target]
-    path = "/docs/plans/custom-boot-prom-plan"
+    path = "/docs/archive/plans/custom-boot-prom-plan"
 
 [[cascade]]
-  aliases = ["/docs/debugger-profiler-plan/"]
+  aliases = ["/docs/debugger-profiler-plan/", "/docs/plans/debugger-profiler-plan/"]
   [cascade.target]
-    path = "/docs/plans/debugger-profiler-plan"
+    path = "/docs/archive/plans/debugger-profiler-plan"
 
 [[cascade]]
-  aliases = ["/docs/genera-autoinstall-plan/"]
+  aliases = ["/docs/genera-autoinstall-plan/", "/docs/plans/genera-autoinstall-plan/"]
   [cascade.target]
-    path = "/docs/plans/genera-autoinstall-plan"
+    path = "/docs/archive/plans/genera-autoinstall-plan"
 
 [[cascade]]
-  aliases = ["/docs/gui-scripting-windows-plan/"]
+  aliases = ["/docs/gui-scripting-windows-plan/", "/docs/plans/gui-scripting-windows-plan/"]
   [cascade.target]
-    path = "/docs/plans/gui-scripting-windows-plan"
+    path = "/docs/archive/plans/gui-scripting-windows-plan"
 
 [[cascade]]
-  aliases = ["/docs/memory-expansion-plan/"]
+  aliases = ["/docs/memory-expansion-plan/", "/docs/plans/memory-expansion-plan/"]
   [cascade.target]
-    path = "/docs/plans/memory-expansion-plan"
+    path = "/docs/archive/plans/memory-expansion-plan"
 
 [[cascade]]
-  aliases = ["/docs/multithreaded-io-plan/"]
+  aliases = ["/docs/networking-chaosnet-plan/", "/docs/plans/networking-chaosnet-plan/"]
   [cascade.target]
-    path = "/docs/plans/multithreaded-io-plan"
+    path = "/docs/archive/plans/networking-chaosnet-plan"
 
 [[cascade]]
-  aliases = ["/docs/networking-chaosnet-plan/"]
+  aliases = ["/docs/platforms-and-ci-plan/", "/docs/plans/platforms-and-ci-plan/"]
   [cascade.target]
-    path = "/docs/plans/networking-chaosnet-plan"
+    path = "/docs/archive/plans/platforms-and-ci-plan"
 
 [[cascade]]
-  aliases = ["/docs/platforms-and-ci-plan/"]
+  aliases = ["/docs/vme-bus-plan/", "/docs/plans/vme-bus-plan/"]
   [cascade.target]
-    path = "/docs/plans/platforms-and-ci-plan"
-
-[[cascade]]
-  aliases = ["/docs/vme-bus-plan/"]
-  [cascade.target]
-    path = "/docs/plans/vme-bus-plan"
+    path = "/docs/archive/plans/vme-bus-plan"
