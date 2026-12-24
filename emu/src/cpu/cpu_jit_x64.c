@@ -850,18 +850,6 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
 
-static IvoryStatus jit_run_threaded_fallback(IvoryAsmLoopCtx *actx, IvoryCpu *cpu,
-                                             MerlinBoard *board, uint64_t budget,
-                                             uint64_t *steps_io) {
-    (void)board;
-    uint64_t before = cpu->instr_count;
-    IvoryStatus st = ivory_cpu_run_threaded_slice(cpu, budget > 0U ? budget : 1U,
-                                                  &actx->flushed_us,
-                                                  &actx->horizon_target_us);
-    *steps_io += (cpu->instr_count - before);
-    return st;
-}
-
 IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
     return ivory_cpu_run_asm_fallback(cpu, max_steps);
 }

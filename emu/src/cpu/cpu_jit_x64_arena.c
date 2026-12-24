@@ -272,7 +272,6 @@ bool ivory_jit_publish_page(IvoryJitState *jit, IvoryJitPage *jp,
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
 
-bool ivory_jit_probe_wx(void) { return false; }
 IvoryJitState *ivory_jit_create(void) { return NULL; }
 void ivory_jit_destroy(IvoryJitState *jit) { (void)jit; }
 void ivory_jit_flush(IvoryJitState *jit) { (void)jit; }
