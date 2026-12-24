@@ -593,8 +593,36 @@
 ;;; ---------------------------------------------------------------------------
 
 (define (emu/dispatch-ctl line)
-  "Dispatch a debug_ctl command line through s7."
-  (emu/%cmd-raw line))
+  "Dispatch a debug_ctl command line or s7 S-expression through s7."
+  (let* ((n (string-length line))
+         (i (let loop ((k 0))
+              (if (and (< k n) (char-whitespace? (string-ref line k)))
+                  (loop (+ k 1))
+                  k))))
+    (if (and (< i n) (char=? (string-ref line i) #\())
+        (let* ((r (emu/%eval-protected-string (substring line i n)))
+               (ok (list-ref r 0))
+               (out (list-ref r 1))
+               (val (list-ref r 2))
+               (err (list-ref r 3))
+               (out-nl (if (and (> (string-length out) 0)
+                                (not (char=? (string-ref out (- (string-length out) 1)) #\newline)))
+                           (string-append out "\n")
+                           out)))
+          (if ok
+              (string-append out-nl
+                             (if (> (string-length val) 0)
+                                 (string-append val "\n")
+                                 "")
+                             "OK eval\n")
+              (if (emu/%string-find err "\n")
+                  (string-append out-nl err
+                                 (if (and (> (string-length err) 0)
+                                          (not (char=? (string-ref err (- (string-length err) 1)) #\newline)))
+                                     "\n" "")
+                                 "ERR eval failed\n")
+                  (string-append out-nl "ERR eval " err "\n"))))
+        (emu/%cmd-raw line))))
 
 (define (emu/%eval-protected-string str)
   (let ((out-p (open-output-string))

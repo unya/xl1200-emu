@@ -38,12 +38,18 @@
             ./scripts/run-genera-autoinstall.sh
             ./scripts/build-xl1200-patch-tape.sh
             ./scripts/xl1200-ctl.py
+            ./scripts/xl1200-mcp.py
             ./emu/xl1200.scm.example
             ./lisp/xl1200-emu
             ./.agents/skills/xl1200-live-debug/SKILL.md
             ./LICENSE
             ./THIRD_PARTY_NOTICES.md
           ];
+        };
+
+        mcpSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = ./scripts/xl1200-mcp.py;
         };
 
         linuxArch = pkgs.stdenv.hostPlatform.uname.processor;
@@ -359,6 +365,23 @@
               cp -r "$PWD/_site" "$out"
               runHook postInstall
             '';
+          };
+
+          mcp = pkgs.stdenv.mkDerivation {
+            pname = "ivory-xl1200-mcp";
+            inherit version;
+            src = mcpSrc;
+
+            buildInputs = [ pkgs.python3 ];
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              install -m 755 scripts/xl1200-mcp.py "$out/bin/ivory-xl1200-mcp"
+              runHook postInstall
+            '';
+
+            meta.mainProgram = "ivory-xl1200-mcp";
           };
         };
 

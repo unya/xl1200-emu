@@ -65,12 +65,13 @@ if [ ! -f "$STAGE_DIR/prom/custom-rom.dump" ]; then
     exit 1
 fi
 
-# 2. Autoinstall & live debug control scripts
+# 2. Autoinstall, live debug control & MCP server scripts
 for f in \
     genera-autoinstall.scm \
     run-genera-autoinstall.sh \
     build-xl1200-patch-tape.sh \
-    xl1200-ctl.py
+    xl1200-ctl.py \
+    xl1200-mcp.py
 do
     if [ ! -f "$REPO_ROOT/scripts/$f" ]; then
         echo "stage-release-extras: missing $REPO_ROOT/scripts/$f" >&2
@@ -82,7 +83,8 @@ done
 chmod +x \
     "$STAGE_DIR/scripts/run-genera-autoinstall.sh" \
     "$STAGE_DIR/scripts/build-xl1200-patch-tape.sh" \
-    "$STAGE_DIR/scripts/xl1200-ctl.py"
+    "$STAGE_DIR/scripts/xl1200-ctl.py" \
+    "$STAGE_DIR/scripts/xl1200-mcp.py"
 
 # 3. MIT-licensed XL1200-EMU guest Lisp sources (used by build-xl1200-patch-tape.sh)
 if [ -d "$REPO_ROOT/lisp/xl1200-emu" ]; then
@@ -196,6 +198,7 @@ Included Components
   scripts/run-genera-autoinstall.sh   CLI launcher for automated Genera 8.3 installation
   scripts/build-xl1200-patch-tape.sh  Builds XL1200-EMU + community patch FEP disk/tape
   scripts/xl1200-ctl.py               Cross-platform debug IPC client (AF_UNIX / Pipe / TCP / REPL)
+  scripts/xl1200-mcp.py               Zero-dependency multi-instance MCP server (stdio JSON-RPC 2.0 + PNG screenshots)
   lisp/xl1200-emu/                    MIT-licensed XL1200-EMU guest Lisp sources
   skills/xl1200-live-debug/SKILL.md   Agent skill for live inspection & debugging
                                       (copy skills/xl1200-live-debug/ into ~/.agents/skills/

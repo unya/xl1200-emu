@@ -23,6 +23,8 @@ Helper scripts grouped by role. All scripts assume invocation from the repositor
 | Script | Purpose |
 | :--- | :--- |
 | `xl1200-ctl.py` | Cross-platform control client & interactive REPL (Unix sockets with liveness filtering, Windows Named Pipes, dual-stack TCP) |
+| `xl1200-mcp.py` | Zero-dependency multi-instance MCP stdio server exposing all `debug_ctl` / `s7` puppetry operations and built-in PNG screenshot encoding |
+| `test-xl1200-mcp.py` | Unit + live 2-instance integration test suite for `xl1200-mcp.py` and its pure-Python PNG encoder |
 | `xl1200-test-eval.sh` | Fast snapshot-preload + Serial Ch.B Genera Lisp evaluation harness (~0.2 s resume) |
 | `boot-and-eval.scm` | `s7` Scheme backend driven by `xl1200-test-eval.sh` |
 | `test-framethrower-color-demos.py` | Compact FrameThrower color demo verification runner built on `xl1200-test-eval.sh` |

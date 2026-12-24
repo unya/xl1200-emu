@@ -706,6 +706,8 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     void *saved_serial_host = srv->serial_host;
     void *saved_audio_host = srv->audio_host;
     void *saved_pv_rpc_host = srv->pv_rpc_host;
+    void *saved_cfg = srv->cfg;
+    void *saved_script_ctx = srv->script_ctx;
     char saved_scsi_base[WD33C93_MAX_TARGETS][512];
     char saved_scsi_ovl[WD33C93_MAX_TARGETS][512];
     memcpy(saved_scsi_base, srv->scsi_base_paths, sizeof(saved_scsi_base));
@@ -739,6 +741,8 @@ IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path) {
     srv->serial_host = saved_serial_host;
     srv->audio_host = saved_audio_host;
     srv->pv_rpc_host = saved_pv_rpc_host;
+    srv->cfg = saved_cfg;
+    srv->script_ctx = saved_script_ctx;
     memcpy(srv->scsi_base_paths, saved_scsi_base, sizeof(srv->scsi_base_paths));
     memcpy(srv->scsi_overlay_paths, saved_scsi_ovl, sizeof(srv->scsi_overlay_paths));
     srv->realtime_clock = saved_rt;

@@ -25,6 +25,7 @@ Never kill, pause, reset, or send keyboard input to a running user emulator unle
   ```bash
   python3 scripts/xl1200-ctl.py --tcp 127.0.0.1:12345 state
   ```
+- **Multi-Instance MCP Server (`scripts/xl1200-mcp.py`)**: Zero-dependency Python 3 stdio MCP server exposing all `debug_ctl` + `s7` commands, parallel `multi_exec` / `multi_screenshot`, and built-in PNG screenshot encoding across multiple simultaneous instances (also packaged via `nix run .#mcp`; see [`docs/MCP_SERVER.md`](../../../docs/MCP_SERVER.md)).
 
 ### Symbolic Debugging, Disassembly & Profiling Commands
 

@@ -484,6 +484,18 @@ int main(void) {
     ASSERT_TRUE(!emu_script_eval_string(sc, "(emu/cmd \"no-such-cmd\")", NULL, out, sizeof(out), err, sizeof(err)),
                 "invalid emu/cmd should have raised error");
 
+    /* 3b. Test emu_script_dispatch_ctl for both raw commands and s7 S-expressions */
+    ASSERT_TRUE(emu_script_dispatch_ctl(sc, "state", out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(strncmp(out, "OK state ", 9U) == 0, "dispatch_ctl state unexpected reply");
+    ASSERT_TRUE(emu_script_dispatch_ctl(sc, "  (+ 40 2)", out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(strcmp(out, "42\nOK eval\n") == 0, "dispatch_ctl s7 eval unexpected reply");
+    ASSERT_TRUE(emu_script_dispatch_ctl(sc, "(begin (display \"hi\") (+ 1 2))",
+                                        out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(strcmp(out, "hi\n3\nOK eval\n") == 0, "dispatch_ctl s7 stdout+val unexpected reply");
+    ASSERT_TRUE(emu_script_dispatch_ctl(sc, "(error 'boom \"bad\")",
+                                        out, sizeof(out), err, sizeof(err)), err);
+    ASSERT_TRUE(strstr(out, "ERR eval ") != NULL, "dispatch_ctl s7 error unexpected reply");
+
     /* 4. Non-destructive byte-span splice Save Config */
     mcfg.identity.main_serial = 99999U;
     mcfg.overscan_trim = true;
