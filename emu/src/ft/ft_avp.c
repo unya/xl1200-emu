@@ -807,9 +807,6 @@ static uint8_t ft_avp_read_board_pixel_byte(const PhotonBoard *pb, uint32_t pix_
     uint32_t wi = (pix_idx >> 5) & ((FT_BOARD_VRAM_BYTES >> 5) - 1U);
     uint32_t bi = pix_idx & 31U;
     const uint8_t *wp = pb->vram + (size_t)(wi << 5);
-    if (!pb->vram_is_planar) {
-        return wp[bi];
-    }
     const uint32_t *planes = (const uint32_t *)(const void *)wp;
     uint32_t bit = UINT32_C(1) << (31U - bi);
     uint8_t v = 0U;
@@ -1069,48 +1066,33 @@ static void ft_avp_write_board_word32(PhotonBoard *pb, uint32_t word_idx,
     uint32_t comp = (pb->main_control & FT_MC_COMPONENT_MASK) >> FT_MC_COMPONENT_SHIFT;
     uint8_t  pena = (uint8_t)((pm3 >> ((comp & 3U) * 8U)) & 0xFFU);
 
-    if (pb->vram_is_planar) {
-        uint32_t *vram_word = (uint32_t *)(void *)wp;
-        if (alu8 == 0x55U && !folded && pena == 0xFFU) {
-            ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
-        } else if (alu8 == 0x55U && folded && pm3 == UINT32_C(0xFFFFFFFF)) {
-            ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
-        } else {
-            uint32_t src_planes[FT_DP_PER_BOARD];
-            uint32_t msk_planes[FT_DP_PER_BOARD];
-            uint32_t plane_pix_mask[FT_DP_PER_BOARD];
-            ft_dp_chunky_to_planar_word(px32, src_planes, pb->has_avx2);
-            for (uint32_t p = 0U; p < FT_DP_PER_BOARD; p++) {
-                msk_planes[p] = UINT32_C(0xFFFFFFFF);
-                if (!folded) {
-                    plane_pix_mask[p] = ((pena >> p) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
-                } else {
-                    /* Folded 1-board: 8 pixels x 4 bytes (R,G,B,A) -> 4-bit repeating mask */
-                    uint32_t nibble = 0U;
-                    if (((pm3 >> (0U + p)) & 1U) != 0U) nibble |= 0x8U; /* byte 0 (R) */
-                    if (((pm3 >> (8U + p)) & 1U) != 0U) nibble |= 0x4U; /* byte 1 (G) */
-                    if (((pm3 >> (16U + p)) & 1U) != 0U) nibble |= 0x2U; /* byte 2 (B) */
-                    if (((pm3 >> (24U + p)) & 1U) != 0U) nibble |= 0x1U; /* byte 3 (A) */
-                    plane_pix_mask[p] = nibble * UINT32_C(0x11111111);
-                }
-            }
-            ft_dp_alu_merge_8planes(vram_word, src_planes, vram_word, msk_planes,
-                                    plane_pix_mask, UINT32_C(0xFFFFFFFF), alu8,
-                                    false, pb->has_avx2);
-        }
+    uint32_t *vram_word = (uint32_t *)(void *)wp;
+    if (alu8 == 0x55U && !folded && pena == 0xFFU) {
+        ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
+    } else if (alu8 == 0x55U && folded && pm3 == UINT32_C(0xFFFFFFFF)) {
+        ft_dp_chunky_to_planar_word(px32, vram_word, pb->has_avx2);
     } else {
-        if (!folded && pena == 0xFFU) {
-            memcpy(wp, px32, 32U);
-        } else if (!folded) {
-            for (uint32_t i = 0U; i < 32U; i++) {
-                wp[i] = (uint8_t)((wp[i] & ~pena) | (px32[i] & pena));
-            }
-        } else {
-            for (uint32_t i = 0U; i < 32U; i++) {
-                uint8_t m = (uint8_t)((pm3 >> ((i & 3U) * 8U)) & 0xFFU);
-                wp[i] = (uint8_t)((wp[i] & ~m) | (px32[i] & m));
+        uint32_t src_planes[FT_DP_PER_BOARD];
+        uint32_t msk_planes[FT_DP_PER_BOARD];
+        uint32_t plane_pix_mask[FT_DP_PER_BOARD];
+        ft_dp_chunky_to_planar_word(px32, src_planes, pb->has_avx2);
+        for (uint32_t p = 0U; p < FT_DP_PER_BOARD; p++) {
+            msk_planes[p] = UINT32_C(0xFFFFFFFF);
+            if (!folded) {
+                plane_pix_mask[p] = ((pena >> p) & 1U) ? UINT32_C(0xFFFFFFFF) : 0U;
+            } else {
+                /* Folded 1-board: 8 pixels x 4 bytes (R,G,B,A) -> 4-bit repeating mask */
+                uint32_t nibble = 0U;
+                if (((pm3 >> (0U + p)) & 1U) != 0U) nibble |= 0x8U; /* byte 0 (R) */
+                if (((pm3 >> (8U + p)) & 1U) != 0U) nibble |= 0x4U; /* byte 1 (G) */
+                if (((pm3 >> (16U + p)) & 1U) != 0U) nibble |= 0x2U; /* byte 2 (B) */
+                if (((pm3 >> (24U + p)) & 1U) != 0U) nibble |= 0x1U; /* byte 3 (A) */
+                plane_pix_mask[p] = nibble * UINT32_C(0x11111111);
             }
         }
+        ft_dp_alu_merge_8planes(vram_word, src_planes, vram_word, msk_planes,
+                                plane_pix_mask, UINT32_C(0xFFFFFFFF), alu8,
+                                false, pb->has_avx2);
     }
     ft_vram_mark_dirty_byte(pb, wi << 5);
 }

@@ -177,9 +177,8 @@ bool ui_ft_panel_draw(UiFtPanelState *st, mu_Context *ctx,
         mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
         mu_label(ctx, "Enable FrameThrower in Machine Setup -> Firmware & Memory.");
     } else {
-        const char *exec_str = (ft.latched_mode == FT_EXEC_LLE || ft.lle_active) ? "LLE" : "HLE";
-        const char *pol_str = (ft.mode_policy == FT_MODE_HLE) ? "HLE"
-                            : (ft.mode_policy == FT_MODE_LLE) ? "LLE" : "AUTO";
+        const char *exec_str = "LLE";
+        const char *pol_str = "LLE";
         const char *boards_str = (ft.num_photons >= 4U) ? "4B" : "1B";
         const char *fpu_str = ft.fpu_enabled ? "TMS34082" : "Off";
 

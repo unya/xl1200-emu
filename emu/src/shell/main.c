@@ -2225,9 +2225,7 @@ int main(int argc, char **argv) {
             uint32_t eff_boards = (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_1) ? 1U :
                                   (mcfg.framethrower_boards == VME_FRAMETHROWER_BOARDS_4) ? 4U :
                                   (mcfg.color_primary ? 1U : 4U);
-            const char *ft_mode_str = (mcfg.framethrower_mode == (int)FT_MODE_HLE) ? "hle"
-                                    : (mcfg.framethrower_mode == (int)FT_MODE_LLE) ? "lle"
-                                                                                   : "auto";
+            const char *ft_mode_str = "lle";
             printf("VME: Symbolics FrameThrower at 0x%08X (%u-board, %s, mode=%s%s%s)\n",
                    fbase, eff_boards,
                    mcfg.color_primary ? "CCU primary console" : "secondary color monitor",

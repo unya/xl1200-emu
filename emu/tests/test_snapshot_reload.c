@@ -16,8 +16,8 @@
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
 
-_Static_assert(IVORY_CORE_ABI_VERSION == 6U,
-               "test_snapshot_reload requires IvoryCoreApi ABI v6");
+_Static_assert(IVORY_CORE_ABI_VERSION == 7U,
+               "test_snapshot_reload requires IvoryCoreApi ABI v7");
 
 #include <assert.h>
 #include <stdio.h>
@@ -1189,7 +1189,7 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
     assert(loader.api != NULL);
     assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
-    assert(loader.api->abi_version == 6U);
+    assert(loader.api->abi_version == 7U);
     assert(loader.api->struct_size == sizeof(IvoryCoreApi));
     assert(loader.api->cpu_size == sizeof(IvoryCpu));
     assert(loader.api->mem_size == sizeof(IvoryMem));
@@ -1742,13 +1742,13 @@ static bool spoof_ft_ctx_meta(const MerlinBoard *board, uint32_t *out_ver, uint3
     return true;
 }
 
-static void test_framethrower_abi6_reload_and_ctx_guard(const char *so_path) {
+static void test_framethrower_abi7_reload_and_ctx_guard(const char *so_path) {
     IvoryCoreLoader loader;
     memset(&loader, 0, sizeof(loader));
     char err[256] = {0};
 
     assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
-    assert(loader.api != NULL && loader.api->abi_version == 6U);
+    assert(loader.api != NULL && loader.api->abi_version == 7U);
 
     MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
     IvoryMem    *mem   = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));
@@ -1837,7 +1837,7 @@ static void test_framethrower_abi6_reload_and_ctx_guard(const char *so_path) {
     emu_aligned_free(cpu);
     emu_aligned_free(mem);
     emu_aligned_free(board);
-    printf("PASS: test_framethrower_abi6_reload_and_ctx_guard\n");
+    printf("PASS: test_framethrower_abi7_reload_and_ctx_guard\n");
 }
 
 /* ========================================================================== *
@@ -2031,7 +2031,7 @@ int main(void) {
 
     /* Test 8 & 8B manage their own open/reload/failure/close lifecycle */
     test_dlopen_hot_reload(so_path);
-    test_framethrower_abi6_reload_and_ctx_guard(so_path);
+    test_framethrower_abi7_reload_and_ctx_guard(so_path);
 
     /* Test 9: 10M genuine fep330/rom.dump lockstep (portable vs avx2 ASM + mid-run reload) */
     test_zen4_asm_10m_lockstep_and_reload(so_path);

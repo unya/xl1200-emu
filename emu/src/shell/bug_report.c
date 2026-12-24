@@ -805,9 +805,7 @@ static void build_sanitized_config_scm(StrBuf *sb, const EmuMachineConfig *cfg) 
     if (cfg->framethrower_boards != 0U) {
         sb_printf(sb, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
     }
-    if (cfg->framethrower_mode == (int)FT_MODE_HLE) {
-        sb_append_str(sb, "  :framethrower-mode :hle\n");
-    } else if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
+    if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
         sb_append_str(sb, "  :framethrower-mode :lle\n");
     }
     if (cfg->framethrower_strict) {
@@ -924,15 +922,7 @@ static bool br_peek_vma(const IvoryBugReportParams *p, uint32_t vma,
 }
 
 static const char *br_ft_policy_name(FrameThrowerMode m) {
-    switch (m) {
-    case FT_MODE_HLE: return "hle";
-    case FT_MODE_LLE: return "lle";
-    default:          return "auto";
-    }
-}
-
-static const char *br_ft_exec_name(FrameThrowerExecMode m) {
-    return (m == FT_EXEC_LLE) ? "LLE" : "HLE";
+    return (m == FT_MODE_LLE) ? "lle" : "auto";
 }
 
 static const char *br_ft_run_state_name(FrameThrowerRunState s) {
@@ -946,17 +936,6 @@ static const char *br_ft_run_state_name(FrameThrowerRunState s) {
     case FT_RUN_SINGLE_STEP: return "SINGLE_STEP";
     case FT_RUN_STALLED:     return "STALLED";
     default:                 return "UNKNOWN";
-    }
-}
-
-static const char *br_ft_switch_reason_name(uint32_t reason) {
-    switch (reason) {
-    case 0U: return "init";
-    case 1U: return "reset_latch";
-    case 2U: return "custom_ucode";
-    case 3U: return "snap";
-    case 4U: return "forced";
-    default: return "other";
     }
 }
 
@@ -1383,7 +1362,7 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                               ft.folded_mode ? "true" : "false");
                     sb_printf(sb, "    mode: policy=%s latched=%s lle_active=%s strict=%s fpu=%s ucode_dirty=%s\n",
                               br_ft_policy_name(ft.mode_policy),
-                              br_ft_exec_name(ft.latched_mode),
+                              "LLE",
                               ft.lle_active ? "true" : "false",
                               ft.strict_hazards ? "true" : "false",
                               ft.fpu_enabled ? "true" : "false",
@@ -1410,10 +1389,9 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                               ft.total_asq_cycles, ft.total_hazards,
                               ft.vblank_count, ft.dirty_seq);
                     sb_printf(sb, "    hashes: main=0x%016" PRIX64 " sync=0x%016" PRIX64
-                                  " profile=%.31s switches=%u\n",
+                                  " profile=%.31s\n",
                               ft.main_hash, ft.sync_hash,
-                              ft.matched_profile[0] ? ft.matched_profile : "-",
-                              ft.switch_count);
+                              ft.matched_profile[0] ? ft.matched_profile : "-");
                     if (p->api->vme_framethrower_get_board_status) {
                         for (uint32_t bi = 0U; bi < nboards; bi++) {
                             FrameThrowerBoardStatus bs;
@@ -1427,7 +1405,7 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                                       " run=%u stall=%u idle=%u p3_stall=%u\n",
                                       bs.slot, bs.component,
                                       br_ft_run_state_name(bs.run_state),
-                                      br_ft_exec_name(bs.latched_mode),
+                                      "LLE",
                                       bs.pc, bs.intr_level, bs.stack_depth,
                                       bs.asq_running ? 1U : 0U,
                                       bs.asq_stalled ? 1U : 0U,
@@ -1452,27 +1430,6 @@ static void build_diagnostic_report(StrBuf *sb, const IvoryBugReportParams *p,
                                       bs.fpu_running ? 1U : 0U,
                                       bs.fpu_coint ? 1U : 0U,
                                       bs.fpu_pc, bs.main_hash, bs.sync_hash);
-                        }
-                    }
-                    if (p->api->vme_framethrower_get_switch_log) {
-                        FrameThrowerSwitchEvent sw[FT_SWITCH_LOG_CAP];
-                        memset(sw, 0, sizeof(sw));
-                        uint32_t nsw = p->api->vme_framethrower_get_switch_log(
-                            b, sw, FT_SWITCH_LOG_CAP);
-                        if (nsw > 0U) {
-                            sb_printf(sb, "    switchover_log (%u entries):\n", nsw);
-                            for (uint32_t si = 0U; si < nsw; si++) {
-                                sb_printf(sb,
-                                          "      #%" PRIu64 " %s->%s board=%u reason=%u(%s)"
-                                          " main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%.31s\n",
-                                          sw[si].seq,
-                                          br_ft_exec_name(sw[si].prev_mode),
-                                          br_ft_exec_name(sw[si].new_mode),
-                                          sw[si].trigger_board, sw[si].reason,
-                                          br_ft_switch_reason_name(sw[si].reason),
-                                          sw[si].main_hash, sw[si].sync_hash,
-                                          sw[si].profile[0] ? sw[si].profile : "-");
-                            }
                         }
                     }
                     if (p->api->vme_framethrower_get_hazards) {

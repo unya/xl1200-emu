@@ -145,10 +145,8 @@ bool wb_format_ft_live_status(UiWorkbench *wb, char *out, size_t cap, bool compa
             fpu_run_cnt++;
         }
     }
-    const char *latched = (ft.latched_mode == FT_EXEC_LLE) ? "LLE" : "HLE";
-    const char *policy = (ft.mode_policy == FT_MODE_HLE) ? "hle"
-                       : (ft.mode_policy == FT_MODE_LLE) ? "lle"
-                                                         : "auto";
+    const char *latched = "LLE";
+    const char *policy = "lle";
     if (compact) {
         char state_tag[32];
         if (stall_cnt > 0U) {

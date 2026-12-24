@@ -672,72 +672,14 @@ void ft_dp_planar_to_chunky_word_avx2(
     _mm256_storeu_si256((__m256i *)(void *)out_chunky_px, x);
 }
 
-static bool ft_dp_vram_convert_page_avx2(uint8_t page_4k[FT_PAGE_BYTES], bool to_planar) {
-    bool any_nonzero = false;
-    if (to_planar) {
-        for (uint32_t off = 0U; off < FT_PAGE_BYTES; off += 32U) {
-            uint8_t *wp = page_4k + off;
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)wp);
-            if (_mm256_testz_si256(v, v)) {
-                continue;
-            }
-            any_nonzero = true;
-            uint32_t *out = (uint32_t *)(void *)wp;
-            out[7] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[6] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[5] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[4] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[3] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[2] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[1] = (uint32_t)_mm256_movemask_epi8(v);
-            v = _mm256_add_epi8(v, v);
-            out[0] = (uint32_t)_mm256_movemask_epi8(v);
-        }
-    } else {
-        const __m256i shuf = _mm256_setr_epi8(
-            0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15,
-            0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
-        const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        const __m256i m1   = _mm256_set1_epi64x((long long)UINT64_C(0x00AA00AA00AA00AA));
-        const __m256i m2   = _mm256_set1_epi64x((long long)UINT64_C(0x0000CCCC0000CCCC));
-        const __m256i m3   = _mm256_set1_epi64x((long long)UINT64_C(0x00000000F0F0F0F0));
-        for (uint32_t off = 0U; off < FT_PAGE_BYTES; off += 32U) {
-            uint8_t *wp = page_4k + off;
-            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)wp);
-            if (_mm256_testz_si256(v, v)) {
-                continue;
-            }
-            any_nonzero = true;
-            __m256i s = _mm256_shuffle_epi8(v, shuf);
-            __m256i x = _mm256_permutevar8x32_epi32(s, perm);
-            __m256i t;
-            t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64(x, 7)), m1);
-            x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64(t, 7));
-            t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64(x, 14)), m2);
-            x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64(t, 14));
-            t = _mm256_and_si256(_mm256_xor_si256(x, _mm256_srli_epi64(x, 28)), m3);
-            x = _mm256_xor_si256(_mm256_xor_si256(x, t), _mm256_slli_epi64(t, 28));
-            _mm256_storeu_si256((__m256i *)(void *)wp, x);
-        }
-    }
-    return any_nonzero;
-}
-
 /* ========================================================================== *
  * 4. Fused AVX2 Scanline Renderers (Planar Transpose + RAMDAC LUT + Overlay) *
  * ========================================================================== */
 
-static inline __m256i ft_avx2_load_board32(const uint8_t *vram, uint32_t word_idx,
-                                           bool is_planar) {
+static inline __m256i ft_avx2_load_board32(const uint8_t *vram, uint32_t word_idx) {
     __m256i v = _mm256_loadu_si256(
         (const __m256i *)(const void *)(vram + (size_t)(word_idx << 5)));
-    if (!is_planar || _mm256_testz_si256(v, v)) {
+    if (_mm256_testz_si256(v, v)) {
         return v;
     }
     const __m256i shuf = _mm256_setr_epi8(
@@ -821,7 +763,7 @@ static inline void ft_avx2_store_lut_ovl32(__m256i rv, __m256i gv, __m256i bv,
     }
 }
 
-static void ft_dp_scan_row_8b_avx2(const uint8_t *v0, bool is_planar,
+static void ft_dp_scan_row_8b_avx2(const uint8_t *v0,
                                    const uint32_t lut8[256],
                                    uint32_t row_px, uint32_t pan_x,
                                    uint32_t w, uint32_t *dst_row) {
@@ -834,7 +776,7 @@ static void ft_dp_scan_row_8b_avx2(const uint8_t *v0, bool is_planar,
         if (take > w - x) {
             take = w - x;
         }
-        __m256i pv = ft_avx2_load_board32(v0, wi, is_planar);
+        __m256i pv = ft_avx2_load_board32(v0, wi);
         uint8_t px32[32];
         _mm256_storeu_si256((__m256i *)(void *)px32, pv);
         if (take == 32U) {
@@ -856,8 +798,6 @@ static void ft_dp_scan_row_8b_avx2(const uint8_t *v0, bool is_planar,
 
 static void ft_dp_scan_row_4b_avx2(const uint8_t *vr, const uint8_t *vg,
                                    const uint8_t *vb, const uint8_t *va,
-                                   bool r_planar, bool g_planar,
-                                   bool b_planar, bool a_planar,
                                    const uint32_t lut_r[256], const uint32_t lut_g[256],
                                    const uint32_t lut_b[256], bool linear_rgb,
                                    uint32_t ovl_mode, uint8_t ovl_mask,
@@ -876,9 +816,9 @@ static void ft_dp_scan_row_4b_avx2(const uint8_t *vr, const uint8_t *vg,
         if (take > w - x) {
             take = w - x;
         }
-        __m256i rv = ft_avx2_load_board32(vr, wi, r_planar);
-        __m256i gv = ft_avx2_load_board32(vg, wi, g_planar);
-        __m256i bv = ft_avx2_load_board32(vb, wi, b_planar);
+        __m256i rv = ft_avx2_load_board32(vr, wi);
+        __m256i gv = ft_avx2_load_board32(vg, wi);
+        __m256i bv = ft_avx2_load_board32(vb, wi);
 
         if (take == 32U) {
             if (ovl_mode == 0U) {
@@ -888,7 +828,7 @@ static void ft_dp_scan_row_4b_avx2(const uint8_t *vr, const uint8_t *vg,
                     ft_avx2_store_lut32(rv, gv, bv, lut_r, lut_g, lut_b, dst_row + x);
                 }
             } else {
-                __m256i av   = ft_avx2_load_board32(va, wi, a_planar);
+                __m256i av   = ft_avx2_load_board32(va, wi);
                 __m256i ov_v = _mm256_and_si256(_mm256_srli_epi16(av, (int)ovl_shift), ovl_mvec);
                 if (_mm256_testz_si256(ov_v, ov_v)) {
                     if (linear_rgb) {
@@ -912,7 +852,7 @@ static void ft_dp_scan_row_4b_avx2(const uint8_t *vr, const uint8_t *vg,
                     dst_row[x + i] = lut_r[r32[s]] | lut_g[g32[s]] | lut_b[b32[s]];
                 }
             } else {
-                __m256i av = ft_avx2_load_board32(va, wi, a_planar);
+                __m256i av = ft_avx2_load_board32(va, wi);
                 _mm256_storeu_si256((__m256i *)(void *)a32, av);
                 for (uint32_t i = 0U; i < take; i++) {
                     uint32_t s  = sub + i;
@@ -928,7 +868,7 @@ static void ft_dp_scan_row_4b_avx2(const uint8_t *vr, const uint8_t *vg,
     }
 }
 
-static void ft_dp_scan_row_1b_folded_avx2(const uint8_t *v0, bool is_planar,
+static void ft_dp_scan_row_1b_folded_avx2(const uint8_t *v0,
                                           const uint32_t lut_r[256], const uint32_t lut_g[256],
                                           const uint32_t lut_b[256], bool linear_rgb,
                                           uint32_t row_px, uint32_t pan_x,
@@ -948,7 +888,7 @@ static void ft_dp_scan_row_1b_folded_avx2(const uint8_t *v0, bool is_planar,
         if (take > w - x) {
             take = w - x;
         }
-        __m256i pv = ft_avx2_load_board32(v0, wi, is_planar);
+        __m256i pv = ft_avx2_load_board32(v0, wi);
         if (take == 8U) {
             if (linear_rgb) {
                 __m256i out = _mm256_or_si256(_mm256_shuffle_epi8(pv, shuf_lin), alpha_ff);
@@ -1040,47 +980,12 @@ static inline bool ft_neon_is_zero32(uint8x16_t v0, uint8x16_t v1) {
     return (vgetq_lane_u64(vor, 0) | vgetq_lane_u64(vor, 1)) == 0U;
 }
 
-static bool ft_dp_vram_convert_page_neon(uint8_t page_4k[FT_PAGE_BYTES], bool to_planar) {
-    bool any_nonzero = false;
-    if (to_planar) {
-        for (uint32_t off = 0U; off < FT_PAGE_BYTES; off += 32U) {
-            uint8_t   *wp = page_4k + off;
-            uint8x16_t c0 = vld1q_u8(wp + 0U);
-            uint8x16_t c1 = vld1q_u8(wp + 16U);
-            if (ft_neon_is_zero32(c0, c1)) {
-                continue;
-            }
-            any_nonzero = true;
-            uint32x4_t p03, p47;
-            ft_neon_chunky32_to_planar(c0, c1, &p03, &p47);
-            vst1q_u32((uint32_t *)(void *)(wp + 0U), p03);
-            vst1q_u32((uint32_t *)(void *)(wp + 16U), p47);
-        }
-    } else {
-        for (uint32_t off = 0U; off < FT_PAGE_BYTES; off += 32U) {
-            uint8_t   *wp  = page_4k + off;
-            uint8x16_t p03 = vld1q_u8(wp + 0U);
-            uint8x16_t p47 = vld1q_u8(wp + 16U);
-            if (ft_neon_is_zero32(p03, p47)) {
-                continue;
-            }
-            any_nonzero = true;
-            uint8x16_t c0, c1;
-            ft_neon_planar_to_chunky32(p03, p47, &c0, &c1);
-            vst1q_u8(wp + 0U, c0);
-            vst1q_u8(wp + 16U, c1);
-        }
-    }
-    return any_nonzero;
-}
-
 static inline void ft_neon_load_board32(const uint8_t *vram, uint32_t word_idx,
-                                        bool is_planar,
                                         uint8x16_t *out_lo, uint8x16_t *out_hi) {
     const uint8_t *p  = vram + (size_t)(word_idx << 5);
     uint8x16_t     v0 = vld1q_u8(p + 0U);
     uint8x16_t     v1 = vld1q_u8(p + 16U);
-    if (!is_planar || ft_neon_is_zero32(v0, v1)) {
+    if (ft_neon_is_zero32(v0, v1)) {
         *out_lo = v0;
         *out_hi = v1;
         return;
@@ -1154,7 +1059,7 @@ static inline void ft_neon_store_lut_ovl32(uint8x16_t r_lo, uint8x16_t r_hi,
     }
 }
 
-static void ft_dp_scan_row_8b_neon(const uint8_t *v0, bool is_planar,
+static void ft_dp_scan_row_8b_neon(const uint8_t *v0,
                                    const uint32_t lut8[256],
                                    uint32_t row_px, uint32_t pan_x,
                                    uint32_t w, uint32_t *dst_row) {
@@ -1168,7 +1073,7 @@ static void ft_dp_scan_row_8b_neon(const uint8_t *v0, bool is_planar,
             take = w - x;
         }
         uint8x16_t p_lo, p_hi;
-        ft_neon_load_board32(v0, wi, is_planar, &p_lo, &p_hi);
+        ft_neon_load_board32(v0, wi, &p_lo, &p_hi);
         uint8_t px32[32];
         vst1q_u8(px32 + 0U, p_lo);
         vst1q_u8(px32 + 16U, p_hi);
@@ -1191,8 +1096,6 @@ static void ft_dp_scan_row_8b_neon(const uint8_t *v0, bool is_planar,
 
 static void ft_dp_scan_row_4b_neon(const uint8_t *vr, const uint8_t *vg,
                                    const uint8_t *vb, const uint8_t *va,
-                                   bool r_planar, bool g_planar,
-                                   bool b_planar, bool a_planar,
                                    const uint32_t lut_r[256], const uint32_t lut_g[256],
                                    const uint32_t lut_b[256], bool linear_rgb,
                                    uint32_t ovl_mode, uint8_t ovl_mask,
@@ -1212,9 +1115,9 @@ static void ft_dp_scan_row_4b_neon(const uint8_t *vr, const uint8_t *vg,
             take = w - x;
         }
         uint8x16_t r_lo, r_hi, g_lo, g_hi, b_lo, b_hi;
-        ft_neon_load_board32(vr, wi, r_planar, &r_lo, &r_hi);
-        ft_neon_load_board32(vg, wi, g_planar, &g_lo, &g_hi);
-        ft_neon_load_board32(vb, wi, b_planar, &b_lo, &b_hi);
+        ft_neon_load_board32(vr, wi, &r_lo, &r_hi);
+        ft_neon_load_board32(vg, wi, &g_lo, &g_hi);
+        ft_neon_load_board32(vb, wi, &b_lo, &b_hi);
 
         if (take == 32U) {
             if (ovl_mode == 0U) {
@@ -1226,7 +1129,7 @@ static void ft_dp_scan_row_4b_neon(const uint8_t *vr, const uint8_t *vg,
                 }
             } else {
                 uint8x16_t a_lo, a_hi;
-                ft_neon_load_board32(va, wi, a_planar, &a_lo, &a_hi);
+                ft_neon_load_board32(va, wi, &a_lo, &a_hi);
                 uint8x16_t ov_lo = vandq_u8(
                     (ovl_mode == 1U) ? vshrq_n_u8(a_lo, 6) : vshrq_n_u8(a_lo, 4), ovl_mvec);
                 uint8x16_t ov_hi = vandq_u8(
@@ -1258,7 +1161,7 @@ static void ft_dp_scan_row_4b_neon(const uint8_t *vr, const uint8_t *vg,
                 }
             } else {
                 uint8x16_t a_lo, a_hi;
-                ft_neon_load_board32(va, wi, a_planar, &a_lo, &a_hi);
+                ft_neon_load_board32(va, wi, &a_lo, &a_hi);
                 vst1q_u8(a32 + 0U, a_lo);
                 vst1q_u8(a32 + 16U, a_hi);
                 for (uint32_t i = 0U; i < take; i++) {
@@ -1275,7 +1178,7 @@ static void ft_dp_scan_row_4b_neon(const uint8_t *vr, const uint8_t *vg,
     }
 }
 
-static void ft_dp_scan_row_1b_folded_neon(const uint8_t *v0, bool is_planar,
+static void ft_dp_scan_row_1b_folded_neon(const uint8_t *v0,
                                           const uint32_t lut_r[256], const uint32_t lut_g[256],
                                           const uint32_t lut_b[256], bool linear_rgb,
                                           uint32_t row_px, uint32_t pan_x,
@@ -1296,7 +1199,7 @@ static void ft_dp_scan_row_1b_folded_neon(const uint8_t *v0, bool is_planar,
             take = w - x;
         }
         uint8x16_t p_lo, p_hi;
-        ft_neon_load_board32(v0, wi, is_planar, &p_lo, &p_hi);
+        ft_neon_load_board32(v0, wi, &p_lo, &p_hi);
         if (take == 8U) {
             if (linear_rgb) {
                 uint32x4_t o0 = vorrq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(p_lo, shuf_lin)), alpha_ff);
@@ -1389,55 +1292,22 @@ FT_BASELINE_X64 void ft_dp_planar_to_chunky_word(
     ft_dp_planar_to_chunky_word_scalar(planes, out_chunky_px);
 }
 
-FT_BASELINE_X64 bool ft_dp_vram_convert_page(uint8_t page_4k[FT_PAGE_BYTES],
-                                             bool to_planar, bool has_avx2) {
-#if FT_HAVE_AVX2_TU
-    if (has_avx2) {
-        return ft_dp_vram_convert_page_avx2(page_4k, to_planar);
-    }
-#elif FT_HAVE_NEON_TU
-    if (has_avx2) {
-        return ft_dp_vram_convert_page_neon(page_4k, to_planar);
-    }
-#else
-    (void)has_avx2;
-#endif
-    bool any_nonzero = false;
-    for (uint32_t off = 0U; off < FT_PAGE_BYTES; off += 32U) {
-        uint8_t *wp = page_4k + off;
-        uint64_t q0 = ft_simd_le64_read(wp + 0U);
-        uint64_t q1 = ft_simd_le64_read(wp + 8U);
-        uint64_t q2 = ft_simd_le64_read(wp + 16U);
-        uint64_t q3 = ft_simd_le64_read(wp + 24U);
-        if ((q0 | q1 | q2 | q3) == 0U) {
-            continue;
-        }
-        any_nonzero = true;
-        if (to_planar) {
-            ft_dp_chunky_to_planar_word_scalar(wp, (uint32_t *)(void *)wp);
-        } else {
-            ft_dp_planar_to_chunky_word_scalar((const uint32_t *)(const void *)wp, wp);
-        }
-    }
-    return any_nonzero;
-}
-
-FT_BASELINE_X64 bool ft_dp_scan_row_8b_fast(const uint8_t *v0, bool is_planar,
+FT_BASELINE_X64 bool ft_dp_scan_row_8b_fast(const uint8_t *v0,
                                             const uint32_t lut8[256],
                                             uint32_t row_px, uint32_t pan_x,
                                             uint32_t w, uint32_t *dst_row, bool has_avx2) {
 #if FT_HAVE_AVX2_TU
     if (has_avx2) {
-        ft_dp_scan_row_8b_avx2(v0, is_planar, lut8, row_px, pan_x, w, dst_row);
+        ft_dp_scan_row_8b_avx2(v0, lut8, row_px, pan_x, w, dst_row);
         return true;
     }
 #elif FT_HAVE_NEON_TU
     if (has_avx2) {
-        ft_dp_scan_row_8b_neon(v0, is_planar, lut8, row_px, pan_x, w, dst_row);
+        ft_dp_scan_row_8b_neon(v0, lut8, row_px, pan_x, w, dst_row);
         return true;
     }
 #else
-    (void)v0; (void)is_planar; (void)lut8;
+    (void)v0; (void)lut8;
     (void)row_px; (void)pan_x; (void)w; (void)dst_row; (void)has_avx2;
 #endif
     return false;
@@ -1445,8 +1315,6 @@ FT_BASELINE_X64 bool ft_dp_scan_row_8b_fast(const uint8_t *v0, bool is_planar,
 
 FT_BASELINE_X64 bool ft_dp_scan_row_4b_fast(const uint8_t *vr, const uint8_t *vg,
                                             const uint8_t *vb, const uint8_t *va,
-                                            bool r_planar, bool g_planar,
-                                            bool b_planar, bool a_planar,
                                             const uint32_t lut_r[256], const uint32_t lut_g[256],
                                             const uint32_t lut_b[256], bool linear_rgb,
                                             uint32_t ovl_mode, uint8_t ovl_mask,
@@ -1455,21 +1323,20 @@ FT_BASELINE_X64 bool ft_dp_scan_row_4b_fast(const uint8_t *vr, const uint8_t *vg
                                             uint32_t w, uint32_t *dst_row, bool has_avx2) {
 #if FT_HAVE_AVX2_TU
     if (has_avx2 && ovl_mode <= 2U) {
-        ft_dp_scan_row_4b_avx2(vr, vg, vb, va, r_planar, g_planar, b_planar, a_planar,
+        ft_dp_scan_row_4b_avx2(vr, vg, vb, va,
                                lut_r, lut_g, lut_b, linear_rgb, ovl_mode, ovl_mask,
                                ovl_argb, row_px, pan_x, w, dst_row);
         return true;
     }
 #elif FT_HAVE_NEON_TU
     if (has_avx2 && ovl_mode <= 2U) {
-        ft_dp_scan_row_4b_neon(vr, vg, vb, va, r_planar, g_planar, b_planar, a_planar,
+        ft_dp_scan_row_4b_neon(vr, vg, vb, va,
                                lut_r, lut_g, lut_b, linear_rgb, ovl_mode, ovl_mask,
                                ovl_argb, row_px, pan_x, w, dst_row);
         return true;
     }
 #else
     (void)vr; (void)vg; (void)vb; (void)va;
-    (void)r_planar; (void)g_planar; (void)b_planar; (void)a_planar;
     (void)lut_r; (void)lut_g; (void)lut_b; (void)linear_rgb;
     (void)ovl_mode; (void)ovl_mask; (void)ovl_argb;
     (void)row_px; (void)pan_x; (void)w; (void)dst_row; (void)has_avx2;
@@ -1477,25 +1344,25 @@ FT_BASELINE_X64 bool ft_dp_scan_row_4b_fast(const uint8_t *vr, const uint8_t *vg
     return false;
 }
 
-FT_BASELINE_X64 bool ft_dp_scan_row_1b_folded_fast(const uint8_t *v0, bool is_planar,
+FT_BASELINE_X64 bool ft_dp_scan_row_1b_folded_fast(const uint8_t *v0,
                                                    const uint32_t lut_r[256], const uint32_t lut_g[256],
                                                    const uint32_t lut_b[256], bool linear_rgb,
                                                    uint32_t row_px, uint32_t pan_x,
                                                    uint32_t w, uint32_t *dst_row, bool has_avx2) {
 #if FT_HAVE_AVX2_TU
     if (has_avx2) {
-        ft_dp_scan_row_1b_folded_avx2(v0, is_planar, lut_r, lut_g, lut_b, linear_rgb,
+        ft_dp_scan_row_1b_folded_avx2(v0, lut_r, lut_g, lut_b, linear_rgb,
                                       row_px, pan_x, w, dst_row);
         return true;
     }
 #elif FT_HAVE_NEON_TU
     if (has_avx2) {
-        ft_dp_scan_row_1b_folded_neon(v0, is_planar, lut_r, lut_g, lut_b, linear_rgb,
+        ft_dp_scan_row_1b_folded_neon(v0, lut_r, lut_g, lut_b, linear_rgb,
                                       row_px, pan_x, w, dst_row);
         return true;
     }
 #else
-    (void)v0; (void)is_planar; (void)lut_r; (void)lut_g; (void)lut_b; (void)linear_rgb;
+    (void)v0; (void)lut_r; (void)lut_g; (void)lut_b; (void)linear_rgb;
     (void)row_px; (void)pan_x; (void)w; (void)dst_row; (void)has_avx2;
 #endif
     return false;

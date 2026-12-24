@@ -177,7 +177,6 @@ void ft_reset_board_state(FrameThrowerCard *card, uint32_t slot) {
     if (pb->vram != NULL) {
         memset(pb->vram, 0, FT_BOARD_VRAM_BYTES);
     }
-    pb->vram_is_planar = false;
     pb->has_avx2       = card->has_avx2;
     if (pb->scratchpad != NULL) {
         memset(pb->scratchpad, 0, (size_t)FT_SPAD_WORDS * sizeof(uint32_t));
@@ -230,7 +229,6 @@ void ft_free_card_storage(FrameThrowerCard *card) {
         }
         pb->vram_raw       = NULL;
         pb->vram           = NULL;
-        pb->vram_is_planar = false;
         pb->scratchpad     = NULL;
         pb->ucode_bank0    = NULL;
         pb->ucode_bank1    = NULL;
@@ -301,7 +299,6 @@ bool ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons) {
         pb->slot                = b;
         pb->vram_raw            = new_vram_raw[b];
         pb->vram                = new_vram[b];
-        pb->vram_is_planar      = false;
         pb->has_avx2            = card->has_avx2;
         pb->scratchpad          = new_spad[b];
         pb->ucode_bank0         = new_ucode0[b];
@@ -354,129 +351,22 @@ void ft_record_hazard(FrameThrowerCard *card, uint32_t slot, uint32_t pc,
     }
 }
 
-void ft_record_switchover(FrameThrowerCard *card,
-                          FrameThrowerExecMode prev_mode,
-                          FrameThrowerExecMode new_mode,
-                          uint32_t trigger_board, uint32_t reason,
-                          const char *profile) {
-    if (card == NULL) {
-        return;
-    }
-    FrameThrowerSwitchEvent *ev = &card->switchover_log[card->switchover_head];
-    memset(ev, 0, sizeof(*ev));
-    ev->seq           = ++card->switchover_seq;
-    ev->prev_mode     = prev_mode;
-    ev->new_mode      = new_mode;
-    ev->trigger_board = trigger_board;
-    ev->reason        = reason;
-    ft_board_ensure_ucode_hashes(&card->boards[0]);
-    ev->main_hash     = card->boards[0].main_hash;
-    ev->sync_hash     = card->boards[0].sync_hash;
-    if (profile != NULL) {
-        snprintf(ev->profile, sizeof(ev->profile), "%s", profile);
-    }
-
-    card->switchover_head = (card->switchover_head + 1U) % FT_SWITCH_LOG_CAP;
-    if (card->switchover_count < FT_SWITCH_LOG_CAP) {
-        card->switchover_count++;
-    }
-}
-
 void ft_latch_execution_mode(FrameThrowerCard *card,
                              uint32_t trigger_board, uint32_t reason) {
+    (void)trigger_board;
+    (void)reason;
     if (card == NULL) {
         return;
     }
-
-    FrameThrowerExecMode prev_mode  = card->latched_mode;
-    FrameThrowerExecMode new_mode   = FT_EXEC_HLE;
-    const char          *profile    = "zero-bank";
-    uint32_t             eff_reason = reason;
-    uint32_t             eff_board  = trigger_board;
-    uint32_t             div_board  = UINT32_C(0xFFFFFFFF);
-
-    if (card->cfg.mode == FT_MODE_HLE) {
-        /* Forced HLE: skip 32 KW FNV-1a microcode hashing on hot reset/RUN path */
-        new_mode   = FT_EXEC_HLE;
-        profile    = "forced-hle";
-        eff_reason = (reason == 0U) ? 0U : 4U;
-    } else if (card->cfg.mode == FT_MODE_LLE) {
-        /* Forced LLE: skip 32 KW FNV-1a microcode hashing on hot reset/RUN path */
-        new_mode   = FT_EXEC_LLE;
-        profile    = "forced-lle";
-        eff_reason = (reason == 0U) ? 0U : 4U;
-    } else {
-        /* FT_MODE_AUTO: default to 56-bit ASQ LLE (HLE partially retired to
-         * explicit --framethrower-mode hle). Still compute FNV-1a hashes for
-         * telemetry and profile identification when ucode_hash_dirty is set. */
-        bool        all_stock = true;
-        const char *matched   = "zero-bank";
-
-        for (uint32_t b = 0U; b < card->num_photons; b++) {
-            PhotonBoard *pb = &card->boards[b];
-            if (pb->ucode_hash_dirty) {
-                pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
-                pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
-                pb->ucode_hash_dirty = false;
-            }
-
-            const char *m_name = ft_lookup_stock_main(pb->main_hash);
-            bool        s_ok   = ft_is_stock_sync(pb->sync_hash);
-            if (m_name == NULL || !s_ok) {
-                all_stock = false;
-                if (div_board == UINT32_C(0xFFFFFFFF)) {
-                    div_board = b;
-                }
-            } else if (b == 0U) {
-                if (pb->main_hash == FT_UCODE_HASH_ZERO_MAIN &&
-                    pb->sync_hash != FT_UCODE_HASH_ZERO_SYNC) {
-                    matched = "PHOTON-SYNC:standalone";
-                } else {
-                    matched = m_name;
-                }
-            }
-        }
-
-        new_mode = FT_EXEC_LLE;
-        if (all_stock) {
-            profile = matched;
-        } else {
-            profile    = "custom-ucode";
-            eff_reason = 2U;
-            if (eff_board == UINT32_C(0xFFFFFFFF)) {
-                eff_board = div_board;
-            }
-        }
-    }
-
-    bool changed = (card->switchover_seq == 0U) ||
-                   (new_mode != prev_mode) ||
-                   (strcmp(card->matched_profile, profile) != 0);
-
-    card->latched_mode            = new_mode;
-    card->lle_active              = (new_mode == FT_EXEC_LLE);
+    card->latched_mode            = FT_EXEC_LLE;
+    card->lle_active              = true;
     card->ucode_dirty_since_latch = false;
     card->ucode_dirty_warned      = false;
-    snprintf(card->matched_profile, sizeof(card->matched_profile), "%s", profile);
+    snprintf(card->matched_profile, sizeof(card->matched_profile), "lle");
 
-    if (changed) {
-        ft_record_switchover(card, prev_mode, new_mode, eff_board, eff_reason, profile);
-        if (card->cfg.mode == FT_MODE_AUTO && prev_mode == FT_EXEC_HLE &&
-            new_mode == FT_EXEC_LLE && reason != 0U) {
-            uint32_t db = (div_board < card->num_photons) ? div_board : 0U;
-            fprintf(stderr,
-                    "FrameThrower AUTO: custom/modified microcode on board %u "
-                    "(main=0x%016" PRIX64 " sync=0x%016" PRIX64 "); latching 56-bit ASQ LLE\n",
-                    db, card->boards[db].main_hash, card->boards[db].sync_hash);
-        }
-    }
-
-    if (card->lle_active) {
-        for (uint32_t b = 0U; b < card->num_photons; b++) {
-            ft_board_ensure_vram_planar(&card->boards[b]);
-            if (ft_asq_ensure_uop_cache(&card->boards[b])) {
-                ft_asq_decode_dirty_uops(&card->boards[b]);
-            }
+    for (uint32_t b = 0U; b < card->num_photons; b++) {
+        if (ft_asq_ensure_uop_cache(&card->boards[b])) {
+            ft_asq_decode_dirty_uops(&card->boards[b]);
         }
     }
 }
@@ -490,13 +380,7 @@ void ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode) {
         PhotonBoard *pb = &card->boards[b];
         pb->has_avx2 = card->has_avx2;
         ft_dp_invalidate_all_ctx(pb);
-        if (card->cfg.mode == FT_MODE_AUTO) {
-            pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
-            pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
-            pb->ucode_hash_dirty = false;
-        } else {
-            pb->ucode_hash_dirty = true;
-        }
+        pb->ucode_hash_dirty = true;
         memset(pb->uop_dirty, 0xFF, sizeof(pb->uop_dirty));
         pb->uop_any_dirty = true;
         pb->ucode_gen++;
@@ -511,13 +395,11 @@ void ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode) {
     if (relatch_mode) {
         ft_latch_execution_mode(card, UINT32_C(0xFFFFFFFF), 3U);
     } else {
-        card->lle_active = (card->latched_mode == FT_EXEC_LLE);
-        if (card->lle_active) {
-            for (uint32_t b = 0U; b < card->num_photons; b++) {
-                ft_board_ensure_vram_planar(&card->boards[b]);
-                if (ft_asq_ensure_uop_cache(&card->boards[b])) {
-                    ft_asq_decode_dirty_uops(&card->boards[b]);
-                }
+        card->latched_mode = FT_EXEC_LLE;
+        card->lle_active   = true;
+        for (uint32_t b = 0U; b < card->num_photons; b++) {
+            if (ft_asq_ensure_uop_cache(&card->boards[b])) {
+                ft_asq_decode_dirty_uops(&card->boards[b]);
             }
         }
     }
@@ -745,17 +627,8 @@ static bool ft_write_word32(FrameThrowerCard *card, uint32_t word_off, uint32_t 
             if (dev_w == FT_DEV_MAIN_CONTROL && (released_any || started_any)) {
                 ft_latch_execution_mode(card, UINT32_C(0xFFFFFFFF), 1U);
             }
-            if (ft_asq_is_running(card)) {
-                if (!card->lle_active) {
-                    if (started_any ||
-                        (dev_w < FT_SPAD_WORDS &&
-                         dev_w == (ft_spad_get(card, FT_SPAD_FRAME_POINTER) & (FT_SPAD_WORDS - 1U)) &&
-                         val != FT_OP_EXECUTE_WAIT)) {
-                        ft_hle_drain_main_queue_chunky(card);
-                    }
-                } else if (step_any && dev_w == FT_DEV_MAIN_CONTROL) {
-                    (void)ft_asq_debug_step(card, -1, 1U);
-                }
+            if (ft_asq_is_running(card) && step_any && dev_w == FT_DEV_MAIN_CONTROL) {
+                (void)ft_asq_debug_step(card, -1, 1U);
             }
             return true;
         }
@@ -1009,9 +882,6 @@ static void ft_tick(void *ctx, uint64_t delta_us) {
 
     if (vblank_rose) {
         card->prev_vertical = false; /* Signal rising edge to WAIT_VSYNC_RISING */
-        if (card->vsync_wait_pending && ft_asq_is_running(card)) {
-            ft_hle_drain_main_queue_chunky(card);
-        }
     }
     card->prev_vertical = in_vblank;
 }
@@ -1277,17 +1147,6 @@ IvoryStatus vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base
     return IVORY_OK;
 }
 
-IvoryStatus vme_framethrower_attach(MerlinBoard *board, uint32_t vme_base,
-                                    uint32_t width, uint32_t height,
-                                    bool ccu_primary, uint32_t *out_slot) {
-    FrameThrowerConfig cfg;
-    vme_framethrower_config_init(&cfg);
-    cfg.width       = width;
-    cfg.height      = height;
-    cfg.ccu_primary = ccu_primary;
-    return vme_framethrower_attach_config(board, vme_base, &cfg, out_slot);
-}
-
 uint32_t vme_framethrower_set_sync_size(MerlinBoard *board, uint32_t width, uint32_t height) {
     if (board == NULL || board->vme == NULL || width == 0U || height == 0U) {
         return 0U;
@@ -1378,7 +1237,6 @@ bool vme_framethrower_get_status(const MerlinBoard *board, FrameThrowerStatus *o
     out->hle_unimpl_count        = card->hle_unimpl_count;
     out->hle_last_unimpl_op      = card->hle_last_unimpl_op;
     out->hle_last_unimpl_fp      = card->hle_last_unimpl_fp;
-    out->switch_count            = card->switchover_count;
     ft_board_ensure_ucode_hashes(&card->boards[0]);
     out->main_hash               = card->boards[0].main_hash;
     out->sync_hash               = card->boards[0].sync_hash;
@@ -1444,24 +1302,6 @@ uint32_t vme_framethrower_get_hazards(const MerlinBoard *board,
     for (uint32_t i = 0U; i < n; i++) {
         uint32_t idx = (start + skip + i) % FT_HAZARD_RING_CAP;
         out_entries[i] = card->hazards[idx];
-    }
-    return n;
-}
-
-uint32_t vme_framethrower_get_switch_log(const MerlinBoard *board,
-                                         FrameThrowerSwitchEvent *out_events,
-                                         uint32_t max_events) {
-    const FrameThrowerCard *card = ft_find_card_const(board);
-    if (card == NULL || out_events == NULL || max_events == 0U || card->switchover_count == 0U) {
-        return 0U;
-    }
-    uint32_t avail = card->switchover_count;
-    uint32_t n     = (avail < max_events) ? avail : max_events;
-    uint32_t start = (card->switchover_head + FT_SWITCH_LOG_CAP - avail) % FT_SWITCH_LOG_CAP;
-    uint32_t skip  = avail - n;
-    for (uint32_t i = 0U; i < n; i++) {
-        uint32_t idx = (start + skip + i) % FT_SWITCH_LOG_CAP;
-        out_events[i] = card->switchover_log[idx];
     }
     return n;
 }

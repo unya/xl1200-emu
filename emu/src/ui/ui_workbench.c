@@ -219,8 +219,7 @@ void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_color_primary = (c->vme_framethrower && c->color_primary) ? 1 : 0;
     wb->setup_ft_boards = (c->framethrower_boards == 1U) ? 1
                           : (c->framethrower_boards == 4U) ? 4 : 0;
-    wb->setup_ft_mode = (c->framethrower_mode == (int)FT_MODE_HLE) ? (int)FT_MODE_HLE
-                      : (c->framethrower_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
+    wb->setup_ft_mode = (c->framethrower_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
                                                                    : (int)FT_MODE_AUTO;
     wb->chk_ft_strict = c->framethrower_strict ? 1 : 0;
     wb->chk_ft_fpu = c->framethrower_fpu ? 1 : 0;
@@ -329,8 +328,7 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
     c->framethrower_boards = (wb->setup_ft_boards == 1) ? 1U
                              : (wb->setup_ft_boards == 4) ? 4U : 0U;
-    c->framethrower_mode = (wb->setup_ft_mode == (int)FT_MODE_HLE) ? (int)FT_MODE_HLE
-                         : (wb->setup_ft_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
+    c->framethrower_mode = (wb->setup_ft_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
                                                                    : (int)FT_MODE_AUTO;
     c->framethrower_strict = (wb->chk_ft_strict != 0);
     c->framethrower_fpu = (wb->chk_ft_fpu != 0);

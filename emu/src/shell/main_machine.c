@@ -499,8 +499,7 @@ bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
     }
     board->pv_idle_yield_us = 0U;
 
-    if (mcfg->vme_framethrower &&
-        (api->vme_framethrower_attach_config || api->vme_framethrower_attach)) {
+    if (mcfg->vme_framethrower && api->vme_framethrower_attach_config) {
         uint32_t ft_base = (mcfg->framethrower_base_addr != VME_FRAMETHROWER_BASE_DEFAULT)
                                ? mcfg->framethrower_base_addr
                                : (mcfg->vme_univision ? VME_FRAMETHROWER_BASE_DEFAULT
@@ -525,9 +524,7 @@ bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
                             ? VME_FRAMETHROWER_BOARDS_4
                             : VME_FRAMETHROWER_BOARDS_AUTO;
         ft_cfg.ccu_primary = mcfg->color_primary;
-        ft_cfg.mode = (mcfg->framethrower_mode == (int)FT_MODE_HLE) ? FT_MODE_HLE
-                    : (mcfg->framethrower_mode == (int)FT_MODE_LLE) ? FT_MODE_LLE
-                                                                    : FT_MODE_AUTO;
+        ft_cfg.mode = FT_MODE_AUTO;
         ft_cfg.strict_hazards = mcfg->framethrower_strict;
         ft_cfg.fpu_enabled = mcfg->framethrower_fpu;
         ft_cfg.avp_mask = mcfg->framethrower_avp_mask;
@@ -541,28 +538,7 @@ bool main_sync_vme_cards(const IvoryCoreApi *api, MerlinBoard *board,
         }
 
         uint32_t slot = 0U;
-        IvoryStatus st;
-        if (api->vme_framethrower_attach_config) {
-            st = api->vme_framethrower_attach_config(board, ft_base, &ft_cfg, &slot);
-        } else {
-            uint32_t attach_base = ft_base;
-            if (ft_base == VME_FRAMETHROWER_BASE_DEFAULT) {
-                if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_1) {
-                    attach_base = VME_FRAMETHROWER_BASE_DEFAULT_1B;
-                } else if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_4) {
-                    attach_base = VME_FRAMETHROWER_BASE_DEFAULT_4B;
-                }
-            } else {
-                if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_1) {
-                    attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_1;
-                } else if (ft_cfg.boards == VME_FRAMETHROWER_BOARDS_4) {
-                    attach_base = ft_base | VME_FRAMETHROWER_BASE_BOARDS_4;
-                }
-            }
-            st = api->vme_framethrower_attach(board, attach_base,
-                                              0U, 0U,
-                                              mcfg->color_primary, &slot);
-        }
+        IvoryStatus st = api->vme_framethrower_attach_config(board, ft_base, &ft_cfg, &slot);
         if (st != IVORY_OK) {
             if (err_buf && err_cap > 0U) {
                 snprintf(err_buf, err_cap, "FrameThrower attach failed: %s",

@@ -1433,8 +1433,11 @@ static void test_top_of_vme_coexistence_with_framethrower_ccu(void) {
     /* Attach FrameThrower CCU (0x00000000), Univision (0x90000000),
      * IVFB (0xF8000000), and IVPV (0xFE000000) simultaneously on VmeBus. */
     uint32_t ft_slot = 99U, uni_slot = 99U, fb_slot = 99U, pv_slot = 99U;
-    assert(vme_framethrower_attach(board, VME_FRAMETHROWER_CCU_BASE,
-                                   0U, 0U, true, &ft_slot) == IVORY_OK);
+    FrameThrowerConfig ft_cfg;
+    vme_framethrower_config_init(&ft_cfg);
+    ft_cfg.ccu_primary = true;
+    assert(vme_framethrower_attach_config(board, VME_FRAMETHROWER_CCU_BASE,
+                                          &ft_cfg, &ft_slot) == IVORY_OK);
     assert(vme_univision_attach(board, VME_UNIVISION_DEFAULT_BASE,
                                 1280U, 1024U, 32U, &uni_slot) == IVORY_OK);
     assert(vme_ivfb_attach(board, VME_IVFB_DEFAULT_BASE, 4U, &fb_slot) == IVORY_OK);

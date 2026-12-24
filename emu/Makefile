@@ -212,7 +212,6 @@ FT_CORE_SRCS := \
 	$(SRC_DIR)/ft/vme_framethrower.c \
 	$(SRC_DIR)/ft/ft_vme_regs.c \
 	$(SRC_DIR)/ft/ft_scanout.c \
-	$(SRC_DIR)/ft/ft_hle.c \
 	$(SRC_DIR)/ft/ft_asq_lle.c \
 	$(SRC_DIR)/ft/ft_asq_dp.c \
 	$(SRC_DIR)/ft/ft_asq_ipu.c \

@@ -1381,11 +1381,7 @@ bool handle_cmd_audio(const DebugCtlSink *sink, DebugCtlServer *srv,
  * ========================================================================== */
 
 static const char *ft_policy_name(FrameThrowerMode m) {
-    switch (m) {
-    case FT_MODE_HLE: return "hle";
-    case FT_MODE_LLE: return "lle";
-    default:          return "auto";
-    }
+    return (m == FT_MODE_LLE) ? "lle" : "auto";
 }
 
 static const char *ft_exec_name(FrameThrowerExecMode m) {
@@ -1568,7 +1564,7 @@ bool handle_cmd_ft(const DebugCtlSink *sink, DebugCtlServer *srv,
                       "  regs   : fp=0x%08X bit_fp=0x%08X mc=0x%08X vc=0x%08X mode0=0x%08X dirty_seq=%u\n"
                       "  stats  : cycles=%" PRIu64 " vram_wr=%" PRIu64 " hle_cmds=%" PRIu64
                       " hle_unimpl=%" PRIu64 "(last_op=%u,fp=0x%08X) vbl=%" PRIu64
-                      " hazards=%" PRIu64 " switches=%u\n"
+                      " hazards=%" PRIu64 "\n"
                       "  hashes : main=0x%016" PRIX64 " sync=0x%016" PRIX64 " profile=%s\n"
                       "  avp    : mask=0x%02X(ntsc=%u,601=%u,univ=%u) pattern=%u field=%u line=%u frame=%u host=%ux%u\n",
                       nboards, st.base_addr, st.width, st.height, st.bpp,
@@ -1584,7 +1580,7 @@ bool handle_cmd_ft(const DebugCtlSink *sink, DebugCtlServer *srv,
                       st.main_control, st.video_config, st.mode0, st.dirty_seq,
                       st.total_asq_cycles, st.vram_writes, st.hle_cmds_executed,
                       st.hle_unimpl_count, st.hle_last_unimpl_op, st.hle_last_unimpl_fp,
-                      st.vblank_count, st.total_hazards, st.switch_count,
+                      st.vblank_count, st.total_hazards,
                       st.main_hash, st.sync_hash,
                       st.matched_profile[0] ? st.matched_profile : "-",
                       (unsigned)st.avp_mask,

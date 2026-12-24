@@ -19,21 +19,12 @@
  * ========================================================================== */
 
 #define FT_CKPT_CTRL_MAGIC           UINT32_C(0x4B435446) /* "FTCK" */
-#define FT_CKPT_CTRL_VERSION         UINT32_C(1)
-#define FT_CKPT_FLAG_PLANAR_SHIFT    8U /* Bits <11:8>: per-board vram_is_planar for COW rewind */
+#define FT_CKPT_CTRL_VERSION         UINT32_C(2)
 
-/* VFT0 v2 fixed-section sizing (preserved bit-for-bit for read-only v2 upgrade) */
-#define FT_V2_HEADER_U32_COUNT       6U   /* magic, ver, flags, base, w, h */
-#define FT_V2_SHARED_DP_U32_COUNT    25U  /* 16 DP proc + 8 DP global + dirty_seq */
-#define FT_V2_SHARED_U64_COUNT       4U   /* vblank_accum, vblank_cnt, vram_wr, hle_cnt */
-#define FT_V2_BOARD_REG_U32_COUNT    32U  /* 29 board regs + irq_level + irq_vec + irq_pend */
+/* VFT0 v3 card counters & per-board fixed sizing */
 #define FT_V2_RAMDAC_U32_COUNT \
     (FT_RAMDAC_PRIMARY_ENTRIES + FT_RAMDAC_ALT_ENTRIES + \
      FT_RAMDAC_OVL_ENTRIES + FT_RAMDAC_CTRL_ENTRIES) /* 1328 x u32 */
-#define FT_V2_BOARD_FIXED_BYTES \
-    (((size_t)FT_V2_BOARD_REG_U32_COUNT + (size_t)FT_V2_RAMDAC_U32_COUNT) * 4U)
-
-/* VFT0 v3 card counters & per-board fixed sizing */
 #define FT_V3_CARD_U32_COUNT         4U   /* dirty_seq, hle_last_op, hle_last_fp, reserved */
 #define FT_V3_CARD_U64_COUNT         6U   /* vblank_accum, vblank_cnt, vram_wr, hle_cnt, cycles, unimpl */
 #define FT_V3_BOARD_REG_U32_COUNT    33U  /* V2 32 u32 + vdp_line_count */
@@ -161,17 +152,7 @@ static void ft_emit_vram_chunks(uint8_t **p, const PhotonBoard *pb,
         const uint8_t *chunk = pb->vram + (size_t)c * FT_SNAP_CHUNK_BYTES;
         if (ft_mem_is_nonzero_u8(chunk, FT_SNAP_CHUNK_BYTES)) {
             ft_emit_u32(p, c);
-            if (!pb->vram_is_planar) {
-                ft_emit_bytes(p, chunk, FT_SNAP_CHUNK_BYTES);
-            } else {
-                /* Convert planar 32B display words -> VFT0 v3 chunky wire format without mutating VRAM */
-                for (uint32_t off = 0U; off < FT_SNAP_CHUNK_BYTES; off += 32U) {
-                    ft_dp_planar_to_chunky_word(
-                        (const uint32_t *)(const void *)(chunk + off),
-                        *p + off, pb->has_avx2);
-                }
-                *p += FT_SNAP_CHUNK_BYTES;
-            }
+            ft_emit_bytes(p, chunk, FT_SNAP_CHUNK_BYTES);
         }
     }
 }
@@ -219,17 +200,6 @@ static bool ft_validate_sparse_section(const uint8_t **cursor, const uint8_t *en
         *cursor += FT_SNAP_CHUNK_BYTES;
     }
     return true;
-}
-
-static inline size_t ft_v2_pre_sections_bytes(uint32_t num_photons) {
-    return ((size_t)FT_V2_HEADER_U32_COUNT + (size_t)FT_V2_SHARED_DP_U32_COUNT) * 4U +
-           (size_t)FT_V2_SHARED_U64_COUNT * 8U +
-           (size_t)num_photons * FT_V2_BOARD_FIXED_BYTES;
-}
-
-static inline size_t ft_v2_min_bytes(uint32_t num_photons) {
-    return ft_v2_pre_sections_bytes(num_photons) +
-           ((size_t)(num_photons * 3U + 1U) * 4U);
 }
 
 static inline size_t ft_v3_card_counters_bytes(void) {
@@ -286,13 +256,14 @@ static void ft_tlv_mod0_read(FrameThrowerCard *card, const uint8_t *src) {
     uint32_t latched_raw = ft_take_u32(&p);
     uint32_t lle_raw     = ft_take_u32(&p);
     uint32_t dirty_raw   = ft_take_u32(&p);
-    if (mode_raw <= (uint32_t)FT_MODE_LLE) {
-        card->cfg.mode = (FrameThrowerMode)mode_raw;
-    }
+    (void)mode_raw;
+    (void)latched_raw;
+    (void)lle_raw;
+    card->cfg.mode                = FT_MODE_AUTO;
     card->cfg.strict_hazards      = (strict_raw != 0U);
     card->cfg.fpu_enabled         = (fpu_raw != 0U);
-    card->latched_mode            = (latched_raw == (uint32_t)FT_EXEC_LLE) ? FT_EXEC_LLE : FT_EXEC_HLE;
-    card->lle_active              = (lle_raw != 0U);
+    card->latched_mode            = FT_EXEC_LLE;
+    card->lle_active              = true;
     card->ucode_dirty_since_latch = (dirty_raw != 0U);
     card->virtual_cycle_credit    = ft_take_u64(&p);
     card->scanline_accum          = ft_take_u64(&p);
@@ -1467,8 +1438,8 @@ IvoryStatus vme_framethrower_validate(const MerlinBoard *board,
         ft_set_err(err_buf, err_cap, "VFT0 bad magic 0x%08X", magic);
         return IVORY_ERR_INVALID_ARG;
     }
-    if (version != FT_SNAP_VERSION_V2 && version != FT_SNAP_VERSION_V3) {
-        ft_set_err(err_buf, err_cap, "VFT0 unsupported version %u (expected 2 or 3)", version);
+    if (version != FT_SNAP_VERSION_V3) {
+        ft_set_err(err_buf, err_cap, "VFT0 unsupported version %u (expected 3)", version);
         return IVORY_ERR_INVALID_ARG;
     }
     if ((base_addr & (VME_FRAMETHROWER_WINDOW_SIZE - 1U)) != 0U) {
@@ -1488,52 +1459,6 @@ IvoryStatus vme_framethrower_validate(const MerlinBoard *board,
     }
 
     uint32_t n_b = ((flags & FT_SNAP_FLAG_SINGLE_BOARD) != 0U) ? 1U : FT_NUM_PHOTONS;
-
-    if (version == FT_SNAP_VERSION_V2) {
-        uint32_t vram_chunks = n_b * FT_SNAP_VRAM_CHUNKS_PER_BD;
-        if (src_len < ft_v2_min_bytes(n_b)) {
-            ft_set_err(err_buf, err_cap, "VFT0 v2 truncated (%zuB < %zuB)",
-                       src_len, ft_v2_min_bytes(n_b));
-            return IVORY_ERR_INVALID_ARG;
-        }
-        /* Check whether any board has live ASQ running without ASQ0 state */
-        bool any_asq_running = false;
-        const uint8_t *bd_base = src + ((size_t)FT_V2_HEADER_U32_COUNT +
-                                        (size_t)FT_V2_SHARED_DP_U32_COUNT) * 4U +
-                                       (size_t)FT_V2_SHARED_U64_COUNT * 8U;
-        for (uint32_t b = 0U; b < n_b; b++) {
-            /* main_control is u32 index 13 within each v2 board block */
-            uint32_t mc = ft_le32_read(bd_base + (size_t)b * FT_V2_BOARD_FIXED_BYTES + 13U * 4U);
-            if (((mc & FT_MC_RUN) != 0U) && ((mc & FT_MC_ASQ_RESET_N) != 0U)) {
-                any_asq_running = true;
-            }
-        }
-        if (any_asq_running && live != NULL && live->cfg.mode == FT_MODE_LLE) {
-            ft_set_err(err_buf, err_cap,
-                       "VFT0 v2 snapshot has running ASQ without ASQ0 state; "
-                       "cannot load under forced --framethrower-mode lle (use auto or hle)");
-            return IVORY_ERR_BAD_FORMAT;
-        }
-
-        const uint8_t *sec_v = src + ft_v2_pre_sections_bytes(n_b);
-        for (uint32_t b = 0U; b < n_b; b++) {
-            if (!ft_validate_sparse_section(&sec_v, end, FT_SNAP_SPAD_CHUNKS) ||
-                !ft_validate_sparse_section(&sec_v, end, FT_SNAP_UCODE_CHUNKS) ||
-                !ft_validate_sparse_section(&sec_v, end, FT_SNAP_UCODE_CHUNKS)) {
-                ft_set_err(err_buf, err_cap, "VFT0 v2 corrupt bulk section on board %u", b);
-                return IVORY_ERR_INVALID_ARG;
-            }
-        }
-        if (!ft_validate_sparse_section(&sec_v, end, vram_chunks)) {
-            ft_set_err(err_buf, err_cap, "VFT0 v2 corrupt VRAM section");
-            return IVORY_ERR_INVALID_ARG;
-        }
-        if (sec_v != end) {
-            ft_set_err(err_buf, err_cap, "VFT0 v2 trailing bytes (%zu)", (size_t)(end - sec_v));
-            return IVORY_ERR_INVALID_ARG;
-        }
-        return IVORY_OK;
-    }
 
     /* VFT0 v3 validation */
     size_t fixed_v3 = 24U + ft_v3_card_counters_bytes() + (size_t)n_b * FT_V3_BOARD_FIXED_BYTES;
@@ -1579,7 +1504,7 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
 
     const uint8_t *hdr = src;
     (void)ft_take_u32(&hdr); /* magic */
-    uint32_t version   = ft_take_u32(&hdr);
+    (void)ft_take_u32(&hdr); /* version */
     uint32_t flags     = ft_take_u32(&hdr);
     uint32_t base_addr = ft_take_u32(&hdr);
     uint32_t width     = ft_take_u32(&hdr);
@@ -1616,10 +1541,6 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
     card->ccu_primary        = ((flags & 1U) != 0U);
     card->vsync_wait_pending = ((flags & 2U) != 0U);
     card->prev_vertical      = ((flags & 8U) != 0U);
-    for (uint32_t b = 0U; b < card->num_photons; b++) {
-        card->boards[b].vram_is_planar =
-            ((flags & (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b))) != 0U);
-    }
     card->width              = width;
     card->height             = height;
     card->cfg.width          = width;
@@ -1629,115 +1550,11 @@ IvoryStatus vme_framethrower_deserialize(MerlinBoard *board,
 
     const uint8_t *p = src + 24U;
 
-    if (version == FT_SNAP_VERSION_V2) {
-        /* Read-only VFT0 v2 -> v3 upgrade path */
-        uint32_t v2_plane_mask[4], v2_alu[4], v2_fill_a[4], v2_fill_b[4];
-        for (uint32_t i = 0U; i < 4U; i++) {
-            v2_plane_mask[i] = ft_take_u32(&p);
-            v2_alu[i]        = ft_take_u32(&p);
-            v2_fill_a[i]     = ft_take_u32(&p);
-            v2_fill_b[i]     = ft_take_u32(&p);
-        }
-        uint32_t v2_draw_inc8   = ft_take_u32(&p);
-        uint32_t v2_draw_inc16  = ft_take_u32(&p);
-        uint32_t v2_dp_config   = ft_take_u32(&p);
-        uint32_t v2_draw_ctrl   = ft_take_u32(&p);
-        uint32_t v2_draw_data8  = ft_take_u32(&p);
-        uint32_t v2_draw_data16 = ft_take_u32(&p);
-        uint32_t v2_src_shift   = ft_take_u32(&p);
-        uint32_t v2_mask_shift  = ft_take_u32(&p);
-        card->dirty_seq         = ft_take_u32(&p) + 1U;
-        card->vblank_accum_us   = ft_take_u64(&p);
-        card->vblank_count      = ft_take_u64(&p);
-        card->vram_writes       = ft_take_u64(&p);
-        card->hle_cmds_executed = ft_take_u64(&p);
-        card->total_asq_cycles  = 0U;
-        card->hle_unimpl_count  = 0U;
-        (void)v2_dp_config;
-
-        for (uint32_t b = 0U; b < n_b; b++) {
-            PhotonBoard *pb = &card->boards[b];
-            ft_take_board_base_regs(pb, n_b, &p, false);
-            memset(&pb->dp, 0, sizeof(pb->dp));
-            for (uint32_t i = 0U; i < 4U; i++) {
-                pb->dp.plane_mask[i]  = v2_plane_mask[i];
-                pb->dp.dp_alu[i]      = v2_alu[i];
-                pb->dp.fill_data_a[i] = v2_fill_a[i];
-                pb->dp.fill_data_b[i] = v2_fill_b[i];
-            }
-            for (uint32_t d = 0U; d < FT_DP_PER_BOARD; d++) {
-                pb->dp.dp_config[d] = FT_DP_CFG_DPS_8 |
-                                      ((b * 8U + d) & FT_DP_CFG_BITPLANE_MASK) |
-                                      ((d == 0U) ? FT_DP_CFG_REG_READ_ENA : 0U);
-                pb->dp.draw_data_inc[d] = (uint16_t)(v2_draw_inc16 ? (v2_draw_inc16 & 0xFFFFU)
-                                                                   : (v2_draw_inc8 & 0xFFU));
-                pb->dp.draw_data[d]     = (uint16_t)(v2_draw_data16 ? (v2_draw_data16 & 0xFFFFU)
-                                                                     : (v2_draw_data8 & 0xFFU));
-            }
-            pb->dp.draw_ctrl  = v2_draw_ctrl;
-            pb->dp.src_shift  = v2_src_shift;
-            pb->dp.mask_shift = v2_mask_shift;
-
-            /* Clear ASQ/FPU state cleanly on v2 upgrade */
-            ft_asq_reset_board(card, b, true);
-            if (pb->fpu != NULL) {
-                ft_fpu_destroy(pb->fpu);
-                pb->fpu = NULL;
-            }
-        }
-        memset(&card->p3, 0, sizeof(card->p3));
-
-        for (uint32_t b = 0U; b < n_b; b++) {
-            ft_take_word_chunks(&p, card->boards[b].scratchpad,  FT_SPAD_WORDS,  UINT32_C(0xFFFFFFFF));
-            ft_take_word_chunks(&p, card->boards[b].ucode_bank0, FT_UCODE_WORDS, UINT32_C(0xFFFFFFFF));
-            ft_take_word_chunks(&p, card->boards[b].ucode_bank1, FT_UCODE_WORDS, UINT32_C(0x00FFFFFF));
-        }
-
-        /* De-interleave v2 VRAM into per-board contiguous 8 MiB chunky VRAM */
-        for (uint32_t b = 0U; b < n_b; b++) {
-            memset(card->boards[b].vram, 0, FT_BOARD_VRAM_BYTES);
-            card->boards[b].vram_is_planar = false;
-        }
-        uint32_t vram_n = ft_take_u32(&p);
-        for (uint32_t i = 0U; i < vram_n; i++) {
-            uint32_t c = ft_take_u32(&p);
-            if (n_b == 1U) {
-                memcpy(card->boards[0].vram + (size_t)c * FT_SNAP_CHUNK_BYTES,
-                       p, FT_SNAP_CHUNK_BYTES);
-            } else {
-                uint32_t base_pix = c * 1024U;
-                for (uint32_t k = 0U; k < 1024U; k++) {
-                    card->boards[0].vram[base_pix + k] = p[k * 4U + 0U];
-                    card->boards[1].vram[base_pix + k] = p[k * 4U + 1U];
-                    card->boards[2].vram[base_pix + k] = p[k * 4U + 2U];
-                    card->boards[3].vram[base_pix + k] = p[k * 4U + 3U];
-                }
-            }
-            p += FT_SNAP_CHUNK_BYTES;
-        }
-
-        /* Safe v2 live-ASQ handling: stay in HLE if ASQ was running without ASQ0 */
-        bool any_running = ft_asq_is_running(card);
-        if (any_running) {
-            card->latched_mode = FT_EXEC_HLE;
-            card->lle_active   = false;
-            ft_rebuild_derived_state(card, false);
-        } else {
-            ft_rebuild_derived_state(card, true);
-        }
-        vme_framethrower_ckpt_mark_all_dirty(board);
-        fprintf(stderr,
-                "[framethrower] upgraded legacy VFT0 v2 snapshot (%u-board%s) to planar v3 state\n",
-                n_b, any_running ? ", live ASQ latched HLE until next reset" : "");
-        return IVORY_OK;
-    }
-
-    /* VFT0 v3 commit */
+    /* VFT0 v3 commit (always planar VRAM) */
     ft_take_v3_card_and_boards(card, &p);
 
     for (uint32_t b = 0U; b < n_b; b++) {
         ft_take_byte_chunks(&p, card->boards[b].vram,        FT_BOARD_VRAM_BYTES);
-        card->boards[b].vram_is_planar = false;
         ft_take_word_chunks(&p, card->boards[b].scratchpad,  FT_SPAD_WORDS,  UINT32_C(0xFFFFFFFF));
         ft_take_word_chunks(&p, card->boards[b].ucode_bank0, FT_UCODE_WORDS, UINT32_C(0xFFFFFFFF));
         ft_take_word_chunks(&p, card->boards[b].ucode_bank1, FT_UCODE_WORDS, UINT32_C(0x00FFFFFF));
@@ -1787,11 +1604,6 @@ size_t vme_framethrower_ckpt_save_ctrl(const MerlinBoard *board,
                      (card->vsync_wait_pending ? 2U : 0U) |
                      (card->prev_vertical ? 8U : 0U) |
                      ((card->num_photons == 1U) ? FT_SNAP_FLAG_SINGLE_BOARD : 0U);
-    for (uint32_t b = 0U; b < card->num_photons; b++) {
-        if (card->boards[b].vram_is_planar) {
-            flags |= (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b));
-        }
-    }
 
     ft_emit_u32(&p, FT_CKPT_CTRL_MAGIC);
     ft_emit_u32(&p, FT_CKPT_CTRL_VERSION);
@@ -1892,10 +1704,6 @@ IvoryStatus vme_framethrower_ckpt_restore_ctrl(MerlinBoard *board,
     card->cfg.ccu_primary    = card->ccu_primary;
     card->vsync_wait_pending = ((flags & 2U) != 0U);
     card->prev_vertical      = ((flags & 8U) != 0U);
-    for (uint32_t b = 0U; b < card->num_photons; b++) {
-        card->boards[b].vram_is_planar =
-            ((flags & (UINT32_C(1) << (FT_CKPT_FLAG_PLANAR_SHIFT + b))) != 0U);
-    }
 
     ft_take_v3_card_and_boards(card, &p);
     return ft_tlv_section_read(card, &p);
@@ -2057,20 +1865,13 @@ void vme_framethrower_ckpt_post_restore(MerlinBoard *board) {
         return;
     }
     card->has_avx2   = ft_dp_detect_avx2();
-    card->lle_active = (card->latched_mode == FT_EXEC_LLE);
+    card->lle_active = true;
     for (uint32_t b = 0U; b < card->num_photons; b++) {
         PhotonBoard *pb = &card->boards[b];
         pb->has_avx2 = card->has_avx2;
         ft_dp_invalidate_all_ctx(pb);
-        if (pb->ucode_hash_dirty && card->cfg.mode == FT_MODE_AUTO) {
-            pb->main_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_MAIN_START, FT_UCODE_MAIN_END);
-            pb->sync_hash = ft_fnv1a_ucode_region(pb, FT_UCODE_SYNC_START, FT_UCODE_SYNC_END);
-            pb->ucode_hash_dirty = false;
-        }
-        if (card->lle_active) {
-            if (ft_asq_ensure_uop_cache(pb)) {
-                ft_asq_decode_dirty_uops(pb);
-            }
+        if (ft_asq_ensure_uop_cache(pb)) {
+            ft_asq_decode_dirty_uops(pb);
         }
     }
     (void)ft_p3_update_handshakes(card);

@@ -123,7 +123,7 @@ extern void *vme_bus_find_card_ctx_internal(VmeBus *bus, VmeCardKind kind);
  * ========================================================================== */
 
 #define FT_CTX_MAGIC                 UINT32_C(0x50485432) /* "PHT2" */
-#define FT_CTX_VERSION               UINT32_C(1)
+#define FT_CTX_VERSION               UINT32_C(2)
 
 #define FT_BOARD_VRAM_BYTES          (8U * 1024U * 1024U) /* 8 MiB planar VRAM per board */
 #define FT_VRAM_BYTES_PER_BOARD      FT_BOARD_VRAM_BYTES
@@ -213,7 +213,6 @@ extern void *vme_bus_find_card_ctx_internal(VmeBus *bus, VmeCardKind kind);
 #define FT_SLA_VIS_PREV_MASK         UINT64_C(0xFFFF0000)
 
 /* VFT0 snapshot versions & TLV sub-chunk tags */
-#define FT_SNAP_VERSION_V2           UINT32_C(2)
 #define FT_SNAP_VERSION_V3           UINT32_C(3)
 #define FT_SNAP_CHUNK_BYTES          FT_PAGE_BYTES
 #define FT_SNAP_CHUNK_WORDS          FT_PAGE_WORDS
@@ -583,11 +582,10 @@ typedef struct PhotonBoard {
 
     /* Per-board Contiguous Bulk Memories (Heap-Allocated; vram is 32-byte aligned) */
     uint8_t      *vram_raw;          /* Unaligned base pointer for ISO C11 32B over-allocation */
-    uint8_t      *vram;              /* 8 MiB contiguous VRAM (32-byte aligned; chunky or planar) */
+    uint8_t      *vram;              /* 8 MiB contiguous planar VRAM (32-byte aligned) */
     uint32_t     *scratchpad;        /* 32 KW (128 KiB) */
     uint32_t     *ucode_bank0;       /* 32 KW (128 KiB, <31:0>) */
     uint32_t     *ucode_bank1;       /* 32 KW (128 KiB, <23:0>) */
-    bool          vram_is_planar;    /* True when word w holds uint32_t planes[8] contiguously */
     bool          has_avx2;          /* Mirrored runtime AVX2 capability from FrameThrowerCard */
 
     /* Derived Non-Serialized Caches (rebuilt by ft_rebuild_derived_state()) */
@@ -655,16 +653,12 @@ typedef struct FrameThrowerCard {
     bool                    fixed_size;      /* Explicit non-default size (disables BIT auto-size) */
     FrameThrowerConfig      cfg;
 
-    /* Active mode latch & switchover history */
+    /* Active mode latch (always 56-bit ASQ LLE) */
     FrameThrowerExecMode    latched_mode;
     bool                    lle_active;
     bool                    ucode_dirty_since_latch;
     bool                    ucode_dirty_warned;
     char                    matched_profile[32];
-    FrameThrowerSwitchEvent switchover_log[FT_SWITCH_LOG_CAP];
-    uint32_t                switchover_head;
-    uint32_t                switchover_count;
-    uint64_t                switchover_seq;
 
     /* Non-invasive hardware-transferability hazard ring */
     FrameThrowerHazardEntry hazards[FT_HAZARD_RING_CAP];
@@ -994,16 +988,9 @@ void     ft_init_board_ramdac(PhotonBoard *pb, bool ccu_primary);
 void     ft_reset_board_state(FrameThrowerCard *card, uint32_t slot);
 bool     ft_alloc_card_storage(FrameThrowerCard *card, uint32_t num_photons);
 void     ft_free_card_storage(FrameThrowerCard *card);
-void     ft_board_ensure_vram_planar(PhotonBoard *pb);
-void     ft_board_ensure_vram_chunky(PhotonBoard *pb);
 void     ft_rebuild_derived_state(FrameThrowerCard *card, bool relatch_mode);
 void     ft_record_hazard(FrameThrowerCard *card, uint32_t slot, uint32_t pc,
                           FrameThrowerHazardKind kind, uint32_t detail);
-void     ft_record_switchover(FrameThrowerCard *card,
-                              FrameThrowerExecMode prev_mode,
-                              FrameThrowerExecMode new_mode,
-                              uint32_t trigger_board, uint32_t reason,
-                              const char *profile);
 void     ft_latch_execution_mode(FrameThrowerCard *card,
                                  uint32_t trigger_board, uint32_t reason);
 uint32_t ft_p3_update_handshakes(FrameThrowerCard *card);
@@ -1062,31 +1049,25 @@ void     ft_dp_planar_to_chunky_word_avx2(const uint32_t planes[FT_DP_PER_BOARD]
                                           uint8_t out_chunky_px[32]);
 void     ft_dp_planar_to_chunky_word(const uint32_t planes[FT_DP_PER_BOARD],
                                      uint8_t out_chunky_px[32], bool has_avx2);
-bool     ft_dp_vram_convert_page(uint8_t page_4k[FT_PAGE_BYTES], bool to_planar, bool has_avx2);
 
-/* Fused AVX2 scanline renderers (baseline-safe dispatch wrappers in ft_dp_simd.c) */
-bool     ft_dp_scan_row_8b_fast(const uint8_t *v0, bool is_planar,
+/* Fused AVX2 planar scanline renderers (baseline-safe dispatch wrappers in ft_dp_simd.c) */
+bool     ft_dp_scan_row_8b_fast(const uint8_t *v0,
                                 const uint32_t lut8[256],
                                 uint32_t row_px, uint32_t pan_x,
                                 uint32_t w, uint32_t *dst_row, bool has_avx2);
 bool     ft_dp_scan_row_4b_fast(const uint8_t *vr, const uint8_t *vg,
                                 const uint8_t *vb, const uint8_t *va,
-                                bool r_planar, bool g_planar,
-                                bool b_planar, bool a_planar,
                                 const uint32_t lut_r[256], const uint32_t lut_g[256],
                                 const uint32_t lut_b[256], bool linear_rgb,
                                 uint32_t ovl_mode, uint8_t ovl_mask,
                                 const uint32_t ovl_argb[4],
                                 uint32_t row_px, uint32_t pan_x,
                                 uint32_t w, uint32_t *dst_row, bool has_avx2);
-bool     ft_dp_scan_row_1b_folded_fast(const uint8_t *v0, bool is_planar,
+bool     ft_dp_scan_row_1b_folded_fast(const uint8_t *v0,
                                        const uint32_t lut_r[256], const uint32_t lut_g[256],
                                        const uint32_t lut_b[256], bool linear_rgb,
                                        uint32_t row_px, uint32_t pan_x,
                                        uint32_t w, uint32_t *dst_row, bool has_avx2);
-
-/* ft_hle.c: 41-opcode *MAIN-QUEUE* Command-Queue HLE */
-void     ft_hle_drain_main_queue(FrameThrowerCard *card);
 
 /* ft_asq_lle.c: 56-bit ASQ LLE engine, ASIC, 8x DP, P3 & C disassembler */
 void     ft_asq_reset_board(FrameThrowerCard *card, uint32_t slot, bool hard_reset);

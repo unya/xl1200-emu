@@ -138,11 +138,7 @@ static inline uint32_t ft_shade_pixel_4b(const PhotonBoard *pb_r,
 static inline void ft_scan_decode_board_word(const PhotonBoard *pb, uint32_t word_idx,
                                              uint8_t out_px[32]) {
     const uint8_t *wp = pb->vram + (size_t)((word_idx & UINT32_C(0x0003FFFF)) << 5);
-    if (pb->vram_is_planar) {
-        ft_dp_planar_to_chunky_word((const uint32_t *)(const void *)wp, out_px, pb->has_avx2);
-    } else {
-        memcpy(out_px, wp, 32U);
-    }
+    ft_dp_planar_to_chunky_word((const uint32_t *)(const void *)wp, out_px, pb->has_avx2);
 }
 
 static void ft_render_row_8b(const PhotonBoard *pb0, const uint32_t lut8[256],
@@ -150,34 +146,7 @@ static void ft_render_row_8b(const PhotonBoard *pb0, const uint32_t lut8[256],
                              uint32_t w, uint32_t *dst_row) {
     const uint8_t *vr = pb0->vram;
     if (x_zoom == 1U &&
-        ft_dp_scan_row_8b_fast(vr, pb0->vram_is_planar, lut8,
-                               row_px, pan_x, w, dst_row, pb0->has_avx2)) {
-        return;
-    }
-    if (!pb0->vram_is_planar) {
-        if (x_zoom == 1U) {
-            uint32_t start = (row_px + pan_x) & (FT_BOARD_VRAM_BYTES - 1U);
-            if (start + w <= FT_BOARD_VRAM_BYTES) {
-                const uint8_t *src = vr + start;
-                for (uint32_t x = 0U; x < w; x++) {
-                    dst_row[x] = lut8[src[x]];
-                }
-            } else {
-                for (uint32_t x = 0U; x < w; x++) {
-                    dst_row[x] = lut8[vr[(start + x) & (FT_BOARD_VRAM_BYTES - 1U)]];
-                }
-            }
-            return;
-        }
-        uint32_t sx = pan_x;
-        uint32_t zc = 0U;
-        for (uint32_t x = 0U; x < w; x++) {
-            dst_row[x] = lut8[vr[(row_px + sx) & (FT_BOARD_VRAM_BYTES - 1U)]];
-            if (++zc == x_zoom) {
-                zc = 0U;
-                sx++;
-            }
-        }
+        ft_dp_scan_row_8b_fast(vr, lut8, row_px, pan_x, w, dst_row, pb0->has_avx2)) {
         return;
     }
 
@@ -243,17 +212,13 @@ static void ft_render_row_4b(const PhotonBoard *pb_r, const PhotonBoard *pb_g,
     const uint32_t *lut_b = lut->lut_b;
     if (x_zoom == 1U && !lut->alt_rep && lut->ovl_mode <= 2U &&
         ft_dp_scan_row_4b_fast(vr, vg, vb, va,
-                               pb_r->vram_is_planar, pb_g->vram_is_planar,
-                               pb_b->vram_is_planar, pb_a->vram_is_planar,
                                lut_r, lut_g, lut_b, lut->linear_rgb,
                                lut->ovl_mode, lut->ovl_mask, lut->ovl_argb,
                                row_px, pan_x, w, dst_row, pb_r->has_avx2)) {
         return;
     }
-    bool any_planar = pb_r->vram_is_planar || pb_g->vram_is_planar ||
-                      pb_b->vram_is_planar || pb_a->vram_is_planar;
 
-    if (any_planar) {
+    {
         if (x_zoom == 1U) {
             uint32_t pos = (row_px + pan_x) & (FT_VRAM_PIXELS - 1U);
             uint32_t x   = 0U;
@@ -350,110 +315,6 @@ static void ft_render_row_4b(const PhotonBoard *pb_r, const PhotonBoard *pb_g,
         }
         return;
     }
-
-    if (lut->ovl_mode == 0U && !lut->alt_rep) {
-        if (x_zoom == 1U) {
-            uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS - 1U);
-            if (start + w <= FT_VRAM_PIXELS) {
-                const uint8_t *r_row = vr + start;
-                const uint8_t *g_row = vg + start;
-                const uint8_t *b_row = vb + start;
-                if (lut->linear_rgb) {
-                    for (uint32_t x = 0U; x < w; x++) {
-                        dst_row[x] = UINT32_C(0xFF000000) |
-                                     ((uint32_t)r_row[x] << 16) |
-                                     ((uint32_t)g_row[x] << 8) |
-                                     (uint32_t)b_row[x];
-                    }
-                } else {
-                    for (uint32_t x = 0U; x < w; x++) {
-                        dst_row[x] = lut_r[r_row[x]] | lut_g[g_row[x]] | lut_b[b_row[x]];
-                    }
-                }
-            } else {
-                for (uint32_t x = 0U; x < w; x++) {
-                    uint32_t idx = (start + x) & (FT_VRAM_PIXELS - 1U);
-                    dst_row[x] = lut_r[vr[idx]] | lut_g[vg[idx]] | lut_b[vb[idx]];
-                }
-            }
-            return;
-        }
-        uint32_t sx = pan_x;
-        uint32_t zc = 0U;
-        for (uint32_t x = 0U; x < w; x++) {
-            uint32_t idx = (row_px + sx) & (FT_VRAM_PIXELS - 1U);
-            dst_row[x] = lut_r[vr[idx]] | lut_g[vg[idx]] | lut_b[vb[idx]];
-            if (++zc == x_zoom) {
-                zc = 0U;
-                sx++;
-            }
-        }
-        return;
-    }
-
-    if (lut->ovl_mode == 1U || lut->ovl_mode == 2U) {
-        uint32_t ovl_shift = (lut->ovl_mode == 1U) ? 6U : 4U;
-        uint32_t ovl_mask  = (uint32_t)lut->ovl_mask;
-        if (x_zoom == 1U) {
-            uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS - 1U);
-            if (start + w <= FT_VRAM_PIXELS) {
-                const uint8_t *r_row = vr + start;
-                const uint8_t *g_row = vg + start;
-                const uint8_t *b_row = vb + start;
-                const uint8_t *a_row = va + start;
-                for (uint32_t x = 0U; x < w; x++) {
-                    uint32_t ov = (((uint32_t)a_row[x] >> ovl_shift) & 0x03U) & ovl_mask;
-                    dst_row[x] = (ov != 0U)
-                                     ? lut->ovl_argb[ov]
-                                     : (lut_r[r_row[x]] | lut_g[g_row[x]] | lut_b[b_row[x]]);
-                }
-                return;
-            }
-        }
-        uint32_t sx = pan_x;
-        uint32_t zc = 0U;
-        for (uint32_t x = 0U; x < w; x++) {
-            uint32_t idx = (row_px + sx) & (FT_VRAM_PIXELS - 1U);
-            uint32_t ov  = (((uint32_t)va[idx] >> ovl_shift) & 0x03U) & ovl_mask;
-            dst_row[x] = (ov != 0U)
-                             ? lut->ovl_argb[ov]
-                             : (lut_r[vr[idx]] | lut_g[vg[idx]] | lut_b[vb[idx]]);
-            if (++zc == x_zoom) {
-                zc = 0U;
-                sx++;
-            }
-        }
-        return;
-    }
-
-    /* Overlay compare (ovl_mode == 3) or alternate replacement */
-    if (x_zoom == 1U) {
-        uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS - 1U);
-        if (start + w <= FT_VRAM_PIXELS) {
-            const uint8_t *r_row = vr + start;
-            const uint8_t *g_row = vg + start;
-            const uint8_t *b_row = vb + start;
-            const uint8_t *a_row = va + start;
-            for (uint32_t x = 0U; x < w; x++) {
-                uint32_t px = (uint32_t)r_row[x] | ((uint32_t)g_row[x] << 8) |
-                              ((uint32_t)b_row[x] << 16) | ((uint32_t)a_row[x] << 24);
-                dst_row[x] = ft_shade_pixel_4b(pb_r, pb_g, pb_b, px, vdp2, vdp3);
-            }
-            return;
-        }
-    }
-    uint32_t sx = pan_x;
-    uint32_t zc = 0U;
-    for (uint32_t x = 0U; x < w; x++) {
-        uint32_t idx = (row_px + sx) & (FT_VRAM_PIXELS - 1U);
-        uint32_t px  = (uint32_t)vr[idx] | ((uint32_t)vg[idx] << 8) |
-                       ((uint32_t)vb[idx] << 16) | ((uint32_t)va[idx] << 24);
-        dst_row[x] = ft_shade_pixel_4b(pb_r, pb_g, pb_b, px, vdp2, vdp3);
-        if (++zc == x_zoom) {
-            zc = 0U;
-            sx++;
-        }
-    }
 }
 
 static void ft_render_row_1b_folded(const FrameThrowerCard *card,
@@ -464,26 +325,10 @@ static void ft_render_row_1b_folded(const FrameThrowerCard *card,
                                     uint32_t w, uint32_t *dst_row) {
     const PhotonBoard *pb0 = &card->boards[0];
     if (x_zoom == 1U && lut->ovl_mode == 0U && !lut->alt_rep) {
-        if (ft_dp_scan_row_1b_folded_fast(pb0->vram, pb0->vram_is_planar,
+        if (ft_dp_scan_row_1b_folded_fast(pb0->vram,
                                           lut->lut_r, lut->lut_g, lut->lut_b,
                                           lut->linear_rgb, row_px, pan_x, w, dst_row,
                                           pb0->has_avx2)) {
-            return;
-        }
-        if (!pb0->vram_is_planar) {
-            const uint8_t *v0 = pb0->vram;
-            uint32_t start = (row_px + pan_x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U);
-            if (start + w <= FT_VRAM_PIXELS_1B_FOLDED) {
-                const uint8_t *p = v0 + (size_t)start * 4U;
-                for (uint32_t x = 0U; x < w; x++, p += 4U) {
-                    dst_row[x] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
-                }
-                return;
-            }
-            for (uint32_t x = 0U; x < w; x++) {
-                const uint8_t *p = v0 + (size_t)((start + x) & (FT_VRAM_PIXELS_1B_FOLDED - 1U)) * 4U;
-                dst_row[x] = lut->lut_r[p[0]] | lut->lut_g[p[1]] | lut->lut_b[p[2]];
-            }
             return;
         }
         /* Native planar 1B folded scanout: 8 logical 32bpp pixels per 32B display word */

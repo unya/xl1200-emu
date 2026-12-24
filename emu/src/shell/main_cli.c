@@ -222,7 +222,8 @@ static bool parse_ft_mode_arg(const char *s, int *out_mode) {
         return true;
     }
     if (ascii_ieq(s, "hle")) {
-        *out_mode = (int)FT_MODE_HLE;
+        fprintf(stderr, "warning: --framethrower-mode hle is retired; using 56-bit ASQ LLE\n");
+        *out_mode = (int)FT_MODE_AUTO;
         return true;
     }
     if (ascii_ieq(s, "lle")) {

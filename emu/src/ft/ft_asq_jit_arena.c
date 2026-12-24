@@ -558,8 +558,6 @@ static uint32_t emit_stub_avx512_cas_write(IvoryJitBuf *b, const FtAsqJit *jit,
     uint32_t n_slow = 0U;
 
     /* Phase 1: Bail checks (MUST NOT modify eax, ecx, edx, esi!) */
-    jit_cmp_mi8(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram_is_planar), 0U);
-    slow_jumps[n_slow++] = jit_jcc_rel32_ph(b, JCC_E);
     jb_cmp_mi64_zero(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram));
     slow_jumps[n_slow++] = jit_jcc_rel32_ph(b, JCC_E);
 
@@ -978,8 +976,6 @@ static uint32_t emit_stub_avx512_cas_read_push(IvoryJitBuf *b, bool has_vbmi2) {
     uint32_t off = b->pos;
 
     /* Bail checks (MUST NOT modify eax, ecx, edx, esi!) */
-    jit_cmp_mi8(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram_is_planar), 0U);
-    uint32_t j_slow0 = jit_jcc_rel32_ph(b, JCC_E);
     jb_cmp_mi64_zero(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram));
     uint32_t j_slow1 = jit_jcc_rel32_ph(b, JCC_E);
 
@@ -1076,8 +1072,7 @@ static uint32_t emit_stub_avx512_cas_read_push(IvoryJitBuf *b, bool has_vbmi2) {
     jit_patch_rel32(b, j_no_ip, b->pos);
     jit_ret(b);
 
-    /* Cold C fallback if VRAM not planar / NULL */
-    jit_patch_rel32(b, j_slow0, b->pos);
+    /* Cold C fallback if VRAM NULL */
     jit_patch_rel32(b, j_slow1, b->pos);
     jit_sub_ri64(b, JREG_RSP, 56);
     jit_or_ri32(b, JREG_RCX, 0x20);

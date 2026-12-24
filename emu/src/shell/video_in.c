@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ft_video_in.c — Host Video Input Loader & Live Capture
+ * video_in.c — Host Video Input Loader & Live Capture
  *                 (PPM P6, YUV4MPEG2 .y4m, SDL3 Camera, TCP Streaming Y4M)
  *                 for Symbolics FrameThrower AVP DVC Framegrabbing
  */

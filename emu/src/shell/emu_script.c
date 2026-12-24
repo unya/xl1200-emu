@@ -900,15 +900,14 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                                                "0, 1, 4, :auto, :1b, or :4b");
             }
         } else if (kw_eq(sc, k, "framethrower-mode")) {
-            if (kw_eq(sc, v, "auto")) {
+            if (kw_eq(sc, v, "auto") || kw_eq(sc, v, "lle")) {
                 tmp.framethrower_mode = (int)FT_MODE_AUTO;
             } else if (kw_eq(sc, v, "hle")) {
-                tmp.framethrower_mode = (int)FT_MODE_HLE;
-            } else if (kw_eq(sc, v, "lle")) {
-                tmp.framethrower_mode = (int)FT_MODE_LLE;
+                fprintf(stderr, "warning: :framethrower-mode :hle is retired; using 56-bit ASQ LLE\n");
+                tmp.framethrower_mode = (int)FT_MODE_AUTO;
             } else {
                 return s7_wrong_type_arg_error(sc, "define-machine :framethrower-mode", 0, v,
-                                               "'auto, 'hle, or 'lle (or string)");
+                                               "'auto or 'lle (or string)");
             }
         } else if (kw_eq(sc, k, "framethrower-strict")) {
             tmp.framethrower_strict = s7_boolean(sc, v);
@@ -1349,9 +1348,7 @@ static void write_define_machine_sexpr(FILE *fp, const EmuMachineConfig *cfg) {
         cfg->framethrower_boards == VME_FRAMETHROWER_BOARDS_4) {
         fprintf(fp, "  :framethrower-boards %u\n", (unsigned)cfg->framethrower_boards);
     }
-    if (cfg->framethrower_mode == (int)FT_MODE_HLE) {
-        fputs("  :framethrower-mode :hle\n", fp);
-    } else if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
+    if (cfg->framethrower_mode == (int)FT_MODE_LLE) {
         fputs("  :framethrower-mode :lle\n", fp);
     }
     if (cfg->framethrower_strict) {

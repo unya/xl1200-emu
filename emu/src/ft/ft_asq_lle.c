@@ -2615,7 +2615,6 @@ uint32_t ft_asq_step_cycles(FrameThrowerCard *card, uint32_t max_cycles) {
         PhotonBoard *pb = &card->boards[b];
         if (ft_board_asq_is_running(pb)) {
             any_running = true;
-            ft_board_ensure_vram_planar(pb);
             ft_asq_decode_dirty_uops(pb);
         } else {
             pb->asq.run_state = FT_RUN_HALTED;
@@ -2883,7 +2882,6 @@ uint32_t ft_asq_debug_step(FrameThrowerCard *card, int32_t slot_or_neg1_all,
     }
 
     for (uint32_t b = start_slot; b < end_slot; b++) {
-        ft_board_ensure_vram_planar(&card->boards[b]);
         ft_asq_decode_dirty_uops(&card->boards[b]);
         ft_asq_wake_idle(&card->boards[b]);
     }

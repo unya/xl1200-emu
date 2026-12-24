@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 6U
+#define IVORY_CORE_ABI_VERSION 7U
 
 #if defined(_WIN32)
 #  if defined(IVORY_BUILDING_CORE_DLL)
@@ -40,7 +40,6 @@ struct FrameThrowerStatus;
 struct FrameThrowerBoardStatus;
 struct FrameThrowerBoardRegs;
 struct FrameThrowerHazardEntry;
-struct FrameThrowerSwitchEvent;
 
 typedef struct IvoryCoreApi {
     uint32_t    abi_version;
@@ -196,9 +195,6 @@ typedef struct IvoryCoreApi {
     uint32_t    (*vme_ivfb_head_count)(const MerlinBoard *board);
     size_t      (*vme_ivfb_save_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
     IvoryStatus (*vme_ivfb_load_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
-    IvoryStatus (*vme_framethrower_attach)(MerlinBoard *board, uint32_t vme_base,
-                                           uint32_t width, uint32_t height,
-                                           bool ccu_primary, uint32_t *out_slot);
     uint32_t    (*vme_framethrower_set_sync_size)(MerlinBoard *board,
                                                   uint32_t width, uint32_t height);
     size_t      (*vme_framethrower_serialize)(const MerlinBoard *board,
@@ -248,9 +244,6 @@ typedef struct IvoryCoreApi {
                                                 struct FrameThrowerHazardEntry *out_entries,
                                                 uint32_t max_entries,
                                                 uint64_t *out_total_count);
-    uint32_t    (*vme_framethrower_get_switch_log)(const MerlinBoard *board,
-                                                   struct FrameThrowerSwitchEvent *out_events,
-                                                   uint32_t max_events);
     bool        (*vme_framethrower_disasm_asq)(const MerlinBoard *board,
                                                uint32_t slot, uint32_t addr,
                                                char *out_buf, size_t out_cap,

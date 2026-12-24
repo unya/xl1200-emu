@@ -26,9 +26,6 @@ bool ft_board_dev_read_word(FrameThrowerCard *card, uint32_t slot, uint32_t dev_
 bool ft_board_dev_write_word(FrameThrowerCard *card, uint32_t slot, uint32_t dev_w, uint32_t val, bool from_asq, bool allow_doorbell);
 bool ft_card_is_interlaced(const FrameThrowerCard *card);
 bool ft_get_display_info(const void *ctx, uint32_t head_idx, VmeDisplayInfo *out);
-void ft_hle_drain_main_queue_chunky(FrameThrowerCard *card);
-bool ft_is_stock_sync(uint64_t h);
-const char *ft_lookup_stock_main(uint64_t h);
 bool ft_mode0_dp_read(const FrameThrowerCard *card, uint32_t seg_w, uint32_t *out);
 bool ft_mode0_dp_write(FrameThrowerCard *card, uint32_t seg_w, uint32_t val);
 bool ft_render_rgba(const void *ctx, uint32_t head_idx, uint32_t *rgba_out, uint32_t max_pixels);

@@ -17,11 +17,7 @@ static inline void ft_dp_read_vram_word(const PhotonBoard *pb, uint32_t mem_word
         return;
     }
     uint32_t base = (mem_word_idx & UINT32_C(0x0003FFFF)) << 5; /* 32 bytes/word */
-    if (FT_LIKELY(pb->vram_is_planar)) {
-        memcpy(out_planes, pb->vram + base, sizeof(uint32_t) * FT_DP_PER_BOARD);
-        return;
-    }
-    ft_dp_chunky_to_planar_word(pb->vram + base, out_planes, pb->has_avx2);
+    memcpy(out_planes, pb->vram + base, sizeof(uint32_t) * FT_DP_PER_BOARD);
 }
 
 static void ft_dp_build_cached_ctx(const FrameThrowerCard *card, const PhotonBoard *pb,
@@ -491,10 +487,6 @@ void ft_dp_execute_cas_write(FrameThrowerCard *card, PhotonBoard *pb,
     uint32_t       proc = ((addr >> 27) & 1U) ? 3U : 2U; /* ASQ processes 2 and 3 */
     uint32_t       a27  = addr & UINT32_C(0x07FFFFFF);
     uint32_t       word = ft_dp_addr_to_mem_word(addr);
-
-    if (FT_UNLIKELY(!pb->vram_is_planar)) {
-        ft_board_ensure_vram_planar(pb);
-    }
 
     FtDpCachedCtx *ctx = &dp->cached_ctx[proc];
     if (FT_UNLIKELY(!ctx->valid)) {

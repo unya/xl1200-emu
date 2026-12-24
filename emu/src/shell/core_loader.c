@@ -13,7 +13,7 @@
 #include "emu_os.h"
 #include "ivory_core_api.h"
 
-_Static_assert(IVORY_CORE_ABI_VERSION == 6U, "core_loader expects Ivory Core ABI v6");
+_Static_assert(IVORY_CORE_ABI_VERSION == 7U, "core_loader expects Ivory Core ABI v7");
 
 #include <errno.h>
 #include <stdarg.h>
@@ -210,7 +210,7 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
         !api->vme_ivpv_get_status || !api->vme_ivpv_save_state ||
         !api->vme_ivpv_load_state || !api->vme_ivfb_attach ||
         !api->vme_ivfb_head_count || !api->vme_ivfb_save_state ||
-        !api->vme_ivfb_load_state || !api->vme_framethrower_attach ||
+        !api->vme_ivfb_load_state ||
         !api->vme_framethrower_set_sync_size || !api->vme_framethrower_serialize ||
         !api->vme_framethrower_deserialize || !api->vme_framethrower_get_status ||
         !api->vme_framethrower_attach_config || !api->vme_framethrower_validate ||
@@ -221,7 +221,7 @@ static bool validate_core_api(const IvoryCoreApi *api, char *err_buf, size_t err
         !api->vme_framethrower_ckpt_read_page || !api->vme_framethrower_ckpt_write_page ||
         !api->vme_framethrower_ckpt_mark_all_dirty || !api->vme_framethrower_ckpt_post_restore ||
         !api->vme_framethrower_get_board_status || !api->vme_framethrower_get_board_regs ||
-        !api->vme_framethrower_get_hazards || !api->vme_framethrower_get_switch_log ||
+        !api->vme_framethrower_get_hazards ||
         !api->vme_framethrower_disasm_asq || !api->vme_framethrower_disasm_words ||
         !api->vme_framethrower_read_spad || !api->vme_framethrower_debug_step ||
         !api->vme_framethrower_step_cycles) {

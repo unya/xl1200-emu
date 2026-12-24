@@ -1369,8 +1369,6 @@ static void emit_bank1_op(IvoryJitBuf *b, const FtAsqJit *jit, const FtMicroOp *
                     ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_NE));
                     jit_cmp_mi8(b, JREG_R8, (int32_t)offsetof(FtDpCachedCtx, valid), 0U);
                     ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
-                    jit_cmp_mi8(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram_is_planar), 0U);
-                    ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
                     jit_mov_rm64(b, JREG_R9, JREG_R12, (int32_t)offsetof(PhotonBoard, vram));
                     jit_test_rr64(b, JREG_R9, JREG_R9);
                     ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
@@ -1436,8 +1434,6 @@ static void emit_bank1_op(IvoryJitBuf *b, const FtAsqJit *jit, const FtMicroOp *
                     jit_cmp_mi8(b, JREG_R8, (int32_t)offsetof(FtDpCachedCtx, bus_fill_b), 0U);
                     ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
                     jit_cmp_mi8(b, JREG_R8, (int32_t)offsetof(FtDpCachedCtx, valid), 0U);
-                    ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
-                    jit_cmp_mi8(b, JREG_R12, (int32_t)offsetof(PhotonBoard, vram_is_planar), 0U);
                     ft_fl_add(&slow_cas, jit_jcc_rel32_ph(b, JCC_E));
                     jit_mov_rm64(b, JREG_R9, JREG_R12, (int32_t)offsetof(PhotonBoard, vram));
                     jit_test_rr64(b, JREG_R9, JREG_R9);

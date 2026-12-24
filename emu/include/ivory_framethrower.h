@@ -35,7 +35,7 @@ extern "C" {
  * hardcoded #o41001000 / #o41001540 offsets when --color-primary is active). */
 #define VME_FRAMETHROWER_CCU_BASE           UINT32_C(0x00000000)
 
-/* Sentinel for vme_framethrower_attach() so 0x00000000U can be passed explicitly.
+/* Sentinel for vme_framethrower_attach_config() so 0x00000000U can be passed explicitly.
  * Optional board-count override can be encoded in low bits <2:0> of vme_base
  * (valid 512 MiB-aligned A32 bases always have bits <28:0> == 0).
  * Auto selects 4-board (:FOUR-BOARD) for secondary monitor and 1-board
@@ -273,16 +273,13 @@ extern "C" {
  * ========================================================================== */
 
 #define FT_HAZARD_RING_CAP 64U
-#define FT_SWITCH_LOG_CAP  16U
 
 typedef enum FrameThrowerMode {
-    FT_MODE_AUTO = 0, /* Default: 56-bit ASQ LLE (HLE partially retired to explicit FT_MODE_HLE) */
-    FT_MODE_HLE  = 1, /* Legacy 41-opcode HLE unconditionally (explicit rollback escape hatch) */
-    FT_MODE_LLE  = 2  /* Pure 56-bit ASQ LLE unconditionally */
+    FT_MODE_AUTO = 0, /* Always 56-bit ASQ LLE (legacy HLE retired) */
+    FT_MODE_LLE  = 2  /* Explicit 56-bit ASQ LLE alias */
 } FrameThrowerMode;
 
 typedef enum FrameThrowerExecMode {
-    FT_EXEC_HLE = 0,
     FT_EXEC_LLE = 1
 } FrameThrowerExecMode;
 
@@ -320,7 +317,7 @@ typedef struct FrameThrowerConfig {
     uint32_t         width;          /* Initial display sync width (0 -> 1280) */
     uint32_t         height;         /* Initial display sync height (0 -> 1024) */
     bool             ccu_primary;    /* Primary XL1200 CCU console (--color-primary) */
-    FrameThrowerMode mode;           /* FT_MODE_AUTO / FT_MODE_HLE / FT_MODE_LLE */
+    FrameThrowerMode mode;           /* Always 56-bit ASQ LLE (FT_MODE_AUTO / FT_MODE_LLE) */
     bool             strict_hazards; /* --framethrower-strict hardware hazard auditing */
     bool             fpu_enabled;    /* Phase 2: --framethrower-fpu (TI TMS34082) */
     uint8_t          avp_mask;       /* Bitmask of FT_AVP_MASK_{NTSC,601,UNIVERSAL} */
@@ -373,17 +370,6 @@ typedef struct FrameThrowerHazardEntry {
     FrameThrowerHazardKind kind;
     uint32_t               detail; /* Opcode, FIFO depth, or cycle delta */
 } FrameThrowerHazardEntry;
-
-typedef struct FrameThrowerSwitchEvent {
-    uint64_t             seq;
-    FrameThrowerExecMode prev_mode;
-    FrameThrowerExecMode new_mode;
-    uint32_t             trigger_board; /* Slot 0..3 or 0xFFFFFFFFU for global */
-    uint32_t             reason;        /* 0=init, 1=reset_latch, 2=custom_ucode, 3=snap, 4=forced */
-    uint64_t             main_hash;
-    uint64_t             sync_hash;
-    char                 profile[32];
-} FrameThrowerSwitchEvent;
 
 typedef struct FrameThrowerBoardStatus {
     bool                 present;
@@ -524,7 +510,6 @@ typedef struct FrameThrowerStatus {
     uint64_t             hle_unimpl_count;
     uint32_t             hle_last_unimpl_op;
     uint32_t             hle_last_unimpl_fp;
-    uint32_t             switch_count;
     uint64_t             main_hash;
     uint64_t             sync_hash;
     char                 matched_profile[32];
@@ -552,14 +537,6 @@ typedef struct FrameThrowerStatus {
 IvoryStatus         vme_framethrower_attach_config(MerlinBoard *board, uint32_t vme_base,
                                                    const FrameThrowerConfig *cfg,
                                                    uint32_t *out_slot);
-
-/*
- * Legacy convenience wrapper for attaching FrameThrower with default AUTO mode.
- * Preserves support for VME_FRAMETHROWER_BASE_DEFAULT_{1B,4B} and low-bit board hints.
- */
-IvoryStatus         vme_framethrower_attach(MerlinBoard *board, uint32_t vme_base,
-                                            uint32_t width, uint32_t height,
-                                            bool ccu_primary, uint32_t *out_slot);
 
 /* Hot-reload rebind ops table for VME_CARD_FRAMETHROWER */
 const VmeDeviceOps *vme_framethrower_get_ops(void);
@@ -639,9 +616,6 @@ uint32_t            vme_framethrower_get_hazards(const MerlinBoard *board,
                                                  FrameThrowerHazardEntry *out_entries,
                                                  uint32_t max_entries,
                                                  uint64_t *out_total_count);
-uint32_t            vme_framethrower_get_switch_log(const MerlinBoard *board,
-                                                    FrameThrowerSwitchEvent *out_events,
-                                                    uint32_t max_events);
 bool                vme_framethrower_disasm_asq(const MerlinBoard *board,
                                                 uint32_t slot, uint32_t addr,
                                                 char *out_buf, size_t out_cap,
