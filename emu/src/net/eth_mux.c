@@ -9,7 +9,7 @@
  * so neither protocol starves.
  */
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdlib.h>
 #include <string.h>

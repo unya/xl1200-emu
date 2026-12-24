@@ -5,36 +5,13 @@
  */
 
 #include "cpu_jit_x64_stubs_internal.h"
+#include "jit_x64_common.h"
 
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
 
 /* ========================================================================== *
- * 1. W^X PROBE & ARENA LIFECYCLE                                             *
+ * 1. ARENA LIFECYCLE (uses shared jit_x64_arena.c W^X + THP helpers)         *
  * ========================================================================== */
-
-bool ivory_jit_probe_wx(void) {
-    void *p = emu_os_jit_reserve(IVORY_JIT_PAGE_ALIGN);
-    if (!p) {
-        return false;
-    }
-    if (!emu_os_jit_commit_rw(p, IVORY_JIT_PAGE_ALIGN)) {
-        emu_os_jit_release(p, IVORY_JIT_PAGE_ALIGN);
-        return false;
-    }
-    /* Minimal test function: mov eax, 0x5A; ret */
-    static const uint8_t k_probe_code[6] = { 0xB8U, 0x5AU, 0x00U, 0x00U, 0x00U, 0xC3U };
-    memcpy(p, k_probe_code, sizeof(k_probe_code));
-    if (!emu_os_jit_protect_rx(p, IVORY_JIT_PAGE_ALIGN)) {
-        emu_os_jit_release(p, IVORY_JIT_PAGE_ALIGN);
-        return false;
-    }
-    typedef uint32_t (*ProbeFn)(void);
-    ProbeFn fn = NULL;
-    memcpy(&fn, &p, sizeof(fn));
-    uint32_t res = fn();
-    emu_os_jit_release(p, IVORY_JIT_PAGE_ALIGN);
-    return res == 0x5AU;
-}
 
 void ivory_jit_bump_l0_gen(IvoryJitState *jit) {
     if (!jit) {
@@ -53,22 +30,14 @@ void ivory_jit_bump_l0_gen(IvoryJitState *jit) {
 }
 
 IvoryJitState *ivory_jit_create(void) {
-#if defined(__linux__)
-    size_t raw_sz = (size_t)IVORY_JIT_ARENA_SIZE + (size_t)IVORY_JIT_CHUNK_ALIGN;
-#else
-    size_t raw_sz = (size_t)IVORY_JIT_ARENA_SIZE;
-#endif
-    uint8_t *raw = (uint8_t *)emu_os_jit_reserve(raw_sz);
-    if (!raw) {
+    uint8_t *raw = NULL;
+    size_t raw_sz = 0U;
+    uint8_t *arena = ivory_jit_alloc_arena((size_t)IVORY_JIT_ARENA_SIZE,
+                                           (size_t)IVORY_JIT_CHUNK_ALIGN,
+                                           &raw, &raw_sz);
+    if (!arena) {
         return NULL;
     }
-#if defined(__linux__)
-    uintptr_t mask = (uintptr_t)(IVORY_JIT_CHUNK_ALIGN - 1U);
-    uint8_t *arena = (uint8_t *)(((uintptr_t)raw + mask) & ~mask);
-#else
-    uint8_t *arena = raw;
-#endif
-    emu_os_jit_advise_hugepage(arena, IVORY_JIT_ARENA_SIZE);
     IvoryJitState *jit = (IvoryJitState *)emu_aligned_alloc(64U, sizeof(IvoryJitState));
     if (!jit) {
         emu_os_jit_release(raw, raw_sz);

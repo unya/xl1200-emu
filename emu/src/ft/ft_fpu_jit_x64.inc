@@ -46,7 +46,7 @@
  * 1. Constants, Structures & Compile-Time Offset Guards                      *
  * ========================================================================== */
 
-#include <cpuid.h>
+#include "jit_x64_common.h"
 #include <emmintrin.h>
 
 #define FPU_JIT_SLAB_BYTES      (UINT32_C(256) * 1024U)
@@ -644,34 +644,11 @@ static FpuJitMode fpu_jit_detect_mode(void) {
         }
     }
 
-    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    if (__get_cpuid_max(0U, NULL) < 7U) {
-        return FPU_JIT_MODE_SSE2;
-    }
-    if (!__get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
-        return FPU_JIT_MODE_SSE2;
-    }
-    /* Leaf 1 ECX: XSAVE(26) | OSXSAVE(27) | AVX(28) */
-    const uint32_t req_l1_ecx = (UINT32_C(1) << 26) | (UINT32_C(1) << 27) | (UINT32_C(1) << 28);
-    if ((ecx & req_l1_ecx) != req_l1_ecx) {
-        return FPU_JIT_MODE_SSE2;
-    }
-
-    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
-    (void)xcr0_hi;
-    /* XCR0: XMM(1)|YMM(2)|opmask(5)|ZMM_Hi256(6)|Hi16_ZMM(7) == 0xE6 */
-    if ((xcr0_lo & UINT32_C(0xE6)) != UINT32_C(0xE6)) {
-        return FPU_JIT_MODE_SSE2;
-    }
-
-    __cpuid_count(7U, 0U, eax, ebx, ecx, edx);
-    /* Leaf 7.0 EBX: AVX512F(16) | AVX512DQ(17) | AVX512VL(31) */
-    const uint32_t req_l7_ebx = (UINT32_C(1) << 16) | (UINT32_C(1) << 17) | (UINT32_C(1) << 31);
-    if ((ebx & req_l7_ebx) != req_l7_ebx) {
-        return FPU_JIT_MODE_SSE2;
-    }
-    return FPU_JIT_MODE_AVX512VL;
+    bool has_vl = false;
+    bool has_vbmi2 = false;
+    ivory_host_probe_avx512(&has_vl, &has_vbmi2);
+    (void)has_vbmi2;
+    return has_vl ? FPU_JIT_MODE_AVX512VL : FPU_JIT_MODE_SSE2;
 }
 
 /* ========================================================================== *

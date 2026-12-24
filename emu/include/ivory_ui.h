@@ -16,7 +16,7 @@
 #ifndef IVORY_UI_H
 #define IVORY_UI_H
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -25,7 +25,7 @@
 #  include <unistd.h>
 #endif
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdio.h>
 #include <stdlib.h>

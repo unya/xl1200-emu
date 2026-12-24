@@ -498,7 +498,7 @@ static inline bool merlin_esdi_twiddle_ids(const MerlinBoard *board) {
  * Primary I/O Board 0 ID ROM                                                 *
  * -------------------------------------------------------------------------- */
 
-static void merlin_recompute_io0_id_checksum(uint8_t rom[32]) {
+void merlin_recompute_id_checksum(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE]) {
     uint32_t sum = 0U;
     for (uint32_t idx = 0U; idx < 28U; idx++) {
         uint32_t b = rom[idx];
@@ -509,8 +509,8 @@ static void merlin_recompute_io0_id_checksum(uint8_t rom[32]) {
     rom[28] = (uint8_t)sum; /* #o34 rotated-byte checksum */
 }
 
-static void merlin_init_io0_id_rom(uint8_t rom[32]) {
-    memset(rom, 0, 32U);
+void merlin_build_id_rom(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE], uint8_t slot) {
+    memset(rom, 0, MERLIN_IO0_ID_ROM_SIZE);
     rom[0]  = 0xAAU; /* :checkwords-1 #o252 */
     rom[1]  = 0x55U; /* :checkwords-1 #o125 */
     rom[2]  = 0x01U; /* :id-type */
@@ -518,10 +518,11 @@ static void merlin_init_io0_id_rom(uint8_t rom[32]) {
     rom[4]  = 0x98U;
     rom[5]  = 0x02U;
     rom[6]  = 0x00U;
-    rom[7]  = 0xB0U; /* serial number 1200 (0x000004B0) LE */
-    rom[8]  = 0x04U;
-    rom[9]  = 0x00U;
-    rom[10] = 0x00U;
+    uint32_t serial = 1200U + (uint32_t)slot;
+    rom[7]  = (uint8_t)(serial & 0xFFU);
+    rom[8]  = (uint8_t)((serial >> 8) & 0xFFU);
+    rom[9]  = (uint8_t)((serial >> 16) & 0xFFU);
+    rom[10] = (uint8_t)((serial >> 24) & 0xFFU);
     rom[11] = 0x01U; /* manufactured rev */
     rom[12] = 0x01U; /* functional rev */
     rom[13] = 0x00U; /* minor rev */
@@ -532,10 +533,10 @@ static void merlin_init_io0_id_rom(uint8_t rom[32]) {
     rom[18] = 0x05U;
     rom[19] = 0x00U;
     rom[20] = 0x00U;
-    rom[21] = 0x01U;
+    rom[21] = (uint8_t)(1U + slot); /* 01 for slot 0, 02 for slot 1, 03 for slot 2 */
     rom[22] = 0x00U; /* :monitor-type Philips */
 
-    merlin_recompute_io0_id_checksum(rom);
+    merlin_recompute_id_checksum(rom);
     rom[29] = 28U;   /* #o35 :n-checksummed-locs (0x1C) */
     rom[30] = 0x00U; /* #o36 :checkwords-2 #o000 */
     rom[31] = 0xFFU; /* #o37 :checkwords-2 #o377 */
@@ -564,7 +565,7 @@ void merlin_init(MerlinBoard *board, bool headless) {
     board->main_mfg_days                       = 3650U;
     board->main_id_flags                       = 0U;
 
-    merlin_init_io0_id_rom(board->io0_id_rom);
+    merlin_build_id_rom(board->io0_id_rom, 0U);
     nvram_mk48t02_init(&board->nvram, &board->io0_id_rom[16]);
     scsi_wd33c93_init(&board->scsi);
     console_hw_init(&board->console, headless);
@@ -663,7 +664,7 @@ void merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]) {
 
     memcpy(&board->nvram.ram[MERLIN_NVRAM_MAC_OFFSET], mac, 6U);
     memcpy(&board->io0_id_rom[16], mac, 6U);
-    merlin_recompute_io0_id_checksum(board->io0_id_rom);
+    merlin_recompute_id_checksum(board->io0_id_rom);
     eth_82586_set_mac(&board->eth, mac);
     memcpy(board->eth.ia_addr, mac, 6U);
 }
@@ -714,7 +715,7 @@ void merlin_set_identity(MerlinBoard *board, const MerlinIdentityConfig *cfg) {
     if (has_mac) {
         merlin_set_mac(board, cfg->mac_addr);
     } else {
-        merlin_recompute_io0_id_checksum(rom);
+        merlin_recompute_id_checksum(rom);
     }
 
     rom[29] = 28U;   /* #o35 :n-checksummed-locs (0x1C) */

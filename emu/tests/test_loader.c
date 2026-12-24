@@ -5,7 +5,7 @@
  */
 
 #include "emu_os.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "test_rom_fixture.h"
 
 #include <assert.h>

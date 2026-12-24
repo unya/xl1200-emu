@@ -16,6 +16,7 @@
 
 #include "emu_os.h"
 #include "emu_io.h"
+#include "emu_ipc.h"
 #include "ivory_pv_host.h"
 
 #include <ctype.h>

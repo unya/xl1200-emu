@@ -737,6 +737,20 @@ void vme_bus_refresh_irqs(MerlinBoard *board) {
     board->vme->irq_hp = ((bits & UINT32_C(0x08)) != 0U);
 }
 
+void vme_bus_notify_irq_change(MerlinBoard *board) {
+    if (board == NULL || board->vme == NULL) {
+        return;
+    }
+    vme_bus_refresh_irqs(board);
+    uint32_t vme_bits = vme_bus_pending_merlin_irqs(board->vme);
+    if ((board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
+        vme_bits |= UINT32_C(0x08);
+    }
+    board->irq_active_cached =
+        (board->irq_active_cached & ~UINT32_C(0x0C)) |
+        (vme_bits & board->irq_ctrl.raw & UINT32_C(0x0C));
+}
+
 static bool vme_try_ack_level(VmeBus *bus, uint8_t level, uint8_t *out_vec) {
     uint8_t bit = (uint8_t)(1U << (level - 1U));
     for (uint32_t i = 0U; i < VME_MAX_DEVICES; i++) {

@@ -17,7 +17,7 @@
 
 #include "emu_os.h"
 #include "ivory_audio.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "ivory_keymap.h"
 #include "ivory_ui.h"
 

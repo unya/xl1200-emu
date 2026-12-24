@@ -16,7 +16,7 @@
 #ifndef IVORY_SCRIPT_H
 #define IVORY_SCRIPT_H
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "ivory_keymap.h"
 #include "ivory_ui_kbd.h"
 

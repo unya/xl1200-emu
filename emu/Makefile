@@ -154,6 +154,7 @@ HEADERS := \
 	include/ivory_audio.h \
 	include/ivory_asm_offsets.h \
 	include/ivory_jit_x64.h \
+	include/jit_x64_common.h \
 	include/ivory_core_api.h \
 	include/ivory_snapshot.h \
 	include/ivory_keymap.h \
@@ -178,8 +179,7 @@ CPU_CORE_SRCS := \
 	$(SRC_DIR)/cpu/mem.c \
 	$(SRC_DIR)/cpu/cpu.c \
 	$(SRC_DIR)/cpu/cpu_decode.c \
-	$(SRC_DIR)/cpu/cpu_v3_avx2.c \
-	$(SRC_DIR)/cpu/cpu_arm64_neon.c \
+	$(SRC_DIR)/cpu/jit_x64_arena.c \
 	$(SRC_DIR)/cpu/cpu_jit_x64_arena.c \
 	$(SRC_DIR)/cpu/cpu_jit_x64_stubs.c \
 	$(SRC_DIR)/cpu/cpu_jit_x64.c \
@@ -194,6 +194,7 @@ CPU_CORE_SRCS := \
 
 MERLIN_CORE_SRCS := \
 	$(SRC_DIR)/merlin/merlin.c \
+	$(SRC_DIR)/merlin/block_overlay.c \
 	$(SRC_DIR)/merlin/esdi_dp8466.c \
 	$(SRC_DIR)/merlin/merlin_io_board.c \
 	$(SRC_DIR)/merlin/nvram_mk48t02.c \
@@ -279,7 +280,7 @@ SHELL_SRCS := \
 	$(SRC_DIR)/net/eth_mux.c \
 	$(SRC_DIR)/net/eth_pcap.c \
 	$(SRC_DIR)/net/eth_tap_win.c \
-	$(SRC_DIR)/ft/ft_video_in.c
+	$(SRC_DIR)/shell/video_in.c
 
 FT_CORE_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(CORE_OBJ_DIR)/ft/ft_asq_arm64.o,)
 FT_TEST_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(TEST_OBJ_DIR)/ft/ft_asq_arm64.o,)
@@ -287,8 +288,8 @@ FT_TEST_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(TEST_OBJ_DIR)/ft/ft_asq_arm64.o,
 FT_CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(FT_CORE_SRCS)) $(FT_CORE_ASM_OBJS)
 FT_TEST_OBJS := $(patsubst $(SRC_DIR)/%.c,$(TEST_OBJ_DIR)/%.o,$(FT_CORE_SRCS)) $(FT_TEST_ASM_OBJS)
 
-CORE_ASM_OBJS := $(if $(ASM_ENABLED),$(CORE_OBJ_DIR)/cpu/cpu_zen4_loop.o,) $(if $(ARM64_ASM_ENABLED),$(CORE_OBJ_DIR)/cpu/cpu_arm64_loop.o,)
-TEST_ASM_OBJS := $(if $(ASM_ENABLED),$(TEST_OBJ_DIR)/cpu/cpu_zen4_loop.o,) $(if $(ARM64_ASM_ENABLED),$(TEST_OBJ_DIR)/cpu/cpu_arm64_loop.o,)
+CORE_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(CORE_OBJ_DIR)/cpu/cpu_arm64_loop.o,)
+TEST_ASM_OBJS := $(if $(ARM64_ASM_ENABLED),$(TEST_OBJ_DIR)/cpu/cpu_arm64_loop.o,)
 
 CORE_OBJS := $(patsubst $(SRC_DIR)/%.c,$(CORE_OBJ_DIR)/%.o,$(CORE_SRCS)) $(CORE_ASM_OBJS) $(FT_CORE_ASM_OBJS)
 TEST_CORE_SRCS := $(CPU_CORE_SRCS) $(MERLIN_CORE_SRCS) $(VME_CORE_SRCS) $(FT_CORE_SRCS)
@@ -396,14 +397,6 @@ $(CONVERT_TARGET): $(SRC_DIR)/shell/fep_convert.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CONVERT_CFLAGS) -o $@ $(SRC_DIR)/shell/fep_convert.c
 
 # Per-TU AVX2/v3 compilation under ISA_MODE=runtime (never leaks ISA flags into baseline CORE_OBJS)
-$(CORE_OBJ_DIR)/cpu/cpu_v3_avx2.o: $(SRC_DIR)/cpu/cpu_v3_avx2.c | $(CORE_OBJ_DIR)
-	@mkdir -p $(@D)
-	$(CC) $(CORE_CFLAGS) $(DEP_FLAGS) $(V3_TU_FLAGS) $(if $(V3_TU_FLAGS),-fno-lto,) -c -o $@ $<
-
-$(TEST_OBJ_DIR)/cpu/cpu_v3_avx2.o: $(SRC_DIR)/cpu/cpu_v3_avx2.c | $(TEST_OBJ_DIR)
-	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(DEP_FLAGS) $(V3_TU_FLAGS) -c -o $@ $<
-
 $(CORE_OBJ_DIR)/ft/ft_dp_simd.o: $(SRC_DIR)/ft/ft_dp_simd.c | $(CORE_OBJ_DIR)
 	@mkdir -p $(@D)
 	$(CC) $(CORE_CFLAGS) $(DEP_FLAGS) $(V3_TU_FLAGS) $(if $(V3_TU_FLAGS),-fno-lto,) -c -o $@ $<
@@ -411,14 +404,6 @@ $(CORE_OBJ_DIR)/ft/ft_dp_simd.o: $(SRC_DIR)/ft/ft_dp_simd.c | $(CORE_OBJ_DIR)
 $(TEST_OBJ_DIR)/ft/ft_dp_simd.o: $(SRC_DIR)/ft/ft_dp_simd.c | $(TEST_OBJ_DIR)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(DEP_FLAGS) $(V3_TU_FLAGS) -c -o $@ $<
-
-$(CORE_OBJ_DIR)/cpu/cpu_zen4_loop.o: $(SRC_DIR)/cpu/cpu_zen4_loop.S $(wildcard $(SRC_DIR)/cpu/asm_x64/*.inc) include/ivory_asm_offsets.h $(SRC_DIR)/cpu/asm_abi.h | $(CORE_OBJ_DIR)
-	@mkdir -p $(@D)
-	$(CC) -Iinclude -I$(SRC_DIR)/cpu -I$(SRC_DIR)/ft $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
-
-$(TEST_OBJ_DIR)/cpu/cpu_zen4_loop.o: $(SRC_DIR)/cpu/cpu_zen4_loop.S $(wildcard $(SRC_DIR)/cpu/asm_x64/*.inc) include/ivory_asm_offsets.h $(SRC_DIR)/cpu/asm_abi.h | $(TEST_OBJ_DIR)
-	@mkdir -p $(@D)
-	$(CC) -Iinclude -I$(SRC_DIR)/cpu -I$(SRC_DIR)/ft $(PIC_FLAGS) $(PORTABLE_CFLAGS) -g -c -o $@ $<
 
 $(CORE_OBJ_DIR)/cpu/cpu_arm64_loop.o: $(SRC_DIR)/cpu/cpu_arm64_loop.S include/ivory_asm_offsets.h $(SRC_DIR)/cpu/asm_abi_arm64.h | $(CORE_OBJ_DIR)
 	@mkdir -p $(@D)
@@ -466,7 +451,7 @@ TEST_SHELL_LIB := $(BUILD_DIR)/libivory_shell_test.a
 TEST_SHELL_ARCHIVE_OBJS := \
 	$(DEBUG_CTL_OBJS) \
 	$(EMU_SCRIPT_OBJS) \
-	$(OBJ_DIR)/ft/ft_video_in.o \
+	$(OBJ_DIR)/shell/video_in.o \
 	$(OBJ_DIR)/shell/bug_report.o \
 	$(OBJ_DIR)/shell/pv_rpc_host.o \
 	$(OBJ_DIR)/cpu/ivory_disasm.o \
@@ -564,8 +549,8 @@ $(BUILD_DIR)/test_disasm$(EXE_EXT): $(TEST_DIR)/test_disasm.c $(TEST_SHELL_LIB) 
 $(BUILD_DIR)/test_diff_lockstep$(EXE_EXT): $(TEST_DIR)/test_diff_lockstep.c $(TEST_SHELL_LIB) $(CORE_SO) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_diff_lockstep.c $(TEST_SHELL_LIB) $(DL_LIBS) $(LDFLAGS)
 
-$(BUILD_DIR)/test_video_in$(EXE_EXT): $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/ft/ft_video_in.o $(OBJ_DIR)/shell/emu_ipc.o | $(BUILD_DIR)
-	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/ft/ft_video_in.o $(OBJ_DIR)/shell/emu_ipc.o $(LDFLAGS)
+$(BUILD_DIR)/test_video_in$(EXE_EXT): $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/shell/video_in.o $(OBJ_DIR)/shell/emu_ipc.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -o $@ $(TEST_DIR)/test_video_in.c $(OBJ_DIR)/shell/video_in.o $(OBJ_DIR)/shell/emu_ipc.o $(LDFLAGS)
 
 $(BUILD_DIR) $(OBJ_DIR) $(CORE_OBJ_DIR) $(TEST_OBJ_DIR) $(VENDOR_OBJ_DIR):
 	mkdir -p $@

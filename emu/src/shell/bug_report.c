@@ -710,10 +710,7 @@ static const char *pc_phase_label(IvoryWord pc) {
 static const char *accel_tier_label(uint8_t tier) {
     switch (tier) {
     case IVORY_ACCEL_JIT_X64:      return "JIT-X64 (Basic-Block)";
-    case IVORY_ACCEL_AVX2_ASM:     return "AVX2-ASM (x86-64-v3)";
-    case IVORY_ACCEL_AVX2_C:       return "AVX2-C (x86-64-v3)";
-    case IVORY_ACCEL_ARM64_ASM:    return "ARM64-ASM (ARMv8.0-A NEON)";
-    case IVORY_ACCEL_ARM64_NEON_C: return "NEON-C (ARMv8.0-A)";
+    case IVORY_ACCEL_ARM64_ASM:    return "ARM64-ASM (ARMv8.0-A)";
     default:                       return "Portable64";
     }
 }

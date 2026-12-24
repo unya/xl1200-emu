@@ -5,6 +5,7 @@
  */
 
 #include "ft_asq_jit_internal.h"
+#include "jit_x64_common.h"
 
 #if defined(__x86_64__) && !defined(IVORY_FORCE_PORTABLE)
 
@@ -12,46 +13,12 @@
  * 3. W^X + CPUID/XGETBV Probes, Arena Management & Shared RX Stubs           *
  * ========================================================================== */
 
-static void ft_asq_jit_probe_host_avx512(bool *out_avx512vl, bool *out_avx512vbmi2) {
-    *out_avx512vl    = false;
-    *out_avx512vbmi2 = false;
-
-    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    if (__get_cpuid_max(0U, NULL) < 7U) {
-        return;
-    }
-    if (!__get_cpuid(1U, &eax, &ebx, &ecx, &edx)) {
-        return;
-    }
-    /* Leaf 1 ECX: XSAVE(26) | OSXSAVE(27) | AVX(28) */
-    const uint32_t req_l1_ecx = (UINT32_C(1) << 26) | (UINT32_C(1) << 27) | (UINT32_C(1) << 28);
-    if ((ecx & req_l1_ecx) != req_l1_ecx) {
-        return;
-    }
-    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
-    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
-    (void)xcr0_hi;
-    /* XCR0: XMM(1) | YMM(2) | OPMASK(5) | ZMM_Hi256(6) | Hi16_ZMM(7) == 0xE6 */
-    if ((xcr0_lo & UINT32_C(0xE6)) != UINT32_C(0xE6)) {
-        return;
-    }
-    __cpuid_count(7U, 0U, eax, ebx, ecx, edx);
-    /* Leaf 7.0 EBX: AVX512F(16) | AVX512DQ(17) | AVX512BW(30) | AVX512VL(31) */
-    const uint32_t req_l7_ebx = (UINT32_C(1) << 16) | (UINT32_C(1) << 17) |
-                                (UINT32_C(1) << 30) | (UINT32_C(1) << 31);
-    if ((ebx & req_l7_ebx) != req_l7_ebx) {
-        return;
-    }
-    *out_avx512vl    = true;
-    *out_avx512vbmi2 = (ecx & (UINT32_C(1) << 6)) != 0U;
-}
-
 static void ft_asq_jit_probe_caps(bool *out_jit_allowed,
                                   bool *out_host_avx512vl, bool *out_host_avx512vbmi2,
                                   bool *out_use_avx512vl, bool *out_use_avx512vbmi2) {
     bool host_vl    = false;
     bool host_vbmi2 = false;
-    ft_asq_jit_probe_host_avx512(&host_vl, &host_vbmi2);
+    ivory_host_probe_avx512(&host_vl, &host_vbmi2);
     *out_host_avx512vl    = host_vl;
     *out_host_avx512vbmi2 = host_vbmi2;
 
@@ -1136,26 +1103,7 @@ static uint32_t emit_stub_avx512_cas_read_push(IvoryJitBuf *b, bool has_vbmi2) {
 }
 
 static bool ft_asq_jit_probe_wx(void) {
-    void *p = emu_os_jit_reserve(4096U);
-    if (p == NULL) {
-        return false;
-    }
-    if (!emu_os_jit_commit_rw(p, 4096U)) {
-        emu_os_jit_release(p, 4096U);
-        return false;
-    }
-    static const uint8_t k_probe[6] = { 0xB8U, 0x5AU, 0x00U, 0x00U, 0x00U, 0xC3U };
-    memcpy(p, k_probe, sizeof(k_probe));
-    if (!emu_os_jit_protect_rx(p, 4096U)) {
-        emu_os_jit_release(p, 4096U);
-        return false;
-    }
-    typedef uint32_t (*ProbeFn)(void);
-    ProbeFn fn = NULL;
-    memcpy(&fn, &p, sizeof(fn));
-    uint32_t res = fn();
-    emu_os_jit_release(p, 4096U);
-    return res == 0x5AU;
+    return ivory_jit_probe_wx();
 }
 
 static bool ft_asq_jit_emit_stubs(FtAsqJit *jit) {

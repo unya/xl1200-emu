@@ -11,6 +11,7 @@
 #include "emu_os.h"
 #include "emu_io.h"
 #include "ivory_core_api.h"
+#include "ivory_shell.h"
 #include "ivory_framethrower.h"
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
@@ -1940,8 +1941,8 @@ static void test_zen4_asm_10m_lockstep_and_reload(const char *so_path) {
     emu_aligned_free(mem_a);
     emu_aligned_free(board_a);
 
-    /* Run B: x86-64-v3 AVX2 + ASM hot loop for 5M -> live hot-reload -> 5M (10M total) */
-    set_snap_env_var("IVORY_ACCEL", "avx2");
+    /* Run B: Optimized tier (JIT_X64 / ARM64_ASM) for 5M -> live hot-reload -> 5M (10M total) */
+    set_snap_env_var("IVORY_ACCEL", "jit");
     IvoryCoreLoader loader_b;
     memset(&loader_b, 0, sizeof(loader_b));
     assert(ivory_core_loader_open(&loader_b, so_path, err, sizeof(err)) == IVORY_OK);
@@ -1994,7 +1995,7 @@ static void test_zen4_asm_10m_lockstep_and_reload(const char *so_path) {
     ifep_free(&rom_img);
     set_snap_env_var("IVORY_ACCEL", had_env ? saved_env : NULL);
 
-    printf("PASS: test_zen4_asm_10m_lockstep_and_reload (tier=%u, 10M steps + mid-run reload exact)\n",
+    printf("PASS: test_opt_10m_lockstep_and_reload (tier=%u, 10M steps + mid-run reload exact)\n",
            (unsigned)run_b_tier);
 }
 

@@ -11,7 +11,7 @@
  * libivory_core (eth_82586.c) stays 100% portable ISO C11 across Linux & Win32.
  */
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdio.h>
 #include <stdlib.h>

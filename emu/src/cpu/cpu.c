@@ -1792,7 +1792,10 @@ static inline uint64_t cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinB
     return flushed_us + h;
 }
 
-static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_steps) {
+static IVORY_NOINLINE IvoryStatus cpu_run_threaded_ex(IvoryCpu *cpu, uint64_t max_steps,
+                                                      uint64_t *flushed_us_io,
+                                                      uint64_t *horizon_target_us_io,
+                                                      bool flush_on_budget_exit) {
     static const void * const k_disp[HANDLER_TABLE_SIZE] = {
         /* Hot inlined stack, branch & no-op handlers */
         [OP_NO_OP]                                         = &&L_op_noop,
@@ -2058,21 +2061,6 @@ static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_s
         [HANDLER_MOVEM_FP]                                 = &&L_op_movem,
         [HANDLER_MOVEM_LP]                                 = &&L_op_movem,
         [HANDLER_MOVEM_SP_IDX]                             = &&L_op_movem,
-
-        /* Stage 2 (Option B) superinstructions -> base op1 handler in C threaded loop */
-        [HANDLER_SUPER_PUSH_FP_PUSH_FP]                    = &&L_op_push,
-        [HANDLER_SUPER_PUSH_FP_LDB]                        = &&L_op_push,
-        [HANDLER_SUPER_PUSH_FP_PTR_PLUS]                   = &&L_op_push,
-        [HANDLER_SUPER_PUSH_FP_TYPE_MEMBER]                = &&L_op_push,
-        [HANDLER_SUPER_PUSH_FP_BR_FALSE]                   = &&L_op_push,
-        [HANDLER_SUPER_PUSH_FP_SET_TAG]                    = &&L_op_push,
-        [HANDLER_SUPER_TYPE_MEMBER_BR_FALSE]               = &&L_exec_stack,
-        [HANDLER_SUPER_EQ_BR_FALSE]                        = &&L_exec_stack,
-        [HANDLER_SUPER_LESSP_BR_FALSE]                     = &&L_exec_stack,
-        [HANDLER_SUPER_LESSP_BR_TRUE]                      = &&L_exec_stack,
-        [HANDLER_SUPER_EQ_NP_BR_TRUE_XPOP]                 = &&L_exec_stack,
-        [HANDLER_SUPER_ZEROP_BR_FALSE]                     = &&L_exec_stack,
-        [HANDLER_SUPER_BLOCK1_WRITE_PAIR]                  = &&L_exec_sys_sync,
     };
 
     IvoryMem *mem = cpu->mem;
@@ -2083,8 +2071,10 @@ static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_s
     IvoryIcL0Entry *ic_l0 = dcache->ic_l0;
 
     uint64_t steps = 0U;
-    uint64_t flushed_us = cpu->cycle_count >> 2;
-    uint64_t horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    uint64_t flushed_us = flushed_us_io ? *flushed_us_io : (cpu->cycle_count >> 2);
+    uint64_t horizon_target_us = horizon_target_us_io
+                                     ? *horizon_target_us_io
+                                     : cpu_compute_horizon_us(cpu, board, flushed_us);
 
     IvoryDecodedPage *dp = NULL;
     const IvoryDecodedSlot *slots = NULL;
@@ -2107,6 +2097,12 @@ static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_s
                     cpu->microsecond_clock += (uint32_t)delta_us_;               \
                 }                                                                \
             }                                                                    \
+        }                                                                        \
+        if (flushed_us_io != NULL) {                                             \
+            *flushed_us_io = flushed_us;                                         \
+        }                                                                        \
+        if (horizon_target_us_io != NULL) {                                      \
+            *horizon_target_us_io = horizon_target_us;                           \
         }                                                                        \
     } while (0)
 
@@ -2187,7 +2183,16 @@ L_outer_reload:
         return (cpu->last_status == IVORY_ERR_DOUBLE_FAULT) ? IVORY_ERR_DOUBLE_FAULT : IVORY_HALTED;
     }
     if (IVORY_UNLIKELY(max_steps > 0U && steps >= max_steps)) {
-        FLUSH_TIMERS();
+        if (flush_on_budget_exit) {
+            FLUSH_TIMERS();
+        } else {
+            if (flushed_us_io != NULL) {
+                *flushed_us_io = flushed_us;
+            }
+            if (horizon_target_us_io != NULL) {
+                *horizon_target_us_io = horizon_target_us;
+            }
+        }
         return IVORY_OK;
     }
     if (IVORY_UNLIKELY(board != NULL && board->pv_idle_yield_us != 0U)) {
@@ -2336,8 +2341,11 @@ L_outer_reload:
 
 L_budget_exhausted:
     MATERIALIZE_PC_FROM_IP();
-    FLUSH_TIMERS();
-    horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    if (flush_on_budget_exit ||
+        (!cpu->external_clock && (cpu->cycle_count >> 2) >= horizon_target_us)) {
+        FLUSH_TIMERS();
+        horizon_target_us = cpu_compute_horizon_us(cpu, board, flushed_us);
+    }
     goto L_outer_reload;
 
 L_page_exit:
@@ -2953,9 +2961,7 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
     uint8_t packed_op = 0U;
     bool force_exit = false;
 
-    if (hid < 256U ||
-        (hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END) ||
-        (hid >= HANDLER_SUPER_START && hid <= HANDLER_SUPER_END)) {
+    if (hid < 256U || (hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END)) {
         is_packed = true;
         packed_op = (hid < 256U) ? (uint8_t)hid : (uint8_t)((cur.imm >> 10) & 0xFFU);
         IvoryHalfwordInstr hw;
@@ -3199,6 +3205,7 @@ IVORY_NOINLINE int ivory_cpu_slow_trampoline(IvoryAsmLoopCtx *ctx, uint32_t slot
     return ASM_TRAMP_EXIT;
 }
 
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
 static IVORY_NOINLINE IvoryStatus cpu_run_asm_driver(IvoryCpu *cpu, uint64_t max_steps) {
     static const uint32_t k_zero_irq = 0U; /* pure .rodata sentinel when board == NULL */
 
@@ -3408,11 +3415,7 @@ static IVORY_NOINLINE IvoryStatus cpu_run_asm_driver(IvoryCpu *cpu, uint64_t max
         ctx.exit_status = (int32_t)IVORY_OK;
         ctx.exit_reason = ASM_EXIT_BUDGET;
 
-#if defined(__x86_64__)
-        IvoryStatus asm_st = ivory_cpu_run_zen4_asm(&ctx);
-#elif defined(__aarch64__) || defined(_M_ARM64)
         IvoryStatus asm_st = ivory_cpu_run_arm64_asm(&ctx);
-#endif
         steps += ctx.executed;
 
         if (IVORY_UNLIKELY(asm_st != IVORY_OK)) {
@@ -3424,6 +3427,7 @@ static IVORY_NOINLINE IvoryStatus cpu_run_asm_driver(IvoryCpu *cpu, uint64_t max
         }
     }
 }
+#endif /* (__aarch64__ || _M_ARM64) && !IVORY_FORCE_PORTABLE */
 #endif /* (__x86_64__ || __aarch64__ || _M_ARM64) && !IVORY_FORCE_PORTABLE */
 #endif /* __GNUC__ */
 
@@ -3444,8 +3448,24 @@ void ivory_cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board) {
     cpu_service_kbd_nmi(cpu, board);
 }
 
+static IVORY_NOINLINE IvoryStatus cpu_run_threaded(IvoryCpu *cpu, uint64_t max_steps) {
+    return cpu_run_threaded_ex(cpu, max_steps, NULL, NULL, true);
+}
+
+IvoryStatus ivory_cpu_run_threaded_slice(IvoryCpu *cpu, uint64_t max_steps,
+                                         uint64_t *flushed_us_io,
+                                         uint64_t *horizon_target_us_io) {
+#if defined(__GNUC__)
+    return cpu_run_threaded_ex(cpu, max_steps, flushed_us_io, horizon_target_us_io, false);
+#else
+    (void)flushed_us_io;
+    (void)horizon_target_us_io;
+    return ivory_cpu_run(cpu, max_steps, 0U, false);
+#endif
+}
+
 IvoryStatus ivory_cpu_run_asm_fallback(IvoryCpu *cpu, uint64_t max_steps) {
-#if defined(__GNUC__) && (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+#if defined(__GNUC__) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
     return cpu_run_asm_driver(cpu, max_steps);
 #elif defined(__GNUC__)
     return cpu_run_threaded(cpu, max_steps);
@@ -3467,7 +3487,7 @@ IvoryStatus ivory_cpu_run(IvoryCpu *cpu, uint64_t max_steps, uint32_t break_vma,
             return ivory_cpu_run_jit_x64_driver(cpu, max_steps);
         }
 #endif
-#if (defined(__x86_64__) || defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(IVORY_FORCE_PORTABLE)
         if (ivory_accel_uses_asm(cpu->mem->dcache->accel_tier)) {
             return cpu_run_asm_driver(cpu, max_steps);
         }

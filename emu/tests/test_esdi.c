@@ -13,6 +13,7 @@
  *   4. RO, RW, and sparse-overlay persistence across detach/re-attach.
  */
 
+#include "../src/merlin/block_overlay.h"
 #include "emu_os.h"
 #include "ivory_emu.h"
 
@@ -378,6 +379,84 @@ static void test_dp8466_dma_ring_and_persistence(const char *ro_path,
     printf("PASS: test_esdi_dp8466_dma_ring_and_persistence\n");
 }
 
+static void test_block_overlay_tombstone_reuse(void) {
+    MerlinBlockOverlay ovl;
+    memset(&ovl, 0, sizeof(ovl));
+    ovl.block_size = 16U;
+    ovl.enabled = true;
+
+    uint8_t blk_a[16];
+    uint8_t blk_b[16];
+    uint8_t blk_c[16];
+    memset(blk_a, 0xAA, sizeof(blk_a));
+    memset(blk_b, 0xBB, sizeof(blk_b));
+    memset(blk_c, 0xCC, sizeof(blk_c));
+
+    /* Find two distinct LBAs whose initial hash slots collide (cap == 64). */
+    const uint64_t lba_a = 1U;
+    uint32_t target_slot = (uint32_t)(((lba_a * UINT64_C(11400714819323198485)) ^
+                                       ((lba_a * UINT64_C(11400714819323198485)) >> 32)) & 63U);
+    uint64_t lba_b = 2U;
+    for (; lba_b < 100000U; lba_b++) {
+        uint64_t h = lba_b * UINT64_C(11400714819323198485);
+        h ^= (h >> 32);
+        if ((uint32_t)(h & 63U) == target_slot) {
+            break;
+        }
+    }
+    uint64_t lba_c = lba_b + 1U;
+    for (; lba_c < 200000U; lba_c++) {
+        uint64_t h = lba_c * UINT64_C(11400714819323198485);
+        h ^= (h >> 32);
+        if ((uint32_t)(h & 63U) == target_slot) {
+            break;
+        }
+    }
+
+    assert(merlin_overlay_put_mem(&ovl, lba_a, blk_a, 16U));
+    assert(merlin_overlay_put_mem(&ovl, lba_b, blk_b, 16U));
+    assert(ovl.cap == MERLIN_OVERLAY_INIT_CAP);
+    assert(ovl.count == 2U);
+
+    /* Convert slot of lba_a into a tombstone (state=2), leaving lba_b behind it. */
+    MerlinOverlayEntry *ea = merlin_overlay_find(&ovl, lba_a);
+    assert(ea != NULL);
+    free(ea->data);
+    ea->data = NULL;
+    ea->state = 2U;
+    ovl.count--;
+    assert(ovl.count == 1U);
+
+    /* Updating lba_b (after tombstone) must update in place without duplicating. */
+    uint8_t blk_b2[16];
+    memset(blk_b2, 0x77, sizeof(blk_b2));
+    assert(merlin_overlay_put_mem(&ovl, lba_b, blk_b2, 16U));
+    assert(ovl.count == 1U);
+    assert(ovl.table[target_slot].state == 2U);
+    MerlinOverlayEntry *eb = merlin_overlay_find(&ovl, lba_b);
+    assert(eb != NULL && memcmp(eb->data, blk_b2, 16U) == 0);
+
+    /* Inserting new colliding lba_c must reuse the tombstone slot at target_slot. */
+    assert(merlin_overlay_put_mem(&ovl, lba_c, blk_c, 16U));
+    assert(ovl.count == 2U);
+    assert(ovl.table[target_slot].state == 1U && ovl.table[target_slot].lba == lba_c);
+    assert(memcmp(ovl.table[target_slot].data, blk_c, 16U) == 0);
+
+    /* Export must contain exactly 2 unique entries (lba_b and lba_c). */
+    ScsiOverlayBlock *blocks = NULL;
+    uint32_t count = 0U;
+    assert(merlin_overlay_export(&ovl, &blocks, &count) == IVORY_OK);
+    assert(count == 2U);
+    assert(blocks[0].lba != blocks[1].lba);
+    for (uint32_t i = 0U; i < count; i++) {
+        free(blocks[i].data);
+    }
+    free(blocks);
+
+    merlin_overlay_free(&ovl);
+    printf("PASS: test_block_overlay_tombstone_reuse\n");
+}
+
 int main(void) {
     char tmp[200];
     assert(emu_temp_dir(tmp, sizeof(tmp)));
@@ -398,6 +477,7 @@ int main(void) {
 
     test_serial_handshake_and_eco_twiddle(rw_path);
     test_dp8466_dma_ring_and_persistence(ro_path, rw_path, ovl_path);
+    test_block_overlay_tombstone_reuse();
 
     emu_unlink_file(ro_path);
     emu_unlink_file(rw_path);

@@ -1258,12 +1258,11 @@ static void test_pht_hash_dcache_coherence_and_fast_data_read(void) {
 
 static void test_pht_lookup_and_write_sync_across_tiers(void) {
     uint8_t host_tier = ivory_host_select_tier();
-    uint8_t host_decode_tier = ivory_host_select_decode_tier();
 
-    /* End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs AVX2_C vs host_tier */
+    /* End-to-end mem.c PHT lookup & write-sync parity: PORTABLE64 vs host_tier */
     const uint8_t tiers[3] = {
         IVORY_ACCEL_PORTABLE64,
-        (host_decode_tier >= (uint8_t)IVORY_ACCEL_AVX2_C) ? (uint8_t)IVORY_ACCEL_AVX2_C : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        IVORY_ACCEL_PORTABLE64,
         host_tier
     };
     IvoryWord results[3][2];

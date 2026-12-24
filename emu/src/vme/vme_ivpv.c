@@ -110,17 +110,9 @@ static bool ivpv_irq_asserted(const IvpvCard *card) {
 }
 
 static void ivpv_refresh_irq(IvpvCard *card) {
-    if (card == NULL || card->board == NULL || card->board->vme == NULL) {
-        return;
+    if (card != NULL) {
+        vme_bus_notify_irq_change(card->board);
     }
-    vme_bus_refresh_irqs(card->board);
-    uint32_t vme_bits = vme_bus_pending_merlin_irqs(card->board->vme);
-    if ((card->board->vme_int_req_vec & UINT32_C(0x80000000)) != 0U) {
-        vme_bits |= UINT32_C(0x08);
-    }
-    card->board->irq_active_cached =
-        (card->board->irq_active_cached & ~UINT32_C(0x0C)) |
-        (vme_bits & card->board->irq_ctrl.raw & UINT32_C(0x0C));
 }
 
 static void ivpv_signal_irq_bits(IvpvCard *card, uint32_t new_bits) {

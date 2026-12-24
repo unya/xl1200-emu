@@ -12,7 +12,7 @@
 #include "emu_ipc.h"
 #include "ivory_audio.h"
 #include "ivory_core_api.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
 

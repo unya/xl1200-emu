@@ -11,6 +11,7 @@
  * Zero writable .data/.bss globals; all state lives in heap-allocated MerlinEsdi.
  */
 
+#include "block_overlay.h"
 #include "emu_io.h"
 #include "ivory_emu.h"
 
@@ -117,13 +118,16 @@
 #define ESDI_UNFORMATTED_B_PER_SEC   1352U
 
 #define ESDI_OVERLAY_INIT_CAP        256U
-#define ESDI_OVERLAY_MAGIC           UINT32_C(0x564F5649) /* "IVOV" LE */
-
-typedef struct EsdiOverlayEntry {
-    uint64_t lba;
-    uint8_t *data;
-    uint8_t  state; /* 0=empty, 1=occupied */
-} EsdiOverlayEntry;
+static const uint8_t k_esdi_ovl_magic[4] = { 'I', 'V', 'O', 'V' };
+static const MerlinOverlayFormat k_esdi_ovl_fmt = {
+    .magic           = k_esdi_ovl_magic,
+    .magic_len       = 4U,
+    .header_size     = 12U,
+    .version_off     = 4U,
+    .version_val     = 1U,
+    .block_size_off  = 8U,
+    .strict_existing = false,
+};
 
 typedef struct EsdiDrive {
     FILE             *fp;
@@ -142,11 +146,7 @@ typedef struct EsdiDrive {
     bool              read_only;
 
     /* Sparse copy-on-write overlay */
-    EsdiOverlayEntry *overlay_table;
-    uint32_t          overlay_cap;
-    uint32_t          overlay_count;
-    FILE             *overlay_fp;
-    bool              overlay_enabled;
+    MerlinBlockOverlay overlay;
 
     /* Live drive & 17-bit serial protocol state */
     uint16_t          cur_cyl;
@@ -182,157 +182,7 @@ struct MerlinEsdi {
     EsdiDrive drives[MERLIN_ESDI_MAX_DRIVES + 1U]; /* indexed by drive_id 1..7 */
 };
 
-/* -------------------------------------------------------------------------- *
- * Sparse Overlay Helpers (mirrors scsi_wd33c93.c)                            *
- * -------------------------------------------------------------------------- */
-
-static uint64_t esdi_overlay_hash(uint64_t lba) {
-    uint64_t x = lba + UINT64_C(0x9E3779B97F4A7C15);
-    x = (x ^ (x >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
-    x = (x ^ (x >> 27)) * UINT64_C(0x94D049BB133111EB);
-    return x ^ (x >> 31);
-}
-
-static void esdi_overlay_free(EsdiDrive *d) {
-    if (d == NULL) {
-        return;
-    }
-    if (d->overlay_table != NULL) {
-        for (uint32_t i = 0U; i < d->overlay_cap; i++) {
-            if (d->overlay_table[i].state == 1U && d->overlay_table[i].data != NULL) {
-                free(d->overlay_table[i].data);
-            }
-        }
-        free(d->overlay_table);
-        d->overlay_table = NULL;
-    }
-    if (d->overlay_fp != NULL) {
-        fclose(d->overlay_fp);
-        d->overlay_fp = NULL;
-    }
-    d->overlay_cap = 0U;
-    d->overlay_count = 0U;
-    d->overlay_enabled = false;
-}
-
-static EsdiOverlayEntry *esdi_overlay_find(const EsdiDrive *d, uint64_t lba) {
-    if (d == NULL || d->overlay_table == NULL || d->overlay_cap == 0U) {
-        return NULL;
-    }
-    uint32_t mask = d->overlay_cap - 1U;
-    uint32_t slot = (uint32_t)(esdi_overlay_hash(lba) & mask);
-    for (uint32_t probe = 0U; probe < d->overlay_cap; probe++) {
-        EsdiOverlayEntry *e = &d->overlay_table[slot];
-        if (e->state == 0U) {
-            return NULL;
-        }
-        if (e->state == 1U && e->lba == lba) {
-            return e;
-        }
-        slot = (slot + 1U) & mask;
-    }
-    return NULL;
-}
-
-static bool esdi_overlay_grow(EsdiDrive *d) {
-    uint32_t new_cap = (d->overlay_cap == 0U) ? ESDI_OVERLAY_INIT_CAP : (d->overlay_cap * 2U);
-    EsdiOverlayEntry *new_tbl = (EsdiOverlayEntry *)calloc(new_cap, sizeof(EsdiOverlayEntry));
-    if (new_tbl == NULL) {
-        return false;
-    }
-    uint32_t mask = new_cap - 1U;
-    if (d->overlay_table != NULL) {
-        for (uint32_t i = 0U; i < d->overlay_cap; i++) {
-            if (d->overlay_table[i].state == 1U) {
-                uint32_t slot = (uint32_t)(esdi_overlay_hash(d->overlay_table[i].lba) & mask);
-                while (new_tbl[slot].state == 1U) {
-                    slot = (slot + 1U) & mask;
-                }
-                new_tbl[slot] = d->overlay_table[i];
-            }
-        }
-        free(d->overlay_table);
-    }
-    d->overlay_table = new_tbl;
-    d->overlay_cap = new_cap;
-    return true;
-}
-
-static bool esdi_overlay_put_mem(EsdiDrive *d, uint64_t lba, const uint8_t *blk) {
-    if (d->overlay_cap == 0U || ((d->overlay_count + 1U) * 2U >= d->overlay_cap)) {
-        if (!esdi_overlay_grow(d)) {
-            return false;
-        }
-    }
-    uint32_t mask = d->overlay_cap - 1U;
-    uint32_t slot = (uint32_t)(esdi_overlay_hash(lba) & mask);
-    for (uint32_t probe = 0U; probe < d->overlay_cap; probe++) {
-        EsdiOverlayEntry *e = &d->overlay_table[slot];
-        if (e->state == 0U) {
-            uint8_t *buf = (uint8_t *)malloc(MERLIN_ESDI_SECTOR_BYTES);
-            if (buf == NULL) {
-                return false;
-            }
-            memcpy(buf, blk, MERLIN_ESDI_SECTOR_BYTES);
-            e->lba = lba;
-            e->data = buf;
-            e->state = 1U;
-            d->overlay_count++;
-            return true;
-        }
-        if (e->state == 1U && e->lba == lba) {
-            memcpy(e->data, blk, MERLIN_ESDI_SECTOR_BYTES);
-            return true;
-        }
-        slot = (slot + 1U) & mask;
-    }
-    return false;
-}
-
-static void esdi_put_le32(uint8_t dst[4], uint32_t v) {
-    dst[0] = (uint8_t)(v & 0xFFU);
-    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
-    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
-    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-static uint32_t esdi_get_le32(const uint8_t src[4]) {
-    return (uint32_t)src[0] |
-           ((uint32_t)src[1] << 8) |
-           ((uint32_t)src[2] << 16) |
-           ((uint32_t)src[3] << 24);
-}
-
-static void esdi_put_le64(uint8_t dst[8], uint64_t v) {
-    for (uint32_t i = 0U; i < 8U; i++) {
-        dst[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
-    }
-}
-
-static uint64_t esdi_get_le64(const uint8_t src[8]) {
-    uint64_t v = 0U;
-    for (uint32_t i = 0U; i < 8U; i++) {
-        v |= ((uint64_t)src[i]) << (i * 8U);
-    }
-    return v;
-}
-
-static bool esdi_overlay_write_block(EsdiDrive *d, uint64_t lba, const uint8_t *blk) {
-    if (!esdi_overlay_put_mem(d, lba, blk)) {
-        return false;
-    }
-    if (d->overlay_fp != NULL) {
-        uint8_t lba_le[8];
-        esdi_put_le64(lba_le, lba);
-        if (emu_fseek64(d->overlay_fp, 0U, SEEK_END) != 0 ||
-            fwrite(lba_le, 1U, 8U, d->overlay_fp) != 8U ||
-            fwrite(blk, 1U, MERLIN_ESDI_SECTOR_BYTES, d->overlay_fp) != MERLIN_ESDI_SECTOR_BYTES) {
-            return false;
-        }
-        fflush(d->overlay_fp);
-    }
-    return true;
-}
+/* Overlay operations are shared via block_overlay.{h,c} (fixes tombstone reuse). */
 
 /* -------------------------------------------------------------------------- *
  * Geometry, Parity & Drive Selection Helpers                                 *
@@ -460,8 +310,8 @@ static bool esdi_read_sector(EsdiDrive *d, uint64_t lba, uint8_t dst[MERLIN_ESDI
     if (d == NULL || !d->attached) {
         return false;
     }
-    if (d->overlay_enabled) {
-        EsdiOverlayEntry *e = esdi_overlay_find(d, lba);
+    if (d->overlay.enabled) {
+        MerlinOverlayEntry *e = merlin_overlay_find(&d->overlay, lba);
         if (e != NULL && e->data != NULL) {
             memcpy(dst, e->data, MERLIN_ESDI_SECTOR_BYTES);
             return true;
@@ -487,8 +337,8 @@ static bool esdi_write_sector(EsdiDrive *d, uint64_t lba,
     if (d == NULL || !d->attached) {
         return false;
     }
-    if (d->overlay_enabled) {
-        return esdi_overlay_write_block(d, lba, src);
+    if (d->overlay.enabled) {
+        return merlin_overlay_write_block(&d->overlay, lba, src, MERLIN_ESDI_SECTOR_BYTES);
     }
     if (d->read_only || d->fp == NULL) {
         return false;
@@ -732,7 +582,7 @@ static void esdi_dp8466_exec_cmd(MerlinEsdi *esdi, uint8_t cmd, bool twiddle_ids
             esdi->dp8466[DP8466_REG_STATUS] = DP8466_STAT_ERROR | DP8466_STAT_NDC;
             break;
         }
-        if (d->read_only && !d->overlay_enabled) {
+        if (d->read_only && !d->overlay.enabled) {
             d->status_reg |= ESDI_DRV_STAT_WRITE_FAULT;
             d->attention = true;
             esdi->dp8466[DP8466_REG_ERROR] = DP8466_ERR_DATA_FIELD;
@@ -769,7 +619,7 @@ static void esdi_dp8466_exec_cmd(MerlinEsdi *esdi, uint8_t cmd, bool twiddle_ids
         for (uint32_t i = 0U; i < nso; i++) {
             esdi_dma_advance_word(esdi);
         }
-        if (d->read_only && !d->overlay_enabled) {
+        if (d->read_only && !d->overlay.enabled) {
             d->status_reg |= ESDI_DRV_STAT_WRITE_FAULT;
             d->attention = true;
             esdi->dp8466[DP8466_REG_ERROR] = DP8466_ERR_DATA_FIELD;
@@ -866,7 +716,7 @@ void esdi_dp8466_detach_disk(MerlinEsdi *esdi, uint8_t drive_id) {
         return;
     }
     EsdiDrive *d = &esdi->drives[drive_id];
-    esdi_overlay_free(d);
+    merlin_overlay_free(&d->overlay);
     if (d->fp != NULL) {
         fclose(d->fp);
         d->fp = NULL;
@@ -931,41 +781,16 @@ IvoryStatus esdi_dp8466_attach_disk_overlay(MerlinEsdi *esdi, uint8_t port, uint
         return st;
     }
     EsdiDrive *d = &esdi->drives[drive_id];
-    d->overlay_enabled = true;
+    d->overlay.enabled = true;
+    d->overlay.block_size = MERLIN_ESDI_SECTOR_BYTES;
     d->status_reg &= (uint16_t)~ESDI_DRV_STAT_WRITE_PROT;
 
     if (overlay_path != NULL && overlay_path[0] != '\0') {
-        FILE *ofp = fopen(overlay_path, "r+b");
-        if (ofp != NULL) {
-            uint8_t hdr[12];
-            if (fread(hdr, 1U, 12U, ofp) == 12U &&
-                esdi_get_le32(&hdr[0]) == ESDI_OVERLAY_MAGIC &&
-                esdi_get_le32(&hdr[8]) == MERLIN_ESDI_SECTOR_BYTES) {
-                uint8_t lba_le[8];
-                uint8_t blk[MERLIN_ESDI_SECTOR_BYTES];
-                while (fread(lba_le, 1U, 8U, ofp) == 8U &&
-                       fread(blk, 1U, MERLIN_ESDI_SECTOR_BYTES, ofp) == MERLIN_ESDI_SECTOR_BYTES) {
-                    (void)esdi_overlay_put_mem(d, esdi_get_le64(lba_le), blk);
-                }
-            }
-            d->overlay_fp = ofp;
-        } else {
-            ofp = fopen(overlay_path, "w+b");
-            if (ofp == NULL) {
-                esdi_dp8466_detach_disk(esdi, drive_id);
-                return IVORY_ERR_IO;
-            }
-            uint8_t hdr[12];
-            esdi_put_le32(&hdr[0], ESDI_OVERLAY_MAGIC);
-            esdi_put_le32(&hdr[4], 1U);
-            esdi_put_le32(&hdr[8], MERLIN_ESDI_SECTOR_BYTES);
-            if (fwrite(hdr, 1U, 12U, ofp) != 12U) {
-                fclose(ofp);
-                esdi_dp8466_detach_disk(esdi, drive_id);
-                return IVORY_ERR_IO;
-            }
-            fflush(ofp);
-            d->overlay_fp = ofp;
+        st = merlin_overlay_open_file(&d->overlay, overlay_path,
+                                      MERLIN_ESDI_SECTOR_BYTES, &k_esdi_ovl_fmt);
+        if (st != IVORY_OK) {
+            esdi_dp8466_detach_disk(esdi, drive_id);
+            return st;
         }
     }
     return IVORY_OK;

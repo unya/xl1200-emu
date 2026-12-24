@@ -467,6 +467,18 @@ static inline void jit_dcache_ensure_ready(const IvoryCpu *cpu, IvoryMem *mem,
     }
 }
 
+static IvoryStatus jit_run_threaded_fallback(IvoryAsmLoopCtx *actx, IvoryCpu *cpu,
+                                             MerlinBoard *board, uint64_t budget,
+                                             uint64_t *steps_io) {
+    (void)board;
+    uint64_t before = cpu->instr_count;
+    IvoryStatus st = ivory_cpu_run_threaded_slice(cpu, budget > 0U ? budget : 1U,
+                                                  &actx->flushed_us,
+                                                  &actx->horizon_target_us);
+    *steps_io += (cpu->instr_count - before);
+    return st;
+}
+
 IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
     static const uint32_t k_zero_irq = 0U; /* pure .rodata sentinel */
 
@@ -801,18 +813,9 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
                     (void)jit_compile_page(jit, t_jp, jctx.asm_ctx.dpage, live_ppn_tag,
                                            code_epoch, jctx.asm_ctx.page_base_vma);
                 } else if (jctx.asm_ctx.rem_budget > 0U) {
-                    /* Run remaining slice at full Zen 4 ASM speed while batching new leaders! */
-                    uint32_t tail_vpn = jctx.asm_ctx.page_base_vma >> IVORY_PAGE_OFFSET_BITS;
-                    asm_l0[tail_vpn & ASM_L0_PAGES_MASK].vpn = tail_vpn;
-                    asm_l0[tail_vpn & ASM_L0_PAGES_MASK].gen = dcache->asm_l0_gen;
-                    asm_l0[tail_vpn & ASM_L0_PAGES_MASK].dpage = jctx.asm_ctx.dpage;
-                    jctx.asm_ctx.l0_gen = dcache->asm_l0_gen;
-                    jctx.asm_ctx.ip = &jctx.asm_ctx.slots_base[ns];
-                    jctx.asm_ctx.executed = 0U;
-                    jctx.asm_ctx.exit_status = (int32_t)IVORY_OK;
-                    jctx.asm_ctx.exit_reason = ASM_EXIT_BUDGET;
-                    run_st = ivory_cpu_run_zen4_asm(&jctx.asm_ctx);
-                    steps += jctx.asm_ctx.executed;
+                    /* Run remaining slice via portable C threaded loop while batching new leaders */
+                    run_st = jit_run_threaded_fallback(&jctx.asm_ctx, cpu, board,
+                                                       jctx.asm_ctx.rem_budget, &steps);
                     if (IVORY_UNLIKELY(run_st != IVORY_OK)) {
                         return run_st;
                     }
@@ -820,25 +823,15 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
             } else if (jctx.asm_ctx.exit_reason == ASM_EXIT_LOW_BUDGET &&
                        jctx.asm_ctx.rem_budget > 0U) {
                 /* Exact single-instruction handoff when remaining budget < next block length */
-                uint32_t tail_vpn = jctx.asm_ctx.page_base_vma >> IVORY_PAGE_OFFSET_BITS;
-                asm_l0[tail_vpn & ASM_L0_PAGES_MASK].vpn = tail_vpn;
-                asm_l0[tail_vpn & ASM_L0_PAGES_MASK].gen = dcache->asm_l0_gen;
-                asm_l0[tail_vpn & ASM_L0_PAGES_MASK].dpage = jctx.asm_ctx.dpage;
-                jctx.asm_ctx.l0_gen = dcache->asm_l0_gen;
-                jctx.asm_ctx.ip = &jctx.asm_ctx.slots_base[jctx.low_budget_slot & 511U];
-                jctx.asm_ctx.executed = 0U;
-                jctx.asm_ctx.exit_status = (int32_t)IVORY_OK;
-                jctx.asm_ctx.exit_reason = ASM_EXIT_BUDGET;
-
-                run_st = ivory_cpu_run_zen4_asm(&jctx.asm_ctx);
-                steps += jctx.asm_ctx.executed;
+                run_st = jit_run_threaded_fallback(&jctx.asm_ctx, cpu, board,
+                                                   jctx.asm_ctx.rem_budget, &steps);
                 if (IVORY_UNLIKELY(run_st != IVORY_OK)) {
                     return run_st;
                 }
             }
         } else {
-            run_st = ivory_cpu_run_zen4_asm(&jctx.asm_ctx);
-            steps += jctx.asm_ctx.executed;
+            uint64_t fb_budget = (slice_budget > 64U) ? 64U : slice_budget;
+            run_st = jit_run_threaded_fallback(&jctx.asm_ctx, cpu, board, fb_budget, &steps);
             if (IVORY_UNLIKELY(run_st != IVORY_OK)) {
                 return run_st;
             }
@@ -856,6 +849,18 @@ IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
 
 
 #else /* !defined(__x86_64__) || defined(IVORY_FORCE_PORTABLE) */
+
+static IvoryStatus jit_run_threaded_fallback(IvoryAsmLoopCtx *actx, IvoryCpu *cpu,
+                                             MerlinBoard *board, uint64_t budget,
+                                             uint64_t *steps_io) {
+    (void)board;
+    uint64_t before = cpu->instr_count;
+    IvoryStatus st = ivory_cpu_run_threaded_slice(cpu, budget > 0U ? budget : 1U,
+                                                  &actx->flushed_us,
+                                                  &actx->horizon_target_us);
+    *steps_io += (cpu->instr_count - before);
+    return st;
+}
 
 IvoryStatus ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps) {
     return ivory_cpu_run_asm_fallback(cpu, max_steps);

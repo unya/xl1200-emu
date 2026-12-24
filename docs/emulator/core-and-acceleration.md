@@ -15,7 +15,7 @@ Every file in `libivory_core` (`42` C11 `CORE_SRCS` — 16 CPU + 7 Merlin + 4 VM
 | `emu/include/ivory_hw.h` | Architectural 40-bit `IvoryWord`, opcodes, trap vectors, Rev 4 microstates, `IvoryPhtEntry`, grouped bit-run `ivory_pht_hash()`, Merlin-II PMA constants (synced 1:1 with [docs/hardware-reference/ivory_hw.h](../hardware-reference/ivory_hw.h)) |
 | `emu/include/ivory_emu.h` | Frozen page-aligned state structs (`IvoryCpu`, `IvoryMem`, `MerlinBoard`), `IvoryDcache` (`512×4` pages + split I-TLB), `IvoryDecodedSlot`, `IvoryAccelTier`, `IvoryHandlerId` (`0..295`), and internal APIs |
 | `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 6`) |
-| `emu/include/ivory_asm_offsets.h` | Single source of truth for struct field offsets shared by C (`_Static_assert` verified in `cpu.c`), `cpu_zen4_loop.S`, and `cpu_jit_x64*.c` |
+| `emu/include/ivory_asm_offsets.h` | Single source of truth for struct field offsets shared by C (`_Static_assert` verified in `cpu.c`), `cpu_arm64_loop.S`, and `cpu_jit_x64*.c` |
 | `emu/include/ivory_jit_x64.h` | Stage 3 / Wave 2 strict-W^X x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitPage`, `IvoryJitLoopCtx`, GPR ABI, and x86-64 emitter helpers) |
 | `emu/src/cpu/asm_abi.h` | OS-independent x86-64 GAS macros (`ABI_FUNC_BEGIN`, SysV CFI + Win64 `.seh_*` `.xdata`/`.pdata`, universal callee-saved GPR mapping) |
 | `emu/src/cpu/core_api.c` | Exports read-only `k_ivory_core_api` via sole dynamic symbol `ivory_core_get_api()` |
@@ -23,10 +23,9 @@ Every file in `libivory_core` (`42` C11 `CORE_SRCS` — 16 CPU + 7 Merlin + 4 VM
 | `emu/src/cpu/mem.c` | Sparse multi-bank RAM (`IvoryMemBanks`, up to 776 MW across Main + Mem0..2), Zone 31 / PHT / `DTP_PHYSICAL_ADDRESS` translation, inlined scalar `ivory_pht_hash()` & 4-lane `pht_probe_bucket()`, Table-13 cycle LUTs, split I/D Map Cache (`code_map_epoch`, `used_for_icache`), resident `mc_miss` / `TT_FLAG` I-cache page resolution, single-translation `ivory_mem_cycle_write()`, `ivory_mem_is_ram_pma()`, dirty bitmaps, hardware watchpoints |
 | `emu/src/cpu/cpu.c` | Reset/init, 128-word stack cache, internal registers `#o000..#o1077`, pre/post-trap dispatcher, persistent 512-entry `ic_l0`/`asm_l0`, `inval_epoch`/`code_map_epoch` & non-MMIO `SYS`/`LISP` sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 event-horizon timer batching (`cpu_compute_horizon_us()`), direct-threaded C loop (`cpu_run_threaded`), slow-path trampoline, and `AVX2_ASM` / `JIT_X64` dispatch |
 | `emu/src/cpu/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 2,048 pages, `512×4`-way 3-bit tree-PLRU, `8 KiB` tag directory, `tt_fw_flags`, embedded split `ic_map_cache`), scalar 256-word decoder, `TT_FLAG` oldspace fullword classification (`HANDLER_TRAP_FETCH_TRANSPORT`), Wave 3.2 addressing-mode specialization (`272..282`), 13 Option B superinstructions (`283..295`), and 2-way decode dispatch (`avx2 -> scalar`) |
-| `emu/src/cpu/cpu_v3_avx2.c` | Isolated `-mavx2 -mbmi -mbmi2 -mlzcnt -mpopcnt -mmovbe` (`-fno-lto` on ELF) leaf TU: baseline-pinned (`IVORY_BASELINE_X64`) `CPUID`/`XGETBV` `cpu_detect_x64_v3()` / `ivory_host_select_tier()` / `ivory_host_select_decode_tier()` and zero-gather 2-half `vpshufb` `ivory_decode_page_avx2()` (2.8× faster than scalar; pure C11 fallback under `-DIVORY_FORCE_PORTABLE=1`) |
-| `emu/src/cpu/cpu_zen4_loop.S` | OS-independent pure x86-64-v3 GPR + BMI1/BMI2 threaded assembly hot loop (zero XMM/YMM/ZMM/AVX-512), Map-Cache-aware `READ_DATA_FAST` / `WRITE_RAW_FAST` / `WRITE_DATA_FAST`, 512-entry persistent L0 page switcher, 16-way split conditional branches, Wave 3.2 specialized handlers (`272..282`), and 13 Option B superinstructions (`283..295`) |
+| `emu/include/jit_x64_common.h`, `emu/src/cpu/jit_x64_arena.c` | Shared baseline-compiled x86-64 `CPUID`/`XGETBV` probes (`ivory_host_has_x64_v3`, `ivory_host_probe_avx512`), W^X probe, `2 MiB` THP slab allocator, and runtime tier selector shared by the CPU JIT and FrameThrower ASQ/FPU JITs |
 | `emu/src/cpu/cpu_jit_x64.c` (+ `_arena.c`, `_stubs.c`, `_analysis.c`, `_emit.c`) | Pure baseline-compiled C11 3-pass whole-page basic-block x86-64-v3 JIT compiler, strict-W^X `128 MiB` THP arena, `64 KiB` shared RX stub table, `jit_l0[2048]`, and execution driver |
-| `emu/src/cpu/cpu_arm64_neon.c`, `cpu_arm64_loop.S`, `asm_abi_arm64.h` | ARMv8.0-A + NEON page decoder (`neon_c`) and 64-bit ARM assembly hot loop (`arm64_asm`) |
+| `emu/src/cpu/cpu_arm64_loop.S`, `asm_abi_arm64.h` | 64-bit ARMv8.0-A assembly hot loop (`arm64_asm`) |
 | `emu/src/cpu/isa_call.c` | Fullword & packed `StartCall`, `FinishCall`, `Entry` (`#o176/#o177`), `Return*`, `Catch*`, `BindLocative*` |
 | `emu/src/cpu/isa_stack.c` | Stack ops, branches, loops, `TYPE-MEMBER`, predicates (incl. `-NO-POP` trap pop rule), `STACK-BLT` |
 | `emu/src/cpu/isa_arith.c` | Fixnum, single-float FPA fast path, bignum step, ALU & rotator, `LDB`/`DPB` |
@@ -34,7 +33,7 @@ Every file in `libivory_core` (`42` C11 `CORE_SRCS` — 16 CPU + 7 Merlin + 4 VM
 | `emu/src/cpu/isa_sys.c` | `BLOCK-0..3-*`, `READ/WRITE-INTERNAL-REGISTER`, `MEMORY-READ/WRITE`, `STORE-CONDITIONAL`, `COPROCESSOR-READ/WRITE`, `HALT` |
 | `emu/src/cpu/fpa_w3x64.c` | Complete Weitek W3164/W3364 IEEE-754 single/double FPA coprocessor (`SR0..SR11`, rounding modes, status nibbles, wrapped underflow) |
 
-*(Note: `emu/src/cpu_zen4_avx512.c` was retired after empirical Zen 4 profiling showed AVX-512 accounted for only `0.48%–0.53%` of total JIT cycles and regressed `-0.7%` to `-0.83%` vs x86-64-v3; see [AVX-512 Historical Note](../avx512.md).)*
+*(Note: `emu/src/cpu_zen4_avx512.c`, `cpu_zen4_loop.S`, `cpu_v3_avx2.c`, `cpu_arm64_neon.c`, and the 13 `HANDLER_SUPER_*` superinstructions were retired in favor of one portable C11 engine and one optimized engine per supported architecture: `JIT_X64` on x86-64-v3 and `ARM64_ASM` on ARM64; see [AVX-512 Historical Note](../avx512.md).)*
 
 Peripheral, VMEbus, and FrameThrower core modules (`merlin/*.c`, `vme/*.c`, `ft/*.c`) are also compiled into `libivory_core` (bringing `CORE_OBJS` to `43` on x86-64 / `44` on ARM64 / `42` portable) with zero writable static state; see [Peripherals & Backends](peripherals-and-backends.md).
 
@@ -54,7 +53,7 @@ The thin host shell (`ivory-xl1200`: SDL3 console, `s7` scripting, debug IPC, sn
   - `sizeof(IvoryAsmLoopCtx) == 112U`
   - `sizeof(IvoryJitLoopCtx) == 136U` (prefix at offset `0` is `IvoryAsmLoopCtx`), `sizeof(IvoryJitL0Entry) == 32U`
 - **Stateless Core DSO**: Zero writable `.data` and zero `.bss` across all `core/*.o` objects (`readelf -WS` / `make -C emu check-core-hygiene`), sole dynamic export `ivory_core_get_api` (`-fvisibility=hidden`), zero SDL/libslirp dependencies, and non-executable stack (`GNU_STACK RW`, `.section .note.GNU-stack,"",@progbits` in assembly units).
-- **ISA Hygiene**: Baseline `CORE_OBJS` (including `cpu_jit_x64*.o`, `ft_asq_jit_x64.o`, and `ft_fpu_34082.o`) contain zero AVX/AVX2/AVX-512 instructions; `cpu_zen4_loop.o` uses only GPR + BMI1/BMI2 (zero SIMD); `cpu_v3_avx2.o` and `ft_dp_simd.o` isolate AVX2 (`ymm`) with zero AVX-512 (`zmm`/`k0..k7`) and pin CPUID/XGETBV dispatch functions to baseline x86-64. FrameThrower's strict-W^X ASQ and FPU JITs emit runtime-gated 128/256-bit EVEX (`AVX-512VL`) opcodes purely as byte sequences into RX slabs when host CPUID + `XGETBV(0)` confirm OS support (`XCR0 & 0xE6 == 0xE6`).
+- **ISA Hygiene**: Baseline `CORE_OBJS` (including `jit_x64_arena.o`, `cpu_jit_x64*.o`, `ft_asq_jit_x64.o`, and `ft_fpu_34082.o`) contain zero AVX/AVX2/AVX-512 instructions; `ft_dp_simd.o` isolates AVX2 (`ymm`) with zero AVX-512 (`zmm`/`k0..k7`). FrameThrower's strict-W^X ASQ and FPU JITs emit runtime-gated 128/256-bit EVEX (`AVX-512VL`) opcodes purely as byte sequences into RX slabs when host CPUID + `XGETBV(0)` confirm OS support (`XCR0 & 0xE6 == 0xE6`).
 - **Automatic Reload Coherence (`core_cookie` & `vme_bus_rebind_ops`)**: `IvoryDcache` stores `core_cookie = (uintptr_t)&ivory_dcache_flush` (a function pointer inside the active DSO). On the first execution after a `dlopen`/`LoadLibraryA` hot reload, the address mismatch automatically destroys/rebuilds `dcache->jit` (releasing any compiled code referencing old DSO trampoline addresses), flushes `IvoryDcache` and L0 tables, and re-selects `accel_tier`/`decode_tier`; `vme_bus_rebind_ops()` simultaneously rebinds all attached VMEbus card `VmeDeviceOps` pointers to the newly loaded core.
 
 ### Sparse Multi-Bank RAM Expansion (Up to 776 MW)
@@ -81,10 +80,10 @@ Instead of decoding 40-bit instruction words (CDR sequence codes, Even/Odd halfw
 - **Single-Translation Writes & Single-Read Cons Ops**: `ivory_mem_cycle_write()` fast-paths Map-Cache/Zone-31 writes back to the resolved `IvoryWord *slot`; `isa_lisp.c` eliminates double cons-cell reads in `OP_RGETF`, `OP_MEMBER`, `OP_ASSOC`, `OP_SET_TO_CDR_PUSH_CAR`, `compute_cdr`, and `OP_RPLACD`.
 - **Non-MMIO `SYS`/`LISP` Sync Gating & Mode-0 Timer Horizon**: `cpu_sys_op_needs_sync()` and `cpu_pma_needs_mmio_sync()` skip timer flushes and ASM/JIT exits for RAM, `io_sram`, monochrome VRAM, and VME `is_nosync_vram` apertures unless `inval_epoch` or `code_map_epoch` changed. `cpu_compute_horizon_us()` caps deterministic batches up to `1024 µs` (`256 µs` when VME/Ethernet polling is active) and honors 82C54 Mode-0/1/4/5 latch semantics (an already-asserted Mode-0 `OUT` stays HIGH until reprogrammed via MMIO, so only still-counting channels bound the horizon while periodic Modes 2/3 keep a 1 µs bound).
 
-### 3.3 Addressing-Mode Specialization & 13 Decode-Time Superinstructions
-During page decode (`cpu_decode.c` and `cpu_v3_avx2.c`), the decoder runs two safe peephole passes shared across portable C, AVX2, ASM, and JIT (JIT unmasks them back to base ops before basic-block codegen):
+### 3.3 Addressing-Mode Specialization (`272..282`)
+During page decode (`cpu_decode.c`), the canonical scalar decoder runs one safe peephole pass shared across portable C, ARM64 ASM, and x86-64 JIT (JIT unmasks `272..282` back to base ops before basic-block codegen):
 - **Wave 3.2 Addressing-Mode Specialization (`272..282`)**: Pre-specializes hot `OP_PUSH`, `OP_POP`, and `OP_MOVEM` addressing modes (`FP`, `LP`, `SP_IDX`, `IMM`, `SP_POP`) to eliminate runtime mode switches.
-- **Stage 2 (Option B) Superinstructions (`283..295`)**: Fuses 13 high-frequency consecutive pairs (`PUSH_FP+PUSH_FP`, `PUSH_FP+LDB`, `PUSH_FP+PTR_PLUS`, `PUSH_FP+TYPE_MEMBER`, `PUSH_FP+BR_FALSE`, `PUSH_FP+SET_TAG`, `TYPE_MEMBER+BR_FALSE`, `EQ+BR_FALSE`, `LESSP+BR_FALSE`, `LESSP+BR_TRUE`, `EQ_NP+BR_TRUE_XPOP`, `ZEROP+BR_FALSE`, `BLOCK1_WRITE_PAIR`) with exact mid-pair bailout and branch-target unmasking.
+- *(Historical note: the 13 Stage 2 Option B superinstructions `283..295` were retired alongside `cpu_zen4_loop.S` because they were punting hot Lisp pairs out of `cpu_arm64_loop.S` into the slow trampoline.)*
 
 ### 3.4 Strict-W^X Basic-Block x86-64 JIT (`cpu_jit_x64.c`, `cpu_jit_x64_stubs.c`)
 `IVORY_ACCEL_JIT_X64` (`5`) is a whole-page basic-block x86-64-v3 compiler written in pure baseline-compiled C11 emitting pure GPR + BMI1/BMI2 machine code (zero SIMD, zero dynamic relocations):
@@ -100,21 +99,19 @@ During page decode (`cpu_decode.c` and `cpu_v3_avx2.c`), the decoder runs two sa
 ### Build-Time (`ISA_MODE`) and Runtime (`IVORY_ACCEL`) Controls
 | Knob | Values | Behavior |
 | :--- | :--- | :--- |
-| `make -C emu ISA_MODE=...` | **`runtime`** (default), `portable`, `native` | `runtime` compiles baseline portable C11 plus isolated x86-64-v3 (`cpu_v3_avx2.c`, `cpu_zen4_loop.S`) and W^X JIT (`cpu_jit_x64*.c`) units selected dynamically via `CPUID`/`XGETBV`; `portable` builds pure C11 only (any 64-bit LE arch); `native` adds `-march=native` |
-| `IVORY_ACCEL=...` (env var) | **`auto`** / **`jit`** (default on x86-64-v3+), `avx2` / `v3`, `avx2_c` / `v3_c`, `arm64_asm` / `neon_c` (on `aarch64`), `portable`, legacy aliases `avx512` (-> `avx2`) & `avx512_c` (-> `avx2_c`) | Overrides runtime tier selection at startup (useful for lockstep A/B verification and benchmarking) |
+| `make -C emu ISA_MODE=...` | **`runtime`** (default), `portable`, `native` | `runtime` compiles baseline portable C11 plus the strict-W^X x86-64-v3 JIT (`cpu_jit_x64*.c`) or ARM64 ASM loop (`cpu_arm64_loop.S`) selected dynamically via `CPUID`/`XGETBV`; `portable` builds pure C11 only (any 64-bit LE arch); `native` adds `-march=native` |
+| `IVORY_ACCEL=...` (env var) | **`auto`** / **`jit`** (default on x86-64-v3+), `arm64_asm` (on `aarch64`), `portable`, legacy aliases `avx2` / `v3` / `avx512` (-> `jit`) & `avx2_c` / `v3_c` / `avx512_c` / `neon_c` (-> `portable`) | Overrides runtime tier selection at startup (useful for lockstep A/B verification and benchmarking) |
 
 ### Tier Breakdown (`IvoryAccelTier`)
 | Enum Value | Name | `IVORY_ACCEL` | Page Decode | Execution Loop | Host Requirement |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| `0` | `IVORY_ACCEL_PORTABLE64` | `portable` | Scalar C11 | C11 computed-goto (`cpu_run_threaded`) | Any 64-bit LE CPU & OS (`x86_64`, `aarch64`, `riscv64`) |
-| `1` | `IVORY_ACCEL_AVX2_C` | `avx2_c`, `v3_c` *(alias: `avx512_c`)* | AVX2 (`cpu_v3_avx2.c`) | C11 computed-goto (`cpu_run_threaded`) | x86-64-v3 (`AVX2`, `BMI1/2`, `LZCNT`, `POPCNT`, `MOVBE`, OS `XMM`/`YMM`) |
-| `2` | `IVORY_ACCEL_AVX2_ASM` | `avx2`, `v3` *(alias: `avx512`)* | AVX2 (`cpu_v3_avx2.c`) | Pure-GPR x86-64-v3 ASM (`cpu_zen4_loop.S`) | x86-64-v3 (Linux SysV & Windows x64) |
-| `3..4` | *(reserved)* | — | — | Retired AVX-512 tiers (enum values preserved for ABI compatibility) | — |
-| `5` | `IVORY_ACCEL_JIT_X64` | `auto`, `jit` | AVX2 (`cpu_v3_avx2.c`) | Strict-W^X basic-block x86-64-v3 JIT (`cpu_jit_x64*.c`) | x86-64-v3 + W^X `ivory_jit_probe_wx()` pass |
-| `6` | `IVORY_ACCEL_ARM64_NEON_C` | `neon_c` | NEON (`cpu_arm64_neon.c`) | C11 computed-goto (`cpu_run_threaded`) | ARMv8.0-A (`aarch64`) |
-| `7` | `IVORY_ACCEL_ARM64_ASM` | `auto`, `arm64_asm` | NEON (`cpu_arm64_neon.c`) | ARM64 ASM hot loop (`cpu_arm64_loop.S`) | ARMv8.0-A (`aarch64` Linux & macOS) |
+| `0` | `IVORY_ACCEL_PORTABLE64` | `portable` *(aliases: `avx2_c`, `v3_c`, `avx512_c`, `neon_c`)* | Scalar C11 | C11 computed-goto (`cpu_run_threaded`) | Any 64-bit LE CPU & OS (`x86_64`, `aarch64`, `riscv64`) |
+| `1..4` | *(reserved)* | — | — | Retired SIMD/ASM tiers (enum values preserved for ABI compatibility) | — |
+| `5` | `IVORY_ACCEL_JIT_X64` | `auto`, `jit` *(aliases: `avx2`, `v3`, `avx512`)* | Scalar C11 | Strict-W^X basic-block x86-64-v3 JIT (`cpu_jit_x64*.c`) | x86-64-v3 + W^X `ivory_jit_probe_wx()` pass |
+| `6` | *(reserved)* | — | — | Retired NEON-C tier (enum value preserved for ABI compatibility) | — |
+| `7` | `IVORY_ACCEL_ARM64_ASM` | `auto`, `arm64_asm` | Scalar C11 | ARM64 ASM hot loop (`cpu_arm64_loop.S`) | ARMv8.0-A (`aarch64` Linux & macOS) |
 
-All active tiers use the inlined scalar `ivory_pht_hash()` and 4-lane `pht_probe_bucket()` in `mem.c`. When `IVORY_ACCEL` is unset or `auto`, `ivory_host_select_tier()` picks `JIT_X64` on x86-64-v3 hosts where `ivory_jit_probe_wx()` succeeds (falling back to `AVX2_ASM`, then `PORTABLE64`), or `ARM64_ASM` on `aarch64` hosts (falling back to `PORTABLE64`).
+All active tiers use the inlined scalar `ivory_pht_hash()` and 4-lane `pht_probe_bucket()` in `mem.c` and the canonical scalar cold-page decoder in `cpu_decode.c`. When `IVORY_ACCEL` is unset or `auto`, `ivory_host_select_tier()` picks `JIT_X64` on x86-64-v3 hosts where `ivory_jit_probe_wx()` succeeds (falling back to `PORTABLE64`), or `ARM64_ASM` on `aarch64` hosts (falling back to `PORTABLE64`).
 
 ---
 

@@ -447,7 +447,7 @@ typedef struct PvRpcHostStats {
     uint64_t dma_bytes_written;
     uint64_t sandbox_rejections;
     char     host_fs_root[256];
-    char     sidecar_endpoint[EMU_IPC_PATH_CAP];
+    char     sidecar_endpoint[256U];
 } PvRpcHostStats;
 
 PvRpcHost *pv_rpc_host_create(const PvRpcHostConfig *cfg, char *err_buf, size_t err_cap);

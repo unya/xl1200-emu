@@ -28,7 +28,6 @@
 #  endif
 #endif
 
-#include "emu_ipc.h"
 #include "ivory_hw.h"
 
 #include <stdbool.h>
@@ -107,54 +106,9 @@ typedef struct Pit8254              Pit8254;
 typedef struct VmeBus               VmeBus;
 typedef struct MerlinEsdi           MerlinEsdi;
 typedef struct MerlinIoBoard        MerlinIoBoard;
-typedef struct IfepImage            IfepImage;
 typedef struct IvoryCoreApi         IvoryCoreApi;
 typedef struct IvoryCoreLoader      IvoryCoreLoader;
 typedef struct IvoryCheckpointStore IvoryCheckpointStore;
-
-/* ========================================================================== *
- * 3. IFEP PROM LOADER STRUCTURES & API (loader.c)                            *
- * ========================================================================== */
-
-#define IFEP_MAGIC_PREFIX_LEN 9U /* "IFEP prom" followed by LE u32 version at byte 9 */
-#define IFEP_MAGIC_LEN    10U
-#define IFEP_HEADER_WORDS 5U
-#define IFEP_HEADER_BYTES 30U
-#define IFEP_MAX_SECTIONS 64U
-#define IFEP_SENTINEL     UINT32_C(0xFFFFFFFF)
-#define IFEP_ROM_CHIP_BYTES 65536U    /* one 27C512 Boot PROM EPROM */
-#define IFEP_ROM_LO_PART    "115988"  /* low-half chip part number  */
-#define IFEP_ROM_HI_PART    "115989"  /* high-half chip part number */
-
-typedef struct IfepSection {
-    uint32_t   vma_base;
-    uint32_t   word_count;
-    uint32_t   checksum;
-    IvoryWord *words;
-} IfepSection;
-
-struct IfepImage {
-    char        magic[IFEP_MAGIC_LEN + 1U];
-    uint32_t    prom_version; /* LE u32 at byte offset 9 (e.g. 330 for fep330/rom.dump) */
-    uint32_t    header_words[IFEP_HEADER_WORDS];
-    IfepSection sections[IFEP_MAX_SECTIONS];
-    size_t      num_sections;
-    size_t      total_words;
-    uint32_t    entry_vma;
-    bool        checksums_verified;
-};
-
-IvoryStatus      ifep_load_file(const char *path, IfepImage *out);
-IvoryStatus      ifep_load_buffer(const uint8_t *buf, size_t len, IfepImage *out);
-/* Load a Boot PROM from either one combined IFEP image (hi_path NULL/empty) or
- * two raw EPROM chip dumps (115988 low + 115989 high) joined in order. A lone
- * 64 KiB low-chip dump is auto-paired with its 115989 sibling file. */
-IvoryStatus      ifep_load_rom_files(const char *lo_path, const char *hi_path, IfepImage *out);
-/* ".../115988-e.bin" -> ".../115989-e.bin" if that file exists (case variants tried). */
-bool             ifep_guess_rom_hi_path(const char *lo_path, char *out, size_t cap);
-void             ifep_free(IfepImage *img);
-IvoryStatus      ifep_install(const IfepImage *img, IvoryMem *mem);
-const IvoryWord *ifep_lookup_vma(const IfepImage *img, uint32_t vma);
 
 /* ========================================================================== *
  * 4. MOSTEK MK48T02 NVRAM & TOD CLOCK (nvram_mk48t02.c)                      *
@@ -519,124 +473,6 @@ void        console_hw_set_serial_callbacks(Xl1200Console *con, const Xl1200Seri
 bool        console_hw_push_serial_rx(Xl1200Console *con, uint8_t channel, uint8_t byte_val);
 bool        console_hw_pop_serial_tx(Xl1200Console *con, uint8_t channel, uint8_t *out_byte);
 
-typedef struct Xl1200VideoRec {
-    FILE     *fp;
-    bool      active;
-    uint32_t  fps;
-    uint32_t  frame_interval_us;
-    uint32_t  width;
-    uint32_t  height;
-    uint64_t  next_capture_us;
-    bool      has_last_us;
-    uint32_t  last_clock_us;
-    uint64_t  virtual_us;
-    uint64_t  frames_written;
-    uint32_t *argb_buf;
-    uint8_t  *y_buf;
-    uint8_t  *u_buf;
-    uint8_t  *v_buf;
-    void     *worker;
-    char      path[512];
-    void     *audio_host;          /* Optional Xl1200Audio * for synchronized .wav sidecar */
-    bool      record_audio;        /* True when .wav sidecar recording is enabled */
-    char      wav_path[512];       /* Companion .wav path derived from path */
-    uint32_t  target_head;         /* 0 = B&W console, 1..8 = VME color head */
-    bool    (*color_render_cb)(void *ctx, uint32_t head_idx,
-                               uint32_t *dst_argb, uint32_t *out_w, uint32_t *out_h,
-                               uint32_t max_pixels);
-    void     *color_render_ctx;
-} Xl1200VideoRec;
-
-#define SDL_CONSOLE_MAX_COLOR_HEADS 8U
-
-typedef enum Xl1200ScaleMode {
-    XL1200_SCALE_NEAREST = 0,
-    XL1200_SCALE_LINEAR  = 1,
-    XL1200_SCALE_INTEGER = 2
-} Xl1200ScaleMode;
-
-typedef enum Xl1200CrtMode {
-    XL1200_CRT_OFF       = 0,
-    XL1200_CRT_SUBTLE    = 1,
-    XL1200_CRT_AUTHENTIC = 2
-} Xl1200CrtMode;
-
-typedef enum Xl1200ReleaseHotkey {
-    XL1200_RELEASE_RCTRL      = 0,
-    XL1200_RELEASE_RALT       = 1,
-    XL1200_RELEASE_CTRL_ALT   = 2,
-    XL1200_RELEASE_F12        = 3,
-    XL1200_RELEASE_SCROLLLOCK = 4
-} Xl1200ReleaseHotkey;
-
-IvoryStatus sdl_console_open(Xl1200Console *con, const char *title);
-void        sdl_console_close(Xl1200Console *con);
-bool        sdl_console_prepare_frame(Xl1200Console *con, const IvoryMem *mem);
-void        sdl_console_flush_present(Xl1200Console *con, bool texture_dirty);
-void        sdl_console_present(Xl1200Console *con, const IvoryMem *mem);
-void        sdl_console_set_color_enabled(Xl1200Console *con, bool enabled);
-bool        sdl_console_is_color_visible(const Xl1200Console *con);
-void        sdl_console_set_color_visible(Xl1200Console *con, bool visible);
-void        sdl_console_present_color(Xl1200Console *con, const uint32_t *rgba,
-                                      uint32_t width, uint32_t height,
-                                      bool video_on, const char *label);
-void        sdl_console_set_color_head_enabled(Xl1200Console *con, uint32_t head_idx, bool enabled);
-bool        sdl_console_is_color_head_visible(const Xl1200Console *con, uint32_t head_idx);
-void        sdl_console_set_color_head_visible(Xl1200Console *con, uint32_t head_idx, bool visible);
-uint32_t   *sdl_console_acquire_color_head_buf(Xl1200Console *con, uint32_t head_idx,
-                                               uint32_t width, uint32_t height);
-void        sdl_console_present_color_head(Xl1200Console *con, uint32_t head_idx,
-                                           const uint32_t *rgba,
-                                           uint32_t width, uint32_t height,
-                                           bool video_on, const char *label);
-void        sdl_console_set_color_primary(Xl1200Console *con, bool color_primary);
-bool        sdl_console_is_color_primary(const Xl1200Console *con);
-void        sdl_console_set_bw_visible(Xl1200Console *con, bool visible);
-bool        sdl_console_is_bw_visible(const Xl1200Console *con);
-void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
-                                      uint32_t *dst_argb, uint32_t width,
-                                      uint32_t total_height);
-void        sdl_console_poll_events(Xl1200Console *con);
-int         sdl_console_scancode_to_symbolics_key(uint32_t sdl_scancode);
-
-typedef enum Xl1200MediaOp {
-    XL1200_MEDIA_NONE = 0,
-    XL1200_MEDIA_ATTACH_CDROM = 1,
-    XL1200_MEDIA_ATTACH_TAPE_RW = 2,
-    XL1200_MEDIA_ATTACH_TAPE_RO = 3,
-    XL1200_MEDIA_CREATE_TAPE_RW = 4,
-    XL1200_MEDIA_DETACH = 5
-} Xl1200MediaOp;
-
-typedef struct Xl1200UiCallbacks {
-    void *ctx;
-    void (*on_media_request)(void *ctx, Xl1200MediaOp op, uint8_t target_id, const char *path);
-    void (*on_keymap_changed)(void *ctx, uint32_t keymap_id);
-    void (*on_power_reset)(void *ctx);
-} Xl1200UiCallbacks;
-
-void        sdl_console_set_ui_callbacks(Xl1200Console *con, const Xl1200UiCallbacks *cb);
-void        sdl_console_set_keymap(Xl1200Console *con, uint32_t keymap_id);
-uint32_t    sdl_console_get_keymap(const Xl1200Console *con);
-void        sdl_console_set_media_label(Xl1200Console *con, uint8_t target_id, const char *path_or_null);
-/* Status bar shows "POWER OFF" until the machine is first powered on (GUI). */
-void                sdl_console_set_powered_off(Xl1200Console *con, bool powered_off);
-
-void                sdl_console_set_scale_mode(Xl1200Console *con, Xl1200ScaleMode mode);
-Xl1200ScaleMode     sdl_console_get_scale_mode(const Xl1200Console *con);
-void                sdl_console_resize_native_1x(Xl1200Console *con);
-void                sdl_console_set_crt_mode(Xl1200Console *con, Xl1200CrtMode mode);
-Xl1200CrtMode       sdl_console_get_crt_mode(const Xl1200Console *con);
-void                sdl_console_set_release_hotkey(Xl1200Console *con, Xl1200ReleaseHotkey hk);
-Xl1200ReleaseHotkey sdl_console_get_release_hotkey(const Xl1200Console *con);
-const char         *sdl_console_release_hotkey_label(Xl1200ReleaseHotkey hk);
-
-IvoryStatus video_rec_start(Xl1200VideoRec *rec, const char *path, uint32_t fps,
-                            Xl1200Console *con, const IvoryMem *mem, uint32_t cur_clock_us);
-void        video_rec_maybe_capture(Xl1200VideoRec *rec, Xl1200Console *con,
-                                    const IvoryMem *mem, uint32_t cur_clock_us);
-void        video_rec_stop(Xl1200VideoRec *rec, Xl1200Console *con, const IvoryMem *mem);
-
 /* ========================================================================== *
  * 7. INTEL 82586 ETHERNET, 82C54 PIT & MERLIN-II MOTHERBOARD (merlin.c)      *
  * ========================================================================== */
@@ -708,91 +544,6 @@ void        eth_82586_write_ctrl(Eth82586 *eth, uint32_t ctrl_val,
                                  IvoryWord *io_sram, uint32_t io_sram_words);
 void        eth_82586_poll_rx(Eth82586 *eth, IvoryWord *io_sram, uint32_t io_sram_words);
 bool        eth_82586_irq_pending(const Eth82586 *eth);
-
-/* Shell Linux TAP / AF_PACKET networking (eth_tap_linux.c) */
-typedef struct EthTapBackend EthTapBackend;
-
-EthTapBackend *eth_tap_linux_open_tap(const char *ifname, char *err_buf, size_t err_cap);
-EthTapBackend *eth_tap_linux_open_packet(const char *ifname, char *err_buf, size_t err_cap);
-void           eth_tap_linux_fill_callbacks(EthTapBackend *tap, EthHostCallbacks *out_cb);
-const char    *eth_tap_linux_summary(const EthTapBackend *tap);
-bool           eth_tap_linux_has_rx(const EthTapBackend *tap);
-void           eth_tap_linux_close(EthTapBackend *tap);
-
-/* Shell user-mode TCP/IP NAT networking (eth_slirp.c) */
-typedef struct EthSlirpBackend EthSlirpBackend;
-
-typedef struct EthSlirpHostFwd {
-    bool     is_udp;
-    char     host_addr[64];
-    uint16_t host_port;
-    char     guest_addr[64];
-    uint16_t guest_port;
-} EthSlirpHostFwd;
-
-typedef struct EthSlirpConfig {
-    const char            *net_cidr; /* NULL -> "10.0.2.0/24" */
-    const EthSlirpHostFwd *hostfwds;
-    size_t                 num_hostfwds;
-} EthSlirpConfig;
-
-bool             eth_slirp_parse_hostfwd(const char *spec, EthSlirpHostFwd *out);
-EthSlirpBackend *eth_slirp_create(const EthSlirpConfig *cfg, char *err_buf, size_t err_cap);
-void             eth_slirp_destroy(EthSlirpBackend *slirp);
-void             eth_slirp_fill_callbacks(EthSlirpBackend *slirp, EthHostCallbacks *out_cb);
-const char      *eth_slirp_summary(const EthSlirpBackend *slirp);
-
-/* Host network interface enumeration entry (eth_pcap.c / eth_tap_win.c) */
-typedef struct EthIfInfo {
-    char name[128];
-    char description[192];
-    bool is_loopback;
-} EthIfInfo;
-
-/* Shell Chaosnet-over-UDP (cbridge / CHUDP) networking (eth_chaos_udp.c) */
-typedef struct EthChaosUdp EthChaosUdp;
-
-EthChaosUdp *eth_chaos_udp_open(const char *host_port, const uint8_t guest_mac[6],
-                                char *err_buf, size_t err_cap);
-void         eth_chaos_udp_close(EthChaosUdp *c);
-void         eth_chaos_udp_callbacks(EthChaosUdp *c, EthHostCallbacks *out_cb);
-bool         eth_chaos_udp_has_rx(EthChaosUdp *c);
-uint16_t     eth_chaos_udp_local_port(const EthChaosUdp *c);
-const char  *eth_chaos_udp_summary(const EthChaosUdp *c);
-
-/* Shell EtherType multiplexer: IP (slirp) + Chaosnet (CHUDP) (eth_mux.c) */
-typedef struct EthMux EthMux;
-
-EthMux *eth_mux_create(const EthHostCallbacks *ip_cb,
-                       bool (*ip_has_rx)(void *ctx),
-                       const EthHostCallbacks *chaos_cb,
-                       bool (*chaos_has_rx)(void *ctx));
-void    eth_mux_destroy(EthMux *m);
-void    eth_mux_callbacks(EthMux *m, EthHostCallbacks *out_cb);
-bool    eth_mux_has_rx(EthMux *m);
-
-/* Shell dynamically-loaded libpcap / Npcap backend (eth_pcap.c) */
-typedef struct EthPcap EthPcap;
-
-EthPcap    *eth_pcap_open(const char *ifname, const uint8_t guest_mac[6],
-                          char *err_buf, size_t err_cap);
-void        eth_pcap_close(EthPcap *p);
-void        eth_pcap_callbacks(EthPcap *p, EthHostCallbacks *out_cb);
-bool        eth_pcap_has_rx(EthPcap *p);
-const char *eth_pcap_summary(const EthPcap *p);
-size_t      eth_pcap_list_interfaces(EthIfInfo *out, size_t cap,
-                                     char *err_buf, size_t err_cap);
-
-/* Shell Windows TAP-Windows6 L2 adapter backend (eth_tap_win.c) */
-typedef struct EthTapWin EthTapWin;
-
-EthTapWin  *eth_tap_win_open(const char *ifname, char *err_buf, size_t err_cap);
-void        eth_tap_win_close(EthTapWin *t);
-void        eth_tap_win_callbacks(EthTapWin *t, EthHostCallbacks *out_cb);
-bool        eth_tap_win_has_rx(EthTapWin *t);
-const char *eth_tap_win_summary(const EthTapWin *t);
-size_t      eth_tap_win_list_adapters(EthIfInfo *out, size_t cap,
-                                      char *err_buf, size_t err_cap);
 
 typedef struct Pit8254Channel {
     uint16_t count;
@@ -918,6 +669,7 @@ bool        vme_bus_slave_write32(VmeBus *bus, uint32_t word_offset, uint32_t va
 void        vme_bus_raise_slave_irq(VmeBus *bus);
 uint32_t    vme_bus_pending_merlin_irqs(const VmeBus *bus);
 void        vme_bus_refresh_irqs(MerlinBoard *board);
+void        vme_bus_notify_irq_change(MerlinBoard *board);
 void        vme_bus_rebind_ops(VmeBus *bus);
 uint32_t    vme_bus_shuffle32(uint32_t val, uint32_t mode);
 
@@ -1125,6 +877,8 @@ void        merlin_set_mac(MerlinBoard *board, const uint8_t mac[6]);
 void        merlin_set_identity(MerlinBoard *board, const MerlinIdentityConfig *cfg);
 void        merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us);
 void        merlin_service_dma(MerlinBoard *board, IvoryCpu *cpu);
+void        merlin_recompute_id_checksum(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE]);
+void        merlin_build_id_rom(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE], uint8_t slot);
 void        merlin_refresh_irq_cache(MerlinBoard *board);
 uint64_t    merlin_us_until_next_timer_irq(const MerlinBoard *board);
 bool        merlin_irq_asserted(const MerlinBoard *board);
@@ -1178,37 +932,23 @@ _Static_assert(sizeof(IvoryMapCacheEntry) == 24U,
 
 typedef enum IvoryAccelTier {
     IVORY_ACCEL_PORTABLE64   = 0, /* Pure C11 scalar decode + C threaded loop */
-    IVORY_ACCEL_AVX2_C       = 1, /* x86-64-v3 AVX2 decode + C threaded loop */
-    IVORY_ACCEL_AVX2_ASM     = 2, /* x86-64-v3 AVX2 decode + x64-v3 ASM hot loop */
-    /* 3..4 reserved (retired AVX-512 tiers; ABI v5 enum values preserved) */
-    IVORY_ACCEL_JIT_X64      = 5, /* W^X basic-block x86-64-v3 JIT + AVX2 decode */
-    IVORY_ACCEL_ARM64_NEON_C = 6, /* ARMv8.0-A NEON decode + C threaded loop */
-    IVORY_ACCEL_ARM64_ASM    = 7  /* ARMv8.0-A NEON decode + ARM64 ASM hot loop */
+    /* 1..4 reserved (retired SIMD decode / AVX2-ASM / AVX-512 tiers) */
+    IVORY_ACCEL_JIT_X64      = 5, /* W^X basic-block x86-64-v3 JIT + scalar decode */
+    /* 6 reserved (retired NEON-C decode tier) */
+    IVORY_ACCEL_ARM64_ASM    = 7  /* Scalar decode + ARM64 ASM hot loop */
 } IvoryAccelTier;
 
 static inline bool ivory_accel_uses_asm(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_AVX2_ASM ||
-           tier == (uint8_t)IVORY_ACCEL_ARM64_ASM;
+    return tier == (uint8_t)IVORY_ACCEL_ARM64_ASM;
 }
 
 static inline bool ivory_accel_uses_jit(uint8_t tier) {
     return tier == (uint8_t)IVORY_ACCEL_JIT_X64;
 }
 
-static inline bool ivory_accel_uses_avx2(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_AVX2_C || tier == (uint8_t)IVORY_ACCEL_AVX2_ASM;
-}
-
-static inline bool ivory_accel_uses_neon(uint8_t tier) {
-    return tier == (uint8_t)IVORY_ACCEL_ARM64_NEON_C || tier == (uint8_t)IVORY_ACCEL_ARM64_ASM;
-}
-
 static inline const char *ivory_accel_tier_name(uint8_t tier) {
     switch ((IvoryAccelTier)tier) {
-    case IVORY_ACCEL_AVX2_C:       return "avx2_c";
-    case IVORY_ACCEL_AVX2_ASM:     return "avx2";
     case IVORY_ACCEL_JIT_X64:      return "jit";
-    case IVORY_ACCEL_ARM64_NEON_C: return "neon_c";
     case IVORY_ACCEL_ARM64_ASM:    return "arm64_asm";
     case IVORY_ACCEL_PORTABLE64:
     default:                       return "portable";
@@ -1251,23 +991,6 @@ typedef enum IvoryHandlerId {
     HANDLER_MOVEM_LP                       = 281,
     HANDLER_MOVEM_SP_IDX                   = 282,
     HANDLER_SPEC_END                       = 282,
-
-    /* 283..295: Stage 2 (Option B) decode-time superinstructions */
-    HANDLER_SUPER_START                    = 283,
-    HANDLER_SUPER_PUSH_FP_PUSH_FP          = 283,
-    HANDLER_SUPER_PUSH_FP_LDB              = 284,
-    HANDLER_SUPER_PUSH_FP_PTR_PLUS         = 285,
-    HANDLER_SUPER_PUSH_FP_TYPE_MEMBER      = 286,
-    HANDLER_SUPER_PUSH_FP_BR_FALSE         = 287,
-    HANDLER_SUPER_PUSH_FP_SET_TAG          = 288,
-    HANDLER_SUPER_TYPE_MEMBER_BR_FALSE     = 289,
-    HANDLER_SUPER_EQ_BR_FALSE              = 290,
-    HANDLER_SUPER_LESSP_BR_FALSE           = 291,
-    HANDLER_SUPER_LESSP_BR_TRUE            = 292,
-    HANDLER_SUPER_EQ_NP_BR_TRUE_XPOP       = 293,
-    HANDLER_SUPER_ZEROP_BR_FALSE           = 294,
-    HANDLER_SUPER_BLOCK1_WRITE_PAIR        = 295,
-    HANDLER_SUPER_END                      = 295,
 
     HANDLER_TABLE_SIZE                     = 512
 } IvoryHandlerId;
@@ -1392,7 +1115,6 @@ void              ivory_dcache_flush(IvoryDcache *dcache);
 bool              ivory_dcache_invalidate_oldspace(IvoryDcache *dcache,
                                                    bool zone_changed,
                                                    bool eph_changed);
-void              ivory_decode_fuse_superinsns(IvoryDecodedPage *dp);
 void              ivory_decode_page_scalar(IvoryDecodedPage *dp, uint32_t ppn_tag,
                                            const IvoryWord *raw_page,
                                            uint32_t zone_oldspace,
@@ -1402,17 +1124,9 @@ IvoryDecodedPage *ivory_dcache_lookup_or_decode(IvoryDcache *dcache, uint32_t pp
                                                 uint32_t zone_oldspace,
                                                 uint32_t ephemeral_oldspace);
 
-/* Runtime CPUID/XGETBV / ARM64 dispatch & SIMD page decoders (cpu_v3_avx2.c, cpu_arm64_neon.c) */
+/* Runtime CPUID/XGETBV / ARM64 dispatch (jit_x64_arena.c) */
 uint8_t           ivory_host_select_tier(void);
 uint8_t           ivory_host_select_decode_tier(void);
-void              ivory_decode_page_avx2(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                                         const IvoryWord *raw_page,
-                                         uint32_t zone_oldspace,
-                                         uint32_t ephemeral_oldspace);
-void              ivory_decode_page_neon(IvoryDecodedPage *dp, uint32_t ppn_tag,
-                                         const IvoryWord *raw_page,
-                                         uint32_t zone_oldspace,
-                                         uint32_t ephemeral_oldspace);
 
 typedef struct IvoryWatchpoint {
     bool     active;
@@ -1854,103 +1568,6 @@ void ivory_alu_eval_op(const IvoryCpu *cpu, IvoryWord op1, IvoryWord op2,
 bool ivory_alu_eval_condition(const IvoryCpu *cpu, IvoryWord op1, IvoryWord op2,
                               const IvoryAluResult *ar);
 void ivory_alu_commit_side_effects(IvoryCpu *cpu, const IvoryAluResult *ar);
-
-/* ========================================================================== *
- * 10. LIVE DEBUG & PUPPET CONTROL SERVER (debug_ctl.c)                       *
- * ========================================================================== */
-
-#define DEBUG_CTL_MAX_CLIENTS     8U
-#define DEBUG_CTL_MAX_BREAKPOINTS 8U
-#define DEBUG_CTL_PATH_CAP        256U
-
-typedef struct DebugCtlSink {
-    bool (*write)(void *ctx, const char *buf, size_t len);
-    void  *ctx;
-} DebugCtlSink;
-
-typedef struct DebugCtlClient {
-    EmuEndpoint ep;
-    char        rx_buf[4096];
-    size_t      rx_len;
-} DebugCtlClient;
-
-typedef struct DebugCtlServer {
-    EmuLocalServer        local_listener;
-    EmuTcpListener        tcp_listener;
-    char                  sock_path[DEBUG_CTL_PATH_CAP];
-    char                  tcp_listen_spec[DEBUG_CTL_PATH_CAP];
-    bool                  active;
-    bool                  paused;
-    bool                  quit_requested;
-    uint64_t              step_budget;
-    uint32_t              breakpoints[DEBUG_CTL_MAX_BREAKPOINTS];
-    size_t                num_breakpoints;
-    bool                  break_hit;
-    uint32_t              break_hit_vma;
-    DebugCtlClient        clients[DEBUG_CTL_MAX_CLIENTS];
-    IvoryCoreLoader      *core;
-    IvoryCheckpointStore *ckpts;
-    bool                  realtime_clock;
-    uint64_t              rt_last_ns;
-    uint64_t              rt_rem_ns;
-    uint64_t              rt_pending_us;
-    bool                  mouse_capture_mode;
-    bool                  overscan_trim;
-    bool                  idle_yield_enabled;
-    bool                  state_mlocked;
-    uint64_t              idle_yield_count;
-    uint64_t              idle_yield_us;
-    const char           *boot_rom_path;
-    const char           *boot_rom_hi_path; /* optional 115989 high chip */
-    const char           *boot_kernel_path;
-    bool                  powered_off;      /* GUI: no firmware loaded until Power On */
-    uint32_t              boot_entry_vma;
-    Xl1200VideoRec        video_rec;
-    void                 *serial_host; /* Xl1200SerialHost * (shell-owned) */
-    void                 *audio_host;  /* Xl1200Audio * (shell-owned) */
-    void                 *pv_rpc_host; /* PvRpcHost * (shell-owned) */
-    char                  scsi_base_paths[WD33C93_MAX_TARGETS][512];
-    char                  scsi_overlay_paths[WD33C93_MAX_TARGETS][512];
-} DebugCtlServer;
-
-void        debug_ctl_init(DebugCtlServer *srv);
-void        debug_ctl_set_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu, bool enabled);
-void        debug_ctl_clock_reset_anchor(DebugCtlServer *srv);
-void        debug_ctl_pump_realtime_clock(DebugCtlServer *srv, IvoryCpu *cpu,
-                                          MerlinBoard *board, const IvoryCoreApi *api);
-IvoryStatus debug_ctl_open(DebugCtlServer *srv, const char *sock_path);
-IvoryStatus debug_ctl_open_tcp(DebugCtlServer *srv, const char *addr_port,
-                               char *err_buf, size_t err_cap);
-uint16_t    debug_ctl_tcp_port(const DebugCtlServer *srv);
-void        debug_ctl_close(DebugCtlServer *srv);
-bool        debug_ctl_has_breakpoint(const DebugCtlServer *srv, uint32_t vma);
-bool        debug_ctl_exec(DebugCtlServer *srv, const DebugCtlSink *sink, const char *line,
-                           IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
-                           bool sdl_opened, bool batch_mode);
-IvoryStatus debug_ctl_run_budget(IvoryCpu *cpu, MerlinBoard *board, IvoryMem *mem,
-                                 DebugCtlServer *dbg, uint64_t steps,
-                                 uint32_t break_vma, bool has_break,
-                                 bool sdl_opened, uint64_t *out_executed);
-bool        debug_ctl_poll(DebugCtlServer *srv, IvoryCpu *cpu,
-                           MerlinBoard *board, IvoryMem *mem,
-                           bool sdl_opened);
-IvoryStatus debug_ctl_power_reset(DebugCtlServer *srv, IvoryCpu *cpu,
-                                  MerlinBoard *board, bool unpause,
-                                  char *err_buf, size_t err_cap);
-IvoryStatus scsi_overlay_commit_to_base(DebugCtlServer *srv, MerlinBoard *board,
-                                        uint8_t target_id, char *err_buf, size_t err_cap);
-IvoryStatus scsi_overlay_reset(DebugCtlServer *srv, MerlinBoard *board,
-                               uint8_t target_id, char *err_buf, size_t err_cap);
-
-/* Shared status/VRAM/dump helpers used by both main.c and debug_ctl.c */
-const char *debug_ctl_status_name(IvoryStatus st);
-void        debug_ctl_compute_vram_metrics(const MerlinBoard *board, const IvoryMem *mem,
-                                           size_t *out_nonzero, size_t *out_nonbg,
-                                           uint64_t *out_hash);
-IvoryStatus debug_ctl_dump_vram_pbm(const char *path, const MerlinBoard *board,
-                                    const IvoryMem *mem, bool verbose);
-IvoryStatus debug_ctl_dump_panel_ppm(const char *path, Xl1200Console *con,
-                                     const IvoryMem *mem, bool verbose);
 
 #ifdef __cplusplus
 }

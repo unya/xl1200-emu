@@ -13,7 +13,7 @@
 #define IVORY_BUG_REPORT_H
 
 #include "ivory_core_api.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdbool.h>
 #include <stddef.h>

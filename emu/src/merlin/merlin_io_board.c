@@ -43,50 +43,6 @@ struct MerlinIoBoard {
     MerlinEsdi  *esdi;
 };
 
-static void io_recompute_id_checksum(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE]) {
-    uint32_t sum = 0U;
-    for (uint32_t idx = 0U; idx < 28U; idx++) {
-        uint32_t b = rom[idx];
-        uint32_t rot = idx & 7U;
-        uint32_t r = (rot == 0U) ? b : (((b << rot) | (b >> (8U - rot))) & 0xFFU);
-        sum = (sum + r) & 0xFFU;
-    }
-    rom[28] = (uint8_t)sum;
-}
-
-static void io_init_id_rom(uint8_t rom[MERLIN_IO0_ID_ROM_SIZE], uint8_t slot) {
-    memset(rom, 0, MERLIN_IO0_ID_ROM_SIZE);
-    rom[0]  = 0xAAU; /* :checkwords-1 #o252 */
-    rom[1]  = 0x55U; /* :checkwords-1 #o125 */
-    rom[2]  = 0x01U; /* :id-type */
-    rom[3]  = 0x62U; /* part number 170082 (0x00029862) LE */
-    rom[4]  = 0x98U;
-    rom[5]  = 0x02U;
-    rom[6]  = 0x00U;
-    uint32_t serial = 1200U + (uint32_t)slot;
-    rom[7]  = (uint8_t)(serial & 0xFFU);
-    rom[8]  = (uint8_t)((serial >> 8) & 0xFFU);
-    rom[9]  = (uint8_t)((serial >> 16) & 0xFFU);
-    rom[10] = (uint8_t)((serial >> 24) & 0xFFU);
-    rom[11] = 0x01U; /* manufactured rev */
-    rom[12] = 0x01U; /* functional rev */
-    rom[13] = 0x00U; /* minor rev */
-    rom[14] = 0x42U; /* mfg date 3650 days since 1982-01-01 LE */
-    rom[15] = 0x0EU;
-    rom[16] = 0x08U; /* Symbolics OUI 08:00:05 */
-    rom[17] = 0x00U;
-    rom[18] = 0x05U;
-    rom[19] = 0x00U;
-    rom[20] = 0x00U;
-    rom[21] = (uint8_t)(1U + slot); /* 02 for slot 1, 03 for slot 2 */
-    rom[22] = 0x00U;
-
-    io_recompute_id_checksum(rom);
-    rom[29] = 28U;
-    rom[30] = 0x00U;
-    rom[31] = 0xFFU;
-}
-
 static bool io_is_scsi_offset(uint32_t off) {
     return (off == IO_OFF_SCSI_CTRL) ||
            (off >= IO_OFF_SCSI_POLL_W && off <= (IO_OFF_SCSI_POLL_R + 0xFFU)) ||
@@ -110,7 +66,7 @@ static MerlinIoBoard *merlin_io_board_create(uint8_t slot) {
     io->has_scsi = (slot == 1U);
     io->has_esdi = (slot == 1U);
 
-    io_init_id_rom(io->id_rom, slot);
+    merlin_build_id_rom(io->id_rom, slot);
     eth_82586_init(&io->eth, &io->id_rom[16]);
     if (io->has_scsi) {
         scsi_wd33c93_init(&io->scsi);
@@ -384,7 +340,7 @@ void merlin_io_set_mac(MerlinBoard *board, uint8_t slot, const uint8_t mac[6]) {
     }
     MerlinIoBoard *io = board->extra_io[slot - 1U];
     memcpy(&io->id_rom[16], mac, 6U);
-    io_recompute_id_checksum(io->id_rom);
+    merlin_recompute_id_checksum(io->id_rom);
     eth_82586_set_mac(&io->eth, mac);
     memcpy(io->eth.ia_addr, mac, 6U);
 }

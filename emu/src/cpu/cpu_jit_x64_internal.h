@@ -310,11 +310,10 @@ static inline void jit_emit_jmp_intra(JitPageCtx *pc, uint16_t target_slot) {
     }
 }
 
-/* Unmask Stage 2 superinstructions (283..295) & Wave 3.2 specialized handlers (272..282) */
+/* Unmask Wave 3.2 addressing-mode specialized packed handlers (272..282) */
 static inline uint16_t jit_unmask_hid(const IvoryDecodedSlot *s) {
     uint16_t hid = s->handler_id;
-    if ((hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END) ||
-        (hid >= HANDLER_SUPER_START && hid <= HANDLER_SUPER_END)) {
+    if (hid >= HANDLER_SPEC_START && hid <= HANDLER_SPEC_END) {
         return (uint16_t)((s->imm >> 10) & 0xFFU);
     }
     return hid;

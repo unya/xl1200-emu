@@ -11,7 +11,7 @@
  *   4. SLB CRT brightness (0x90/0x91 -> 0xB0/0xB1 + sdl_console_test_brightness_mod).
  */
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "ivory_serial_host.h"
 
 #include <assert.h>

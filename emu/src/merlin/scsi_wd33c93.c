@@ -11,6 +11,7 @@
  *   - genera-original/sys.sct/lmtape/scsi-tape.lisp
  */
 
+#include "block_overlay.h"
 #include "emu_io.h"
 #include "ivory_emu.h"
 
@@ -23,7 +24,6 @@
 #define WD33C93_CDROM_RAW_2352    2352U
 #define WD33C93_CDROM_RAW_2336    2336U
 #define SCSI_OVERLAY_HEADER_SIZE 16U
-#define SCSI_OVERLAY_INIT_CAP    256U
 
 /* SIMH .tap record markers (little-endian 32-bit words) */
 #define SIMH_TAP_MARK_EOF        UINT32_C(0x00000000)
@@ -163,105 +163,51 @@ static void scsi_set_sense(ScsiDiskTarget *t, uint8_t key, uint8_t asc, uint8_t 
  * Sparse Copy-On-Write Disk Overlay Helpers                                  *
  * -------------------------------------------------------------------------- */
 
-static uint64_t overlay_hash_lba(uint64_t lba) {
-    uint64_t h = lba * UINT64_C(11400714819323198485);
-    return h ^ (h >> 32);
+static const uint8_t k_scsi_ovl_magic[8] = { 'I', 'V', 'O', 'V', 'L', '0', '0', '1' };
+static const MerlinOverlayFormat k_scsi_ovl_fmt = {
+    .magic           = k_scsi_ovl_magic,
+    .magic_len       = 8U,
+    .header_size     = SCSI_OVERLAY_HEADER_SIZE,
+    .version_off     = 0U,
+    .version_val     = 0U,
+    .block_size_off  = 8U,
+    .strict_existing = true,
+};
+
+static MerlinBlockOverlay scsi_ovl_load(const ScsiDiskTarget *t) {
+    MerlinBlockOverlay ovl;
+    ovl.table = (MerlinOverlayEntry *)t->overlay_table;
+    ovl.cap = t->overlay_cap;
+    ovl.count = t->overlay_count;
+    ovl.fp = t->overlay_fp;
+    ovl.block_size = t->block_size ? t->block_size : WD33C93_BLOCK_SIZE_BYTES;
+    ovl.enabled = t->overlay_enabled;
+    return ovl;
+}
+
+static void scsi_ovl_store(ScsiDiskTarget *t, const MerlinBlockOverlay *ovl) {
+    t->overlay_table = (ScsiOverlayEntry *)ovl->table;
+    t->overlay_cap = ovl->cap;
+    t->overlay_count = ovl->count;
+    t->overlay_fp = ovl->fp;
+    t->overlay_enabled = ovl->enabled;
 }
 
 static void overlay_free(ScsiDiskTarget *t) {
     if (t == NULL) {
         return;
     }
-    if (t->overlay_table != NULL) {
-        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
-            if (t->overlay_table[i].state == 1U && t->overlay_table[i].data != NULL) {
-                free(t->overlay_table[i].data);
-            }
-        }
-        free(t->overlay_table);
-        t->overlay_table = NULL;
-    }
-    if (t->overlay_fp != NULL) {
-        fclose(t->overlay_fp);
-        t->overlay_fp = NULL;
-    }
-    t->overlay_cap = 0U;
-    t->overlay_count = 0U;
-    t->overlay_enabled = false;
+    MerlinBlockOverlay ovl = scsi_ovl_load(t);
+    merlin_overlay_free(&ovl);
+    scsi_ovl_store(t, &ovl);
 }
 
-static ScsiOverlayEntry *overlay_find(const ScsiDiskTarget *t, uint64_t lba) {
-    if (t == NULL || t->overlay_table == NULL || t->overlay_cap == 0U) {
+static MerlinOverlayEntry *overlay_find(const ScsiDiskTarget *t, uint64_t lba) {
+    if (t == NULL) {
         return NULL;
     }
-    uint32_t mask = t->overlay_cap - 1U;
-    uint32_t slot = (uint32_t)(overlay_hash_lba(lba) & mask);
-    for (uint32_t probe = 0U; probe < t->overlay_cap; probe++) {
-        ScsiOverlayEntry *e = &t->overlay_table[slot];
-        if (e->state == 0U) {
-            return NULL;
-        }
-        if (e->state == 1U && e->lba == lba) {
-            return e;
-        }
-        slot = (slot + 1U) & mask;
-    }
-    return NULL;
-}
-
-static bool overlay_grow(ScsiDiskTarget *t) {
-    uint32_t new_cap = (t->overlay_cap == 0U) ? SCSI_OVERLAY_INIT_CAP : (t->overlay_cap * 2U);
-    ScsiOverlayEntry *new_tbl = (ScsiOverlayEntry *)calloc(new_cap, sizeof(ScsiOverlayEntry));
-    if (new_tbl == NULL) {
-        return false;
-    }
-    uint32_t mask = new_cap - 1U;
-    if (t->overlay_table != NULL) {
-        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
-            if (t->overlay_table[i].state == 1U) {
-                uint32_t slot = (uint32_t)(overlay_hash_lba(t->overlay_table[i].lba) & mask);
-                while (new_tbl[slot].state == 1U) {
-                    slot = (slot + 1U) & mask;
-                }
-                new_tbl[slot] = t->overlay_table[i];
-            }
-        }
-        free(t->overlay_table);
-    }
-    t->overlay_table = new_tbl;
-    t->overlay_cap = new_cap;
-    return true;
-}
-
-static bool overlay_put_mem(ScsiDiskTarget *t, uint64_t lba, const uint8_t *blk, uint32_t blk_sz) {
-    if (t->overlay_cap == 0U || ((t->overlay_count + 1U) * 2U >= t->overlay_cap)) {
-        if (!overlay_grow(t)) {
-            return false;
-        }
-    }
-    uint32_t mask = t->overlay_cap - 1U;
-    uint32_t slot = (uint32_t)(overlay_hash_lba(lba) & mask);
-    for (uint32_t probe = 0U; probe < t->overlay_cap; probe++) {
-        ScsiOverlayEntry *e = &t->overlay_table[slot];
-        if (e->state == 0U || e->state == 2U) {
-            uint8_t *buf = (uint8_t *)malloc(blk_sz);
-            if (buf == NULL) {
-                return false;
-            }
-            memcpy(buf, blk, blk_sz);
-            e->lba = lba;
-            e->data = buf;
-            e->state = 1U;
-            t->overlay_count++;
-            return true;
-        }
-        if (e->state == 1U && e->lba == lba) {
-            memcpy(e->data, blk, blk_sz);
-            return true;
-        }
-        slot = (slot + 1U) & mask;
-    }
-    return false;
+    MerlinBlockOverlay ovl = scsi_ovl_load(t);
+    return merlin_overlay_find(&ovl, lba);
 }
 
 static void put_le32(uint8_t dst[4], uint32_t v) {
@@ -278,35 +224,11 @@ static uint32_t get_le32(const uint8_t src[4]) {
            ((uint32_t)src[3] << 24);
 }
 
-static void put_le64(uint8_t dst[8], uint64_t v) {
-    for (uint32_t i = 0U; i < 8U; i++) {
-        dst[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
-    }
-}
-
-static uint64_t get_le64(const uint8_t src[8]) {
-    uint64_t v = 0U;
-    for (uint32_t i = 0U; i < 8U; i++) {
-        v |= ((uint64_t)src[i]) << (i * 8U);
-    }
-    return v;
-}
-
 static bool overlay_write_block(ScsiDiskTarget *t, uint64_t lba, const uint8_t *blk, uint32_t blk_sz) {
-    if (!overlay_put_mem(t, lba, blk, blk_sz)) {
-        return false;
-    }
-    if (t->overlay_fp != NULL) {
-        uint8_t lba_le[8];
-        put_le64(lba_le, lba);
-        if (emu_fseek64(t->overlay_fp, 0U, SEEK_END) != 0 ||
-            fwrite(lba_le, 1U, 8U, t->overlay_fp) != 8U ||
-            fwrite(blk, 1U, blk_sz, t->overlay_fp) != blk_sz) {
-            return false;
-        }
-        fflush(t->overlay_fp);
-    }
-    return true;
+    MerlinBlockOverlay ovl = scsi_ovl_load(t);
+    bool ok = merlin_overlay_write_block(&ovl, lba, blk, blk_sz);
+    scsi_ovl_store(t, &ovl);
+    return ok;
 }
 
 static uint32_t target_backing_stride(const ScsiDiskTarget *t, uint32_t blk_sz) {
@@ -359,7 +281,7 @@ static bool target_read_bytes(ScsiDiskTarget *t, uint64_t lba, uint32_t total_by
         if (chunk > blk_sz) {
             chunk = blk_sz;
         }
-        ScsiOverlayEntry *e = t->overlay_enabled ? overlay_find(t, cur_lba) : NULL;
+        MerlinOverlayEntry *e = t->overlay_enabled ? overlay_find(t, cur_lba) : NULL;
         if (e != NULL) {
             memcpy(dst + done, e->data, chunk);
         } else {
@@ -2454,84 +2376,13 @@ IvoryStatus scsi_wd33c93_attach_disk_overlay(Wd33c93Scsi *scsi, uint8_t target_i
         return IVORY_OK;
     }
 
-    static const uint8_t magic[8] = { 'I', 'V', 'O', 'V', 'L', '0', '0', '1' };
-    FILE *ofp = fopen(overlay_path, "r+b");
-    bool need_header = false;
-    if (ofp == NULL) {
-        ofp = fopen(overlay_path, "w+b");
-        if (ofp == NULL) {
-            scsi_detach_target(t);
-            return IVORY_ERR_IO;
-        }
-        need_header = true;
-    } else {
-        if (emu_fseek64(ofp, 0U, SEEK_END) != 0) {
-            fclose(ofp);
-            scsi_detach_target(t);
-            return IVORY_ERR_IO;
-        }
-        int64_t osz = emu_ftell64(ofp);
-        if (osz < 0 || emu_fseek64(ofp, 0U, SEEK_SET) != 0) {
-            fclose(ofp);
-            scsi_detach_target(t);
-            return IVORY_ERR_IO;
-        }
-        if (osz == 0) {
-            need_header = true;
-        } else if (osz < (int64_t)SCSI_OVERLAY_HEADER_SIZE) {
-            fclose(ofp);
-            scsi_detach_target(t);
-            return IVORY_ERR_BAD_FORMAT;
-        } else {
-            uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
-            if (fread(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, ofp) != SCSI_OVERLAY_HEADER_SIZE ||
-                memcmp(hdr, magic, 8U) != 0 ||
-                get_le32(&hdr[8]) != t->block_size) {
-                fclose(ofp);
-                scsi_detach_target(t);
-                return IVORY_ERR_BAD_FORMAT;
-            }
-            uint8_t *blk_buf = (uint8_t *)malloc(t->block_size);
-            if (blk_buf == NULL) {
-                fclose(ofp);
-                scsi_detach_target(t);
-                return IVORY_ERR_OOM;
-            }
-            uint8_t lba_le[8];
-            while (fread(lba_le, 1U, 8U, ofp) == 8U) {
-                if (fread(blk_buf, 1U, t->block_size, ofp) != t->block_size) {
-                    break;
-                }
-                if (!overlay_put_mem(t, get_le64(lba_le), blk_buf, t->block_size)) {
-                    free(blk_buf);
-                    fclose(ofp);
-                    scsi_detach_target(t);
-                    return IVORY_ERR_OOM;
-                }
-            }
-            free(blk_buf);
-            if (emu_fseek64(ofp, 0U, SEEK_END) != 0) {
-                fclose(ofp);
-                scsi_detach_target(t);
-                return IVORY_ERR_IO;
-            }
-        }
+    MerlinBlockOverlay ovl = scsi_ovl_load(t);
+    st = merlin_overlay_open_file(&ovl, overlay_path, t->block_size, &k_scsi_ovl_fmt);
+    scsi_ovl_store(t, &ovl);
+    if (st != IVORY_OK) {
+        scsi_detach_target(t);
+        return st;
     }
-
-    if (need_header) {
-        uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
-        memcpy(hdr, magic, 8U);
-        put_le32(&hdr[8], t->block_size);
-        put_le32(&hdr[12], 0U);
-        if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, ofp) != SCSI_OVERLAY_HEADER_SIZE) {
-            fclose(ofp);
-            scsi_detach_target(t);
-            return IVORY_ERR_IO;
-        }
-        fflush(ofp);
-    }
-
-    t->overlay_fp = ofp;
     return IVORY_OK;
 }
 
@@ -2552,63 +2403,19 @@ void scsi_wd33c93_detach_all(Wd33c93Scsi *scsi) {
     }
 }
 
-static int cmp_overlay_block_lba(const void *a, const void *b) {
-    const ScsiOverlayBlock *ba = (const ScsiOverlayBlock *)a;
-    const ScsiOverlayBlock *bb = (const ScsiOverlayBlock *)b;
-    if (ba->lba < bb->lba) {
-        return -1;
-    }
-    if (ba->lba > bb->lba) {
-        return 1;
-    }
-    return 0;
-}
-
 IvoryStatus scsi_wd33c93_export_overlay(const Wd33c93Scsi *scsi, uint8_t target_id,
                                         ScsiOverlayBlock **out_blocks, uint32_t *out_count) {
     if (scsi == NULL || target_id >= WD33C93_MAX_TARGETS ||
         out_blocks == NULL || out_count == NULL) {
         return IVORY_ERR_INVALID_ARG;
     }
-
-    *out_blocks = NULL;
-    *out_count = 0U;
-
-    const ScsiDiskTarget *t = &scsi->targets[target_id];
-    if (!t->attached || !t->overlay_enabled || t->overlay_table == NULL || t->overlay_count == 0U) {
+    MerlinBlockOverlay ovl = scsi_ovl_load(&scsi->targets[target_id]);
+    if (!scsi->targets[target_id].attached) {
+        *out_blocks = NULL;
+        *out_count = 0U;
         return IVORY_OK;
     }
-
-    uint32_t blk_sz = t->block_size ? t->block_size : WD33C93_BLOCK_SIZE_BYTES;
-    ScsiOverlayBlock *blocks = (ScsiOverlayBlock *)calloc(t->overlay_count, sizeof(ScsiOverlayBlock));
-    if (blocks == NULL) {
-        return IVORY_ERR_OOM;
-    }
-
-    uint32_t filled = 0U;
-    for (uint32_t i = 0U; i < t->overlay_cap && filled < t->overlay_count; i++) {
-        const ScsiOverlayEntry *e = &t->overlay_table[i];
-        if (e->state == 1U && e->data != NULL) {
-            uint8_t *copy = (uint8_t *)malloc(blk_sz);
-            if (copy == NULL) {
-                scsi_wd33c93_free_overlay_blocks(blocks, filled);
-                return IVORY_ERR_OOM;
-            }
-            memcpy(copy, e->data, blk_sz);
-            blocks[filled].lba = e->lba;
-            blocks[filled].block_size = blk_sz;
-            blocks[filled].data = copy;
-            filled++;
-        }
-    }
-
-    if (filled > 1U) {
-        qsort(blocks, filled, sizeof(ScsiOverlayBlock), cmp_overlay_block_lba);
-    }
-
-    *out_blocks = blocks;
-    *out_count = filled;
-    return IVORY_OK;
+    return merlin_overlay_export(&ovl, out_blocks, out_count);
 }
 
 void scsi_wd33c93_free_overlay_blocks(ScsiOverlayBlock *blocks, uint32_t count) {
@@ -2632,62 +2439,10 @@ IvoryStatus scsi_wd33c93_import_overlay(Wd33c93Scsi *scsi, uint8_t target_id,
         return (count == 0U) ? IVORY_OK : IVORY_ERR_INVALID_ARG;
     }
 
-    uint32_t blk_sz = t->block_size ? t->block_size : WD33C93_BLOCK_SIZE_BYTES;
-    for (uint32_t i = 0U; i < count; i++) {
-        if (blocks[i].data == NULL) {
-            return IVORY_ERR_INVALID_ARG;
-        }
-        if (blocks[i].block_size != blk_sz) {
-            return IVORY_ERR_BAD_FORMAT;
-        }
-    }
-
-    /* Replace in-memory overlay_table while preserving fp, overlay_fp, and target metadata */
-    if (t->overlay_table != NULL) {
-        for (uint32_t i = 0U; i < t->overlay_cap; i++) {
-            if (t->overlay_table[i].state == 1U && t->overlay_table[i].data != NULL) {
-                free(t->overlay_table[i].data);
-            }
-        }
-        free(t->overlay_table);
-        t->overlay_table = NULL;
-    }
-    t->overlay_cap = 0U;
-    t->overlay_count = 0U;
-
-    for (uint32_t i = 0U; i < count; i++) {
-        if (!overlay_put_mem(t, blocks[i].lba, blocks[i].data, blk_sz)) {
-            return IVORY_ERR_OOM;
-        }
-    }
-
-    /* Keep persistent on-disk overlay file coherent with imported snapshot */
-    if (t->overlay_fp != NULL) {
-        static const uint8_t magic[8] = { 'I', 'V', 'O', 'V', 'L', '0', '0', '1' };
-        uint8_t hdr[SCSI_OVERLAY_HEADER_SIZE];
-        memcpy(hdr, magic, 8U);
-        put_le32(&hdr[8], blk_sz);
-        put_le32(&hdr[12], 0U);
-
-        if (emu_fseek64(t->overlay_fp, 0U, SEEK_SET) != 0 ||
-            emu_ftruncate64(t->overlay_fp, 0U) != 0) {
-            return IVORY_ERR_IO;
-        }
-        if (fwrite(hdr, 1U, SCSI_OVERLAY_HEADER_SIZE, t->overlay_fp) != SCSI_OVERLAY_HEADER_SIZE) {
-            return IVORY_ERR_IO;
-        }
-        for (uint32_t i = 0U; i < count; i++) {
-            uint8_t lba_le[8];
-            put_le64(lba_le, blocks[i].lba);
-            if (fwrite(lba_le, 1U, 8U, t->overlay_fp) != 8U ||
-                fwrite(blocks[i].data, 1U, blk_sz, t->overlay_fp) != blk_sz) {
-                return IVORY_ERR_IO;
-            }
-        }
-        fflush(t->overlay_fp);
-    }
-
-    return IVORY_OK;
+    MerlinBlockOverlay ovl = scsi_ovl_load(t);
+    IvoryStatus st = merlin_overlay_import(&ovl, blocks, count, &k_scsi_ovl_fmt);
+    scsi_ovl_store(t, &ovl);
+    return st;
 }
 
 uint32_t scsi_wd33c93_read_port(Wd33c93Scsi *scsi, uint32_t pma) {

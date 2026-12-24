@@ -469,6 +469,9 @@ IvoryStatus    ivory_cpu_run_jit_x64_driver(IvoryCpu *cpu, uint64_t max_steps);
 uint64_t       ivory_cpu_compute_horizon_us(const IvoryCpu *cpu, const MerlinBoard *board,
                                             uint64_t flushed_us);
 void           ivory_cpu_service_kbd_nmi(IvoryCpu *cpu, MerlinBoard *board);
+IvoryStatus    ivory_cpu_run_threaded_slice(IvoryCpu *cpu, uint64_t max_steps,
+                                            uint64_t *flushed_us_io,
+                                            uint64_t *horizon_target_us_io);
 IvoryStatus    ivory_cpu_run_asm_fallback(IvoryCpu *cpu, uint64_t max_steps);
 
 /* ========================================================================== *

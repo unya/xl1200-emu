@@ -26,7 +26,7 @@
  *       uint32_t 0xFFFFFFFF (LE sentinel)
  */
 
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdio.h>
 #include <stdlib.h>

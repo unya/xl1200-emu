@@ -863,12 +863,11 @@ static void test_phase_a_fullcore_lisp_fast_cons_lockstep(void) {
      * match step-oracle bit-for-bit.
      */
     const uint8_t max_tier = ivory_host_select_tier();
-    const uint8_t dec_tier = ivory_host_select_decode_tier();
     const uint8_t tiers[5] = {
         255U, /* step oracle */
         (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1011,12 +1010,11 @@ static void test_phase_b_fullcore_mem_array_asm_lockstep(void) {
      * (ART-Q, ART-8B, ART-16B, ART-STRING, stale EVENT-COUNT) + P-DPB ephemeral barrier!
      */
     const uint8_t max_tier = ivory_host_select_tier();
-    const uint8_t dec_tier = ivory_host_select_decode_tier();
     const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1192,12 +1190,11 @@ static void test_option_a_fullcore_asm_lockstep(void) {
      *     non-3 addressing mode bits)
      */
     const uint8_t max_tier = ivory_host_select_tier();
-    const uint8_t dec_tier = ivory_host_select_decode_tier();
     const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1615,12 +1612,11 @@ static void test_option_b_fullcore_superinsns_lockstep(void) {
      * (with ephemeral_ref barrier + dcache PPN invalidation + page boundary).
      */
     const uint8_t max_tier = ivory_host_select_tier();
-    const uint8_t dec_tier = ivory_host_select_decode_tier();
     const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 
@@ -1757,12 +1753,11 @@ static void test_jit_wave2_fullcore_7tier_lockstep(void) {
      *   - OP_BLOCK_1_READ_TEST (OP1_OLDSPACEP, OP1_EPHEMERALP, RESULT_CDR_LOW)
      */
     const uint8_t max_tier = ivory_host_select_tier();
-    const uint8_t dec_tier = ivory_host_select_decode_tier();
     const uint8_t tiers[5] = {
         255U,
         (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_C   : (uint8_t)IVORY_ACCEL_PORTABLE64,
-        (dec_tier >= (uint8_t)IVORY_ACCEL_AVX2_C)   ? (uint8_t)IVORY_ACCEL_AVX2_ASM : (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
+        (uint8_t)IVORY_ACCEL_PORTABLE64,
         max_tier
     };
 

@@ -24,7 +24,7 @@
 #define IVORY_SERIAL_HOST_H
 
 #include "emu_ipc.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>

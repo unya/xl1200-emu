@@ -12,7 +12,7 @@
  */
 
 #include "emu_os.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 
 #include <stdio.h>
 #include <stdlib.h>

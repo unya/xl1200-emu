@@ -13,7 +13,7 @@
 #include "ivory_audio.h"
 #include "ivory_bug_report.h"
 #include "ivory_core_api.h"
-#include "ivory_emu.h"
+#include "ivory_shell.h"
 #include "ivory_framethrower.h"
 #include "ivory_keymap.h"
 #include "ivory_pv_host.h"
