@@ -380,22 +380,54 @@ ARM64_FUNC_BEGIN ft_asq_step_burst_arm64
     add     x13, x13, x14
     br      x13
 
-.Llog_0:  mov w8, #-1;              b .Llog_done
-.Llog_1:  and w8, w8, w11; mvn w8, w8; b .Llog_done
-.Llog_2:  orn w8, w11, w8;          b .Llog_done
-.Llog_3:  mvn w8, w8;               b .Llog_done
-.Llog_4:  orn w8, w8, w11;          b .Llog_done
-.Llog_5:  mvn w8, w11;              b .Llog_done
-.Llog_6:  eon w8, w8, w11;          b .Llog_done
-.Llog_7:  orr w8, w8, w11; mvn w8, w8; b .Llog_done
-.Llog_8:  orr w8, w8, w11;          b .Llog_done
-.Llog_9:  eor w8, w8, w11;          b .Llog_done
-.Llog_A:  mov w8, w11;              b .Llog_done
-.Llog_B:  bic w8, w11, w8;          b .Llog_done
-.Llog_C:                            b .Llog_done
-.Llog_D:  bic w8, w8, w11;          b .Llog_done
-.Llog_E:  and w8, w8, w11;          b .Llog_done
-.Llog_F:  mov w8, #0
+.Llog_0:
+    mov     w8, #-1
+    b       .Llog_done
+.Llog_1:
+    and     w8, w8, w11
+    mvn     w8, w8
+    b       .Llog_done
+.Llog_2:
+    orn     w8, w11, w8
+    b       .Llog_done
+.Llog_3:
+    mvn     w8, w8
+    b       .Llog_done
+.Llog_4:
+    orn     w8, w8, w11
+    b       .Llog_done
+.Llog_5:
+    mvn     w8, w11
+    b       .Llog_done
+.Llog_6:
+    eon     w8, w8, w11
+    b       .Llog_done
+.Llog_7:
+    orr     w8, w8, w11
+    mvn     w8, w8
+    b       .Llog_done
+.Llog_8:
+    orr     w8, w8, w11
+    b       .Llog_done
+.Llog_9:
+    eor     w8, w8, w11
+    b       .Llog_done
+.Llog_A:
+    mov     w8, w11
+    b       .Llog_done
+.Llog_B:
+    bic     w8, w11, w8
+    b       .Llog_done
+.Llog_C:
+    b       .Llog_done
+.Llog_D:
+    bic     w8, w8, w11
+    b       .Llog_done
+.Llog_E:
+    and     w8, w8, w11
+    b       .Llog_done
+.Llog_F:
+    mov     w8, #0
 
 .Llog_done:
     str     w8, [x7, x10, lsl #2]
