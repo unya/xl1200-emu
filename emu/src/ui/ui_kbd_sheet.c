@@ -386,8 +386,8 @@ void ui_kbd_sheet_draw_contents(struct mu_Context *ctx, UiKbdSheetState *state,
         (void)snprintf(hdr, sizeof(hdr), "Profile: Unknown");
     }
 
-    int hdr_widths[3] = { -280, 120, -1 };
-    mu_layout_row(ctx, 3, hdr_widths, 24);
+    int hdr_widths[2] = { -160, -1 };
+    mu_layout_row(ctx, 2, hdr_widths, 24);
     mu_label(ctx, hdr);
 
     if (state->sticky_count > 0U) {
@@ -399,23 +399,6 @@ void ui_kbd_sheet_draw_contents(struct mu_Context *ctx, UiKbdSheetState *state,
         }
     } else {
         mu_label(ctx, "Click mod to latch");
-    }
-
-    if (params->clipboard_typing_active) {
-        char stop_lbl[48];
-        (void)snprintf(stop_lbl, sizeof(stop_lbl), "Stop Typing (%zu)",
-                       params->clipboard_typing_remaining);
-        if (mu_button(ctx, stop_lbl)) {
-            if (params->out_request_stop_clipboard != NULL) {
-                *params->out_request_stop_clipboard = true;
-            }
-        }
-    } else {
-        if (mu_button(ctx, "Type Clipboard")) {
-            if (params->out_request_type_clipboard != NULL) {
-                *params->out_request_type_clipboard = true;
-            }
-        }
     }
 
     /* Graphical 88-key Symbolics keyboard area */
@@ -602,150 +585,3 @@ bool ui_kbd_sheet_draw_window(struct mu_Context *ctx, UiKbdSheetState *state,
     return false;
 }
 
-/* ========================================================================== *
- * 4. Paced "Type Clipboard into Guest" SLB Injector                          *
- * ========================================================================== */
-
-void ui_clipboard_typer_init(UiClipboardTyper *typer) {
-    if (typer == NULL) {
-        return;
-    }
-    memset(typer, 0, sizeof(*typer));
-}
-
-size_t ui_clipboard_typer_start(UiClipboardTyper *typer, const char *text,
-                                size_t len, uint32_t delay_ms) {
-    if (typer == NULL) {
-        return 0U;
-    }
-
-    bool shift_held = typer->live_shift_down;
-    typer->head = 0U;
-    typer->count = 0U;
-    typer->next_emit_ns = 0U;
-    typer->active = false;
-
-    if (text == NULL || len == 0U) {
-        return 0U;
-    }
-
-    if (delay_ms == 0U) {
-        delay_ms = UI_CLIPBOARD_DEFAULT_DELAY_MS;
-    }
-    if (delay_ms > 5000U) {
-        delay_ms = 5000U;
-    }
-
-    for (size_t i = 0U; i < len; ++i) {
-        char ch = text[i];
-
-        /* Normalize CRLF -> LF so we only emit one SLB_RETURN per line */
-        if (ch == '\r' && (i + 1U) < len && text[i + 1U] == '\n') {
-            continue;
-        }
-
-        uint8_t slb = 0U;
-        bool need_shift = false;
-        if (!ivory_keymap_ascii_to_slb(ch, &slb, &need_shift)) {
-            continue;
-        }
-
-        /* Need up to 3 slots now (optional shift + key down + key up) + 1 final shift-up reserve */
-        if (typer->count + 4U > UI_CLIPBOARD_MAX_EVENTS) {
-            break;
-        }
-
-        if (need_shift && !shift_held) {
-            typer->events[typer->count].slb_packet = ivory_keymap_slb_down_packet(SLB_LEFT_SHIFT);
-            typer->events[typer->count].delay_after_ms = (uint16_t)delay_ms;
-            typer->count++;
-            shift_held = true;
-        } else if (!need_shift && shift_held) {
-            typer->events[typer->count].slb_packet = ivory_keymap_slb_up_packet(SLB_LEFT_SHIFT);
-            typer->events[typer->count].delay_after_ms = (uint16_t)delay_ms;
-            typer->count++;
-            shift_held = false;
-        }
-
-        typer->events[typer->count].slb_packet = ivory_keymap_slb_down_packet(slb);
-        typer->events[typer->count].delay_after_ms = (uint16_t)delay_ms;
-        typer->count++;
-
-        uint32_t up_delay = delay_ms + (slb == (uint8_t)SLB_RETURN
-                                            ? UI_CLIPBOARD_RETURN_EXTRA_MS
-                                            : 0U);
-        typer->events[typer->count].slb_packet = ivory_keymap_slb_up_packet(slb);
-        typer->events[typer->count].delay_after_ms = (uint16_t)up_delay;
-        typer->count++;
-    }
-
-    if (shift_held && typer->count < UI_CLIPBOARD_MAX_EVENTS) {
-        typer->events[typer->count].slb_packet = ivory_keymap_slb_up_packet(SLB_LEFT_SHIFT);
-        typer->events[typer->count].delay_after_ms = (uint16_t)delay_ms;
-        typer->count++;
-    }
-
-    typer->active = (typer->count > 0U);
-    return typer->count;
-}
-
-bool ui_clipboard_typer_tick(UiClipboardTyper *typer, uint64_t now_ns,
-                             IvoryKeymapEmitFn emit_fn, void *emit_ctx) {
-    if (typer == NULL || !typer->active || typer->head >= typer->count) {
-        if (typer != NULL) {
-            typer->active = false;
-        }
-        return false;
-    }
-
-    if (typer->next_emit_ns != 0U && now_ns < typer->next_emit_ns) {
-        return false;
-    }
-
-    UiClipboardEvent ev = typer->events[typer->head++];
-    if (ev.slb_packet == ivory_keymap_slb_down_packet(SLB_LEFT_SHIFT)) {
-        typer->live_shift_down = true;
-    } else if (ev.slb_packet == ivory_keymap_slb_up_packet(SLB_LEFT_SHIFT)) {
-        typer->live_shift_down = false;
-    }
-
-    if (emit_fn != NULL) {
-        emit_fn(emit_ctx, ev.slb_packet);
-    }
-
-    if (typer->head >= typer->count) {
-        typer->active = false;
-        typer->next_emit_ns = 0U;
-    } else {
-        typer->next_emit_ns = now_ns + (uint64_t)ev.delay_after_ms * UINT64_C(1000000);
-    }
-    return true;
-}
-
-void ui_clipboard_typer_stop(UiClipboardTyper *typer,
-                             IvoryKeymapEmitFn emit_fn, void *emit_ctx) {
-    if (typer == NULL) {
-        return;
-    }
-    if (typer->live_shift_down) {
-        if (emit_fn != NULL) {
-            emit_fn(emit_ctx, ivory_keymap_slb_up_packet(SLB_LEFT_SHIFT));
-        }
-        typer->live_shift_down = false;
-    }
-    typer->head = 0U;
-    typer->count = 0U;
-    typer->next_emit_ns = 0U;
-    typer->active = false;
-}
-
-bool ui_clipboard_typer_active(const UiClipboardTyper *typer) {
-    return (typer != NULL) && typer->active && (typer->head < typer->count);
-}
-
-size_t ui_clipboard_typer_remaining(const UiClipboardTyper *typer) {
-    if (typer == NULL || !typer->active || typer->head >= typer->count) {
-        return 0U;
-    }
-    return typer->count - typer->head;
-}

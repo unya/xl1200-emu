@@ -136,16 +136,9 @@ typedef struct UiWorkbenchHost {
 typedef struct UiWorkbenchTestState {
     bool menubar_open;
     bool machine_setup_open;
-    bool media_manager_open;
-    bool net_serial_open;
-    bool debug_open;
-    int  debug_tab;
-    bool video_rec_open;
     bool repl_open;
     bool kbd_sheet_open;
     bool serial_term_open;
-    bool ft_panel_open;
-    bool machine_wizard_open;
     bool want_text_input;
     bool hover_any;
     bool allow_mouse_capture;
@@ -154,7 +147,6 @@ typedef struct UiWorkbenchTestState {
     bool last_is_fullscreen;
     bool audio_muted;
     uint8_t audio_volume;
-    bool video_rec_audio;
 } UiWorkbenchTestState;
 
 UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host);
@@ -165,7 +157,12 @@ bool         ui_workbench_save_bug_report(UiWorkbench *wb, const char *path,
 void         ui_workbench_fill_overlay(UiWorkbench *wb, Xl1200UiOverlay *out_ov);
 void         ui_workbench_get_state_for_test(const UiWorkbench *wb,
                                              UiWorkbenchTestState *out);
-void         ui_workbench_open_debug_tab(UiWorkbench *wb, int tab);
+bool         ui_workbench_find_label_rect(const UiWorkbench *wb, const char *label,
+                                          int *x, int *y, int *w, int *h);
+bool         ui_clone_machine_config(const struct EmuMachineConfig *src,
+                                     const char *new_name,
+                                     const char *new_nvram_path,
+                                     struct EmuMachineConfig *dst);
 
 #ifdef __cplusplus
 }

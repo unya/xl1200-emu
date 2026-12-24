@@ -4,6 +4,23 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
 
 ## [Unreleased]
 
+### Simplification Campaign: `s7` API Ownership, Always-LLE FrameThrower (Core ABI v7), 4-Window UI & `s7 Listener`
+- **CPU & Core Simplification (`emu/src/cpu/`, `emu/src/ft/`, Core ABI v7)**:
+  - Retired `cpu_zen4_loop.S`, `asm_abi.h`, `asm_x64/*`, `cpu_v3_avx2.c`, `cpu_arm64_neon.c`, and superinstruction handlers, keeping one portable C11 loop plus one optimized backend per architecture (`JIT_X64` / `ARM64_ASM`) and sharing `jit_x64_arena.c`.
+  - Retired FrameThrower HLE (`ft_hle.c`), chunky VRAM fallback, and `VFT0` v2 migration; bumped `IVORY_CORE_ABI_VERSION` `6 -> 7` and `FT_CTX_VERSION` `1 -> 2` (retaining `ft_fpu_34082.c`, `ft_fpu_jit_x64.inc`, `FTCK`, and live `libivory_core` hot-reload).
+  - Extracted shared `block_overlay.{h,c}` (fixing ESDI overlay tombstone reuse, Bug C) and ID-ROM/VME IRQ helpers; moved `video_in.c` out of `ft/`; split `ivory_shell.h`.
+- **Emacs-Style `s7` Ownership & Host-Shell Cleanup (`emu/src/shell/`)**:
+  - Embedded `emu/src/shell/prelude.scm` as the sole S-expression parser (`prefs.scm`, `(define-machine)` splicing, `(emu/format-machine-config :redact-paths ...)`, `debug_ctl` dispatch via `emu_script_dispatch_ctl()`, `(emu/actions)`, `(emu/complete)`, `(emu/help)`), deleting `ui_prefs.c` and custom C S-expr lexers.
+  - Added `$CONFIG_DIR/action-scripts/*.scm` drop-in action loading (auto-loaded in GUI mode or via `--load-user-actions`) with live reload (`Actions -> Reload Action Scripts`).
+  - Replaced `--puppet*` with `--cmd <cmds|->`, removed IVPV sidecar proxy (`PVRP`), replaced custom ZIP/DEFLATE bug reports with `ivory_bug_report_save_dir()`, and dropped `.snap` v1 load compatibility (`v2` only).
+- **4-Window `microui` UI, Upgraded `s7 Listener` & PackBits-RLE Font Atlas (`emu/src/ui/`)**:
+  - PackBits-RLE compressed all 4 font/icon alpha atlases (`16,097 -> 3,343` lines, `250 KB -> 68 KB`, SHA-256 identical).
+  - Consolidated to 4 floating windows (`Machine Setup`, `Serial Console`, `Keyboard Reference`, and upgraded pure-C11 `s7 Listener` with caret editing, history, Tab completion, paren-balance pill, transcript copy, and discoverability chips), retiring `Disk & Image Tools`, `Network & Serial`, `Debug & Snapshots`, `Video Recording`, `Machine Setup Wizard`, `FrameThrower & AVP Panel`, and `UiClipboardTyper`.
+  - Fixed **Bug F** (`ui_clone_machine_config()` preserving all 4 disk buses + corrected `IO0 Mfg/Func/Minor Rev` labels), **Bug B** (CLI `--overscan`/`--no-status-bar` overriding `prefs.scm`), **Bug E** (single redacted `(define-machine)` serializer), and **Bug G** (`scm_emu_warm_reset` audio/PV reset).
+  - Added semantic label bounding-rect capture (`ui_workbench_find_label_rect()`) so `test_ui_workbench.c` clicks by label instead of hardcoded pixel offsets.
+- **Build & Script Consolidation**:
+  - Unified `VERSION` (`0.12.3`), deleted `scripts/build.sh`, fixed `dist-win` DAG race (Bug D), added `libivory_{core,shell}_test.a`, merged scripts (`xl1200-ctl.py`, `xl1200-net.sh`, `e2e_suite.scm`), archived 12 completed plans to `docs/archive/plans/`, and removed orphan headers (Bug H) and Rust relics.
+
 ### Workbench UI Overhaul, Multi-Head Color, ARM64 + NEON, Networking + `gns`, ESDI/Multi-IO & Boot PROM v1.2
 - **SDL3 + `microui` UI QoL Overhaul & Simultaneous Color Windows (`emu/src/ui/`)**:
   - Added 2× HiDPI antialiased Inter font & icon atlases with linear scaling, display scaling modes, B&W CRT mode, interactive Symbolics keymap pad, Machine Setup Wizard, built-in Serial Terminal, FrameThrower/AVP control panel, and persistent UI preferences.

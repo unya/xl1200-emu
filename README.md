@@ -21,11 +21,11 @@ The emulated platform covers the Merlin-II motherboard (with sparse expansion me
 
 ## Features
 
-- **4-tier CPU execution & live hot-reload**: Runs Ivory Rev 4/4A code via a strict-W^X x86-64 JIT (~111–122 MIPS on Genera 8.3), pure-GPR x86-64-v3 assembly, ARMv8.0-A + NEON assembly, AVX2 page decoding, or a portable C11 loop. The stateless `libivory_core` shared library (ABI v6, zero writable `.data`/`.bss`) hot-reloads without rebooting Genera. Details: [`docs/emulator/core-and-acceleration.md`](docs/emulator/core-and-acceleration.md).
+- **Dual-tier CPU execution & live hot-reload**: Runs Ivory Rev 4/4A code via a strict-W^X x86-64 JIT (~111–122 MIPS on Genera 8.3), ARMv8.0-A assembly (`cpu_arm64_loop.S`), or a portable C11 loop. The stateless `libivory_core` shared library (ABI v7, zero writable `.data`/`.bss`) hot-reloads without rebooting Genera. Details: [`docs/emulator/core-and-acceleration.md`](docs/emulator/core-and-acceleration.md).
 - **Merlin-II platform & storage**: Emulates Bank 0 plus sparse expansion RAM up to 776 MW, Cypress VIC068 VMEbus, Weitek W3x64 FPA, WD33C93A SCSI-2 (disks, ISO-9660 / `.CUE`/`.BIN` CD-ROM, SIMH tape, `.ovl` overlays), DP8466 ESDI, 1–3 multi-IO boards, SCN68562 DUSCC serial (incl. sync HDLC/modem), SLB keyboard/brightness, MK48T02 NVRAM/TOD, 1152×880 monochrome console, and console beeper audio. Details: [`docs/emulator/peripherals-and-backends.md`](docs/emulator/peripherals-and-backends.md).
 - **Networking & Genera server framework**: Intel 82586 Ethernet with `libslirp` NAT, Linux/Windows TAP, PCAP, `eth_mux`, and Chaosnet UDP (`CHUDP`), verified across IPv4/TCP, Chaosnet (`0x0804`), and DECnet Phase IV (`0x6003`), plus the portable Common Lisp Genera Network Server framework ([`tools/gns/`](tools/gns/)).
 - **Multi-head VME color & paravirtualization**: Simultaneous SDL3 windows for **Univision UDC-3400**, **Symbolics FrameThrower** (Photon Rev 2 56-bit ASQ LLE, optional TI `TMS34082` FPU, ASQ/FPU JITs, 3 AVP video/framegrabber boards with live camera & TCP Y4M I/O), and **`IVPV`/`IVFB`** paravirtualization (idle yield, multi-head mouse, RPC proxy, `HOST:` DMA filesystem) paired with [`lisp/xl1200-emu/`](lisp/xl1200-emu/).
-- **SDL3 + `microui` workbench**: 2× HiDPI antialiased Inter font & icon atlases, front-panel LED bezel, auto-hiding top menu bar, 6 floating windows (`Machine Setup` with 4-bus ESDI/multi-IO tabs & drive presets, `Disk & Image Tools`, `Network & Serial`, `Debug & Snapshots`, `Video Recording`, `s7 Lisp REPL`), setup wizard, keymap pad, serial terminal, AVP panel, one-click `Bug Dump` `.zip`, and 9 keyboard profiles.
+- **SDL3 + `microui` 4-window workbench**: PackBits-RLE 2× HiDPI antialiased Inter font & icon atlases, front-panel LED bezel, auto-hiding top menu bar, 4 floating windows (`Machine Setup` with 4-bus ESDI/multi-IO tabs & `Clone / Save As...`, `Serial Console`, `Keyboard Reference`, and upgraded `s7 Listener` with Tab completion, history & paren balance), directory-based `Bug Dump`, `$CONFIG_DIR/action-scripts/*.scm` drop-in actions, and 9 keyboard profiles.
 - **Debugger, profiler & IPC**: From-scratch 40-bit disassembler (`disasm`), Genera symbol/stack/trap walker (`bt-sym`, `inspect`, `trap-info`), flamegraph profiler (`sample-sym`), and cross-platform `AF_UNIX` / Named Pipe / TCP control + REPL ([`scripts/xl1200-ctl.py`](scripts/xl1200-ctl.py)).
 - **Clean-room Boot PROM v1.2 & `ivasm` toolchain**: Open-source `"IFEP prom"` (`prom/`, full 88-key SLB decode, SCSI `0..6` boot menu, FrameThrower CCU support) and diagnostic PROM (`prom/diag/`) driving the 4-pair parallel COW-rewind lockstep harness (`test_diff_lockstep`), assembled by the portable ANSI CL + native Genera 8.3 assembler/disassembler [`tools/ivasm/`](tools/ivasm/).
 - **Scripting, auto-install & disk tooling**: Embedded `s7` Scheme configs, cooperative `call/cc` tasks, unattended Genera 8.3 builders ([`scripts/README.md`](scripts/README.md)), fast snapshot-preload Lisp test harness (`scripts/xl1200-test-eval.sh`), sparse `.snap` v2 saves, COW rewind checkpoints, and `ivory-fep-convert` (FEPFS, distribution `.TAPE`, SIMH `.tap`, MiSTer `.vhd`, MacIvory HFS). Companion CL doc tools live in [`tools/doc-convert/`](tools/doc-convert/README.md) and [`tools/doc-examiner/`](tools/doc-examiner/README.md).
@@ -78,17 +78,6 @@ make windows             # Win64 cross-build + .zip archive (dist/ivory-xl1200-w
 make linux-bundle        # self-contained Linux .tar.gz + .run (bundled ld-linux, no FUSE)
 make dist-all            # build all distribution artifacts (linux, windows, linux-bundle, site, prom)
 make clean               # remove emu/, prom/, _site/, and dist/ build outputs
-```
-
-You can also invoke [`scripts/build.sh`](scripts/build.sh) directly for an interactive menu or `--test` staging flags:
-
-```bash
-./scripts/build.sh                   # interactive target menu
-./scripts/build.sh linux --test      # local Linux binaries -> dist/linux-x86_64/ (+ 27 unit tests)
-./scripts/build.sh windows --test    # Win64 cross-build + Wine tests -> dist/ivory-xl1200-windows-x86_64.zip
-./scripts/build.sh linux-bundle      # self-contained Linux .tar.gz + .run (bundled ld-linux, no FUSE)
-./scripts/build.sh site --serve      # generate static docs website into _site/ and preview locally
-./scripts/build.sh all --test        # build all targets
 ```
 
 Direct Nix and sub-directory `make` commands also work:
@@ -162,7 +151,7 @@ From the command line:
 ./emu/build/ivory-xl1200 --rom 115988-e.bin --rom-hi 115989-e.bin --autostart
 ./emu/build/ivory-xl1200 --rom rom.dump --autostart
 
-# Headless execution (--headless, --puppet, and --script always power on immediately)
+# Headless execution (--headless, --cmd, and --script always power on immediately)
 ./emu/build/ivory-xl1200 --headless --rom prom/build/custom-rom.dump --steps 1000000
 ```
 
@@ -227,8 +216,8 @@ All documentation below is also published on the **[GitHub Pages documentation s
 .
 ├── emu/                     # C11 XL1200 emulator (developed from scratch)
 │   ├── src/                 # CPU core (libivory_core), Merlin-II board, devices, SDL3/microui GUI, symbolic debugger, s7 shell
-│   ├── include/             # Public headers, hardware register spec, hot-reload ABI v6
-│   ├── tests/               # 27 unit test suites (incl. test_framethrower_asq & 4-pair test_diff_lockstep; exit 77 = SKIP without ROM) + puppet & s7 E2E suites
+│   ├── include/             # Public headers, hardware register spec, hot-reload ABI v7
+│   ├── tests/               # 27 unit test suites (incl. test_framethrower_asq & 4-pair test_diff_lockstep; exit 77 = SKIP without ROM) + E2E suite
 │   ├── vendor/              # microui (MIT), s7 Scheme (0BSD)
 │   ├── Makefile             # Native Linux/macOS + MinGW-w64 Windows cross-build & Wine CI targets
 │   └── xl1200.scm.example   # Sample machine configuration

@@ -145,8 +145,6 @@ bool wb_format_ft_live_status(UiWorkbench *wb, char *out, size_t cap, bool compa
             fpu_run_cnt++;
         }
     }
-    const char *latched = "LLE";
-    const char *policy = "lle";
     if (compact) {
         char state_tag[32];
         if (stall_cnt > 0U) {
@@ -159,13 +157,13 @@ bool wb_format_ft_live_status(UiWorkbench *wb, char *out, size_t cap, bool compa
             snprintf(state_tag, sizeof(state_tag), "STOP");
         }
         if (ft.total_hazards > 0U) {
-            snprintf(out, cap, "FT:%s %uB %s%s haz=%" PRIu64,
-                     latched, nboards, state_tag,
+            snprintf(out, cap, "FT:LLE %uB %s%s haz=%" PRIu64,
+                     nboards, state_tag,
                      ft.fpu_enabled ? (fpu_run_cnt > 0U ? " FPU*" : " FPU") : "",
                      ft.total_hazards);
         } else {
-            snprintf(out, cap, "FT:%s %uB %s%s",
-                     latched, nboards, state_tag,
+            snprintf(out, cap, "FT:LLE %uB %s%s",
+                     nboards, state_tag,
                      ft.fpu_enabled ? (fpu_run_cnt > 0U ? " FPU*" : " FPU") : "");
         }
         return true;
@@ -176,8 +174,8 @@ bool wb_format_ft_live_status(UiWorkbench *wb, char *out, size_t cap, bool compa
         snprintf(stall_part, sizeof(stall_part), " stall=%u", stall_cnt);
     }
     snprintf(out, cap,
-             "Live FT: latched=%s (policy=%s) %uB run=%u/%u%s fpu=%s%s%s haz=%" PRIu64,
-             latched, policy, nboards, run_cnt, nboards, stall_part,
+             "Live FT: latched=LLE %uB run=%u/%u%s fpu=%s%s%s haz=%" PRIu64,
+             nboards, run_cnt, nboards, stall_part,
              ft.fpu_enabled ? (fpu_run_cnt > 0U ? "active" : "on") : "off",
              ft.strict_hazards ? " strict" : "",
              ft.ucode_dirty_since_latch ? " [ucode-dirty]" : "",
@@ -245,40 +243,17 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         }
         const char *hint = hint_buf;
 
-        bool typing_active = ui_clipboard_typer_active(&wb->clip_typer);
-        char typing_lbl[48] = "";
-        if (typing_active) {
-            snprintf(typing_lbl, sizeof(typing_lbl), "Stop Typing (%zu)",
-                     ui_clipboard_typer_remaining(&wb->clip_typer));
-        }
-
-        bool ft_attached = (wb->host.cfg && wb->host.cfg->vme_framethrower);
-        if (!ft_attached && wb->host.get_ft_status) {
-            FrameThrowerStatus ft_st;
-            memset(&ft_st, 0, sizeof(ft_st));
-            ft_attached = wb->host.get_ft_status(wb->host.host_ctx, &ft_st);
-        }
-
-        /* Compute proportional widths from active font metrics so labels never clip */
         int w_mach = ui_btn_w(ctx, "Machine", 72);
-        int w_med  = ui_btn_w(ctx, "Media", 58);
-        int w_net  = ui_btn_w(ctx, "Net & Serial", 98);
         int w_act  = ui_btn_w(ctx, "Actions", 68);
-        int w_dbg  = ui_btn_w(ctx, "Debug", 62);
         int w_view = ui_btn_w(ctx, "View", 52);
 
         int x_mach = 3;
-        int x_med  = x_mach + w_mach + 4;
-        int x_net  = x_med  + w_med  + 4;
-        int x_act  = x_net  + w_net  + 4;
-        int x_dbg  = x_act  + w_act  + 4;
-        int x_view = x_dbg  + w_dbg  + 4;
+        int x_act  = x_mach + w_mach + 4;
+        int x_view = x_act  + w_act  + 4;
 
         int left_w = x_view + w_view + 4;
-        int typing_w = typing_active ? ui_btn_w(ctx, typing_lbl, 118) : 0;
         int stop_w = (active_tasks > 0U) ? ui_btn_w(ctx, "| Stop Task", 96) : 0;
         int rec_w  = rec_active ? ui_btn_w(ctx, rec_lbl, 118) : 0;
-        int ft_w   = ft_attached ? ui_btn_w(ctx, "FT", 34) : 0;
         int bug_w = ui_btn_w(ctx, "Bug Dump", 82);
         int pause_w = ui_btn_w(ctx, "Power On", 84);
         int km_w = ui_btn_w(ctx, km_lbl, 68);
@@ -287,10 +262,8 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         if (hint_w < min_hint_w) {
             hint_w = min_hint_w;
         }
-        int right_w = typing_w + (typing_w ? 4 : 0) +
-                      stop_w + (stop_w ? 4 : 0) +
+        int right_w = stop_w + (stop_w ? 4 : 0) +
                       rec_w  + (rec_w  ? 4 : 0) +
-                      ft_w   + (ft_w   ? 4 : 0) +
                       bug_w + 4 + pause_w + 4 + km_w + 4 + hint_w + 8;
         int spacer_w = out_w - left_w - right_w;
         if (spacer_w < 8) {
@@ -298,26 +271,17 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
         }
 
         int bar_row_h = XL1200_TOP_MENUBAR_HEIGHT - 6;
-        int widths[15];
+        int widths[12];
         int n_cols = 0;
         widths[n_cols++] = w_mach;
-        widths[n_cols++] = w_med;
-        widths[n_cols++] = w_net;
         widths[n_cols++] = w_act;
-        widths[n_cols++] = w_dbg;
         widths[n_cols++] = w_view;
         widths[n_cols++] = spacer_w;
-        if (typing_active) {
-            widths[n_cols++] = typing_w;
-        }
         if (active_tasks > 0U) {
             widths[n_cols++] = stop_w;
         }
         if (rec_active) {
             widths[n_cols++] = rec_w;
-        }
-        if (ft_attached) {
-            widths[n_cols++] = ft_w;
         }
         widths[n_cols++] = bug_w;
         widths[n_cols++] = pause_w;
@@ -329,28 +293,15 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             wb->open_menu = (wb->open_menu == TOP_MENU_MACHINE) ? TOP_MENU_NONE : TOP_MENU_MACHINE;
             wb->open_menu_x = x_mach;
         }
-        if (mu_button(ctx, "Media")) {
-            wb->open_menu = (wb->open_menu == TOP_MENU_MEDIA) ? TOP_MENU_NONE : TOP_MENU_MEDIA;
-            wb->open_menu_x = x_med;
-        }
-        if (mu_button(ctx, "Net & Serial")) {
-            wb->open_menu = (wb->open_menu == TOP_MENU_NET) ? TOP_MENU_NONE : TOP_MENU_NET;
-            wb->open_menu_x = x_net;
-        }
         if (mu_button(ctx, "Actions")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_ACTIONS) ? TOP_MENU_NONE : TOP_MENU_ACTIONS;
             wb->open_menu_x = x_act;
-        }
-        if (mu_button(ctx, "Debug")) {
-            wb->open_menu = (wb->open_menu == TOP_MENU_DEBUG) ? TOP_MENU_NONE : TOP_MENU_DEBUG;
-            wb->open_menu_x = x_dbg;
         }
         if (mu_button(ctx, "View")) {
             wb->open_menu = (wb->open_menu == TOP_MENU_VIEW) ? TOP_MENU_NONE : TOP_MENU_VIEW;
             wb->open_menu_x = x_view;
         }
 
-        /* Flexible spacer / brief status notice (or live FrameThrower badge when idle) */
         if (wb->status_msg[0] != '\0') {
             mu_label(ctx, wb->status_msg);
         } else {
@@ -360,22 +311,6 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             } else {
                 mu_label(ctx, "");
             }
-        }
-
-        if (typing_active) {
-            mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
-            mu_Color old_hov = ctx->style->colors[MU_COLOR_BUTTONHOVER];
-            mu_Color old_foc = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
-            ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(178, 92, 24, 255);
-            ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(204, 110, 32, 255);
-            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(224, 128, 44, 255);
-            if (mu_button(ctx, typing_lbl)) {
-                ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
-                wb_set_status(wb, "Stopped clipboard typing");
-            }
-            ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
-            ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
-            ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
         }
 
         if (active_tasks > 0U) {
@@ -398,23 +333,19 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
             ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(214, 68, 74, 255);
             if (mu_button(ctx, rec_lbl)) {
                 wb->open_menu = TOP_MENU_NONE;
-                ui_video_stop_recording(wb);
+                if (wb->host.toggle_video_rec) {
+                    char err[128] = "";
+                    (void)wb->host.toggle_video_rec(wb->host.host_ctx, NULL, rec_fps, err, sizeof(err));
+                } else if (wb->host.dbg) {
+                    wb_lock(wb);
+                    video_rec_stop(&wb->host.dbg->video_rec, wb->host.con, wb->host.mem);
+                    wb_unlock(wb);
+                }
+                wb_set_status(wb, "Video recording stopped");
             }
             ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
             ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
             ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
-        }
-
-        if (ft_attached) {
-            if (mu_button(ctx, "FT")) {
-                wb->open_menu = TOP_MENU_NONE;
-                if (wb->ft_panel.open) {
-                    wb->ft_panel.open = false;
-                } else {
-                    wb->ft_panel.open = true;
-                    wb->ft_panel.reopen = true;
-                }
-            }
         }
 
         if (mu_button(ctx, "Bug Dump")) {
@@ -455,7 +386,7 @@ void ui_open_window(bool *win_flag, bool *reopen_flag) {
 /* Must be called at top level (outside any active mu_begin_window) so
  * mu_get_container hashes the top-level window ID rather than a nested ID. */
 void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
-                                   const char *title, mu_Rect default_rect) {
+                            const char *title, mu_Rect default_rect) {
     if (!wb || !reopen_flag || !*reopen_flag || !title) {
         return;
     }
@@ -493,7 +424,7 @@ void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
 }
 
 uint32_t wb_enum_color_heads(UiWorkbench *wb,
-                                    char labels[SDL_CONSOLE_MAX_COLOR_HEADS][48]) {
+                             char labels[SDL_CONSOLE_MAX_COLOR_HEADS][48]) {
     uint32_t count = 0U;
     if (!wb) {
         return 0U;
@@ -550,16 +481,13 @@ uint32_t wb_enum_color_heads(UiWorkbench *wb,
 
 static int ui_dropdown_item_count(UiWorkbench *wb) {
     switch (wb->open_menu) {
-    case TOP_MENU_MACHINE: return 13;
+    case TOP_MENU_MACHINE: return 10;
     case TOP_MENU_RECENT:  return (wb->prefs.recent_count > 0U) ? (int)(wb->prefs.recent_count + 1U) : 1;
-    case TOP_MENU_MEDIA:   return 8;
-    case TOP_MENU_NET:     return 2;
     case TOP_MENU_ACTIONS: {
         EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
         size_t n_act = sc ? emu_script_action_count(sc) : 0U;
-        return (int)((n_act > 0U ? n_act : 1U) + 2U);
+        return (int)((n_act > 0U ? n_act : 1U) + 8U);
     }
-    case TOP_MENU_DEBUG:   return 8;
     case TOP_MENU_VIEW: {
         uint32_t nheads = wb_enum_color_heads(wb, NULL);
         int extra_color = (nheads > 1U) ? (int)(nheads - 1U) : 0;
@@ -627,20 +555,11 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
         mu_layout_row(ctx, 1, (int[]){ -1 }, drop_row_h);
 
         if (wb->open_menu == TOP_MENU_MACHINE) {
-            if (mu_button_ex(ctx, "Configure Machine...", 0, 0)) {
+            if (mu_button_ex(ctx, "Machine Setup...", 0, 0)) {
                 if (!wb->win_machine_setup) {
                     wb_sync_setup_from_cfg(wb);
                 }
                 ui_open_window(&wb->win_machine_setup, &wb->reopen_machine_setup);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "New Machine...", 0, 0)) {
-                ui_wizard_open(&wb->wizard, UI_WIZ_MODE_NEW, &wb->prefs, wb->host.cfg);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Clone Current Machine...", 0, 0)) {
-                wb_stage_setup_to_cfg(wb);
-                ui_wizard_open(&wb->wizard, UI_WIZ_MODE_CLONE, &wb->prefs, wb->host.cfg);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Open Config (.scm)...", 0, 0)) {
@@ -659,7 +578,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb_stage_setup_to_cfg(wb);
                     if (emu_script_save_machine_config(wb->host.cfg, p, err, sizeof(err))) {
                         emu_prefs_add_recent(&wb->prefs, p,
-                                            wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
+                                             wb->host.cfg->name[0] ? wb->host.cfg->name : NULL);
                         (void)emu_prefs_save(&wb->prefs, NULL);
                         wb_set_status(wb, "Saved config");
                     } else {
@@ -672,10 +591,6 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             if (mu_button_ex(ctx, "Save Config As...", 0, 0)) {
                 ui_launch_dialog(wb, DLG_SAVE_CONFIG_AS, 0U, true, k_scm_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Type Clipboard into Guest", 0, 0)) {
-                wb_start_clipboard_typing(wb);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, wb_powered_off(wb) ? "Power On" : "Pause / Resume", 0, 0)) {
@@ -745,52 +660,6 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb->open_menu = TOP_MENU_NONE;
                 }
             }
-        } else if (wb->open_menu == TOP_MENU_MEDIA) {
-            if (mu_button_ex(ctx, "Configure SCSI Disks...", 0, 0)) {
-                ui_open_setup_tab(wb, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Disk & Image Tools...", 0, 0)) {
-                ui_open_window(&wb->win_media_manager, &wb->reopen_media_manager);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Insert / Swap CD (ID 4)...", 0, 0)) {
-                ui_launch_dialog(wb, DLG_ATTACH_CDROM, 4U, false, k_cd_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Eject CD-ROM (ID 4)", 0, 0)) {
-                ui_detach_media_target(wb, 4U);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Insert Tape RW (ID 5)...", 0, 0)) {
-                ui_launch_dialog(wb, DLG_ATTACH_TAPE_RW, 5U, false, k_tape_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Insert Tape RO (ID 5)...", 0, 0)) {
-                ui_launch_dialog(wb, DLG_ATTACH_TAPE_RO, 5U, false, k_tape_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Create Blank Tape...", 0, 0)) {
-                ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Eject Tape (ID 5)", 0, 0)) {
-                ui_detach_media_target(wb, 5U);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-        } else if (wb->open_menu == TOP_MENU_NET) {
-            if (mu_button_ex(ctx, "Network & Serial...", 0, 0)) {
-                if (!wb->win_net_serial) {
-                    wb_sync_net_serial_from_cfg(wb);
-                }
-                ui_open_window(&wb->win_net_serial, &wb->reopen_net_serial);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Serial Console...", 0, 0)) {
-                wb->serial_term.open = true;
-                wb->serial_term.reopen = true;
-                wb->open_menu = TOP_MENU_NONE;
-            }
         } else if (wb->open_menu == TOP_MENU_ACTIONS) {
             EmuScriptCtx *sc = wb->host.script_ctx ? *wb->host.script_ctx : NULL;
             size_t n_act = sc ? emu_script_action_count(sc) : 0U;
@@ -823,6 +692,17 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 ui_launch_dialog(wb, DLG_LOAD_SCRIPT, 0U, false, k_scm_filters, 2);
                 wb->open_menu = TOP_MENU_NONE;
             }
+            if (mu_button_ex(ctx, "Reload Action Scripts", 0, 0)) {
+                char err[256] = "";
+                if (!sc) {
+                    wb_set_status(wb, "s7 script runtime unavailable");
+                } else if (emu_script_reload_action_scripts(sc, err, sizeof(err))) {
+                    wb_set_status(wb, "Reloaded action scripts");
+                } else {
+                    wb_set_status(wb, err[0] ? err : "Action script reload failed");
+                }
+                wb->open_menu = TOP_MENU_NONE;
+            }
             if (mu_button_ex(ctx, "Cancel Running Actions", 0, 0)) {
                 if (sc) {
                     emu_script_cancel_all_tasks(sc);
@@ -830,13 +710,8 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb_set_status(wb, "Cancelled actions");
                 wb->open_menu = TOP_MENU_NONE;
             }
-        } else if (wb->open_menu == TOP_MENU_DEBUG) {
-            if (mu_button_ex(ctx, "Debug & Snapshots...", 0, 0)) {
-                ui_open_window(&wb->win_debug, &wb->reopen_debug);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "s7 Lisp REPL...", 0, 0)) {
-                ui_open_window(&wb->win_repl, &wb->reopen_repl);
+            if (mu_button_ex(ctx, "s7 Listener...", 0, 0)) {
+                ui_open_window(&wb->repl.open, &wb->repl.reopen);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Save Snapshot...", 0, 0)) {
@@ -849,14 +724,6 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             }
             if (mu_button_ex(ctx, "Save Screenshot...", 0, 0)) {
                 ui_launch_dialog(wb, DLG_SAVE_SCREENSHOT, 0U, true, k_img_filters, 2);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Video Recording...", 0, 0)) {
-                ui_open_window(&wb->win_video_rec, &wb->reopen_video_rec);
-                wb->open_menu = TOP_MENU_NONE;
-            }
-            if (mu_button_ex(ctx, "Save Bug Dump (.zip)...", 0, 0)) {
-                ui_launch_bug_report_dialog(wb);
                 wb->open_menu = TOP_MENU_NONE;
             }
             if (mu_button_ex(ctx, "Hot-Reload Core", 0, 0)) {
@@ -906,10 +773,6 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                 wb_set_status(wb, wb->large_font ? "UI Font: Large (18px)" : "UI Font: Normal (15px)");
                 wb->open_menu = TOP_MENU_NONE;
             }
-            if (mu_button_ex(ctx, "Video Recording...", 0, 0)) {
-                ui_open_window(&wb->win_video_rec, &wb->reopen_video_rec);
-                wb->open_menu = TOP_MENU_NONE;
-            }
             if (mu_button_ex(ctx, "Keyboard Mapping...", 0, 0)) {
                 wb->open_menu = TOP_MENU_KEYMAP;
             }
@@ -938,7 +801,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                             if (wb->host.con) {
                                 bool next_vis = !color_vis;
                                 if (hi == 0U && sdl_console_is_color_primary(wb->host.con)) {
-                                    next_vis = true; /* Primary CCU monitor remains visible */
+                                    next_vis = true;
                                 }
                                 sdl_console_set_color_head_visible(wb->host.con, hi, next_vis);
                                 char st_msg[96];
@@ -1031,13 +894,16 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                     wb->open_menu = TOP_MENU_NONE;
                 }
             }
-            if (mu_button_ex(ctx, "Keyboard Reference & Soft-Keys...", 0, 0)) {
+            if (mu_button_ex(ctx, "Serial Console...", 0, 0)) {
+                ui_open_window(&wb->serial_term.open, &wb->serial_term.reopen);
+                wb->open_menu = TOP_MENU_NONE;
+            }
+            if (mu_button_ex(ctx, "Keyboard Reference...", 0, 0)) {
                 ui_open_window(&wb->win_kbd_sheet, &wb->reopen_kbd_sheet);
                 wb->open_menu = TOP_MENU_NONE;
             }
-            if (mu_button_ex(ctx, "FrameThrower & AVP...", 0, 0)) {
-                wb->ft_panel.open = true;
-                wb->ft_panel.reopen = true;
+            if (mu_button_ex(ctx, "s7 Listener...", 0, 0)) {
+                ui_open_window(&wb->repl.open, &wb->repl.reopen);
                 wb->open_menu = TOP_MENU_NONE;
             }
         } else if (wb->open_menu == TOP_MENU_KEYMAP) {
@@ -1065,4 +931,3 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
         mu_end_window(ctx);
     }
 }
-

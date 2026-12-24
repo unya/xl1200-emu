@@ -1,7 +1,7 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ui_workbench.c — Lifecycle, setup staging, SDL3 input translation & overlay hooks
+ * ui_workbench.c — Lifecycle, setup staging, clone helper, SDL3 input & overlay hooks
  */
 
 #include "ui_workbench_internal.h"
@@ -175,6 +175,80 @@ ScsiDeviceKind infer_scsi_kind_for_path(uint8_t tid, const char *path) {
     return SCSI_DEV_DISK;
 }
 
+bool ui_clone_machine_config(const EmuMachineConfig *src,
+                             const char *new_name,
+                             const char *new_nvram_path,
+                             EmuMachineConfig *dst) {
+    if (!src || !dst) {
+        return false;
+    }
+    EmuMachineConfig out = *src;
+    if (new_name && new_name[0] != '\0') {
+        snprintf(out.name, sizeof(out.name), "%s", new_name);
+    } else if (src->name[0] != '\0') {
+        snprintf(out.name, sizeof(out.name), "%.110s Copy", src->name);
+    } else {
+        snprintf(out.name, sizeof(out.name), "XL1200 Copy");
+    }
+
+    if (new_nvram_path && new_nvram_path[0] != '\0') {
+        snprintf(out.nvram_path, sizeof(out.nvram_path), "%s", new_nvram_path);
+    } else if (src->nvram_path[0] != '\0') {
+        const char *dot = strrchr(src->nvram_path, '.');
+        const char *slash = strrchr(src->nvram_path, '/');
+        const char *bslash = strrchr(src->nvram_path, '\\');
+        const char *sep = (bslash && (!slash || bslash > slash)) ? bslash : slash;
+        if (dot && (!sep || dot > sep)) {
+            int stem_len = (int)(dot - src->nvram_path);
+            if (stem_len > 480) {
+                stem_len = 480;
+            }
+            snprintf(out.nvram_path, sizeof(out.nvram_path), "%.*s-copy%.20s",
+                     stem_len, src->nvram_path, dot);
+        } else {
+            snprintf(out.nvram_path, sizeof(out.nvram_path), "%.490s-copy.nvram",
+                     src->nvram_path);
+        }
+    }
+
+    /* Fresh unique hardware identity (serials + Symbolics OUI MAC). */
+    uint64_t seed = emu_mono_ns() ^ ((uint64_t)emu_pid() << 16) ^
+                    ((uint64_t)src->identity.main_serial * UINT64_C(2654435761));
+    uint32_t main_ser = (uint32_t)(1000U + (seed % 9000U));
+    if (main_ser == src->identity.main_serial) {
+        main_ser = (main_ser >= 9999U) ? 1000U : (main_ser + 1U);
+    }
+    uint32_t io_ser = (uint32_t)(1000U + (((seed >> 13) ^ UINT64_C(0x5A5A)) % 9000U));
+    if (io_ser == src->identity.io0_serial) {
+        io_ser = (io_ser >= 9999U) ? 1000U : (io_ser + 1U);
+    }
+    out.identity.main_serial = main_ser;
+    out.identity.io0_serial = io_ser;
+    out.identity.mac_addr[0] = 0x08U;
+    out.identity.mac_addr[1] = 0x00U;
+    out.identity.mac_addr[2] = 0x05U;
+    out.identity.mac_addr[3] = (uint8_t)((seed >> 24) & 0xFFU);
+    out.identity.mac_addr[4] = (uint8_t)((seed >> 16) & 0xFFU);
+    out.identity.mac_addr[5] = (uint8_t)((seed >> 8) & 0xFFU);
+    if (memcmp(out.identity.mac_addr, src->identity.mac_addr, 6U) == 0) {
+        out.identity.mac_addr[5] ^= 0x01U;
+    }
+    out.has_custom_mac = true;
+
+    /* Explicitly preserve all 4 disk buses (Bug F fix). */
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
+        out.scsi[i] = src->scsi[i];
+        out.io1_scsi[i] = src->io1_scsi[i];
+    }
+    for (uint32_t i = 0U; i < EMU_MACHINE_MAX_ESDI; i++) {
+        out.esdi[i] = src->esdi[i];
+        out.io1_esdi[i] = src->io1_esdi[i];
+    }
+    out.has_machine_def = true;
+    *dst = out;
+    return true;
+}
+
 void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     if (!wb || !wb->host.cfg) {
         return;
@@ -190,10 +264,14 @@ void wb_sync_setup_from_cfg(UiWorkbench *wb) {
              (unsigned)c->identity.io0_serial);
     snprintf(wb->buf_io_part, sizeof(wb->buf_io_part), "%u",
              (unsigned)c->identity.io0_part_number);
-    snprintf(wb->buf_main_rev, sizeof(wb->buf_main_rev), "%u", (unsigned)c->identity.io0_mfg_rev);
-    snprintf(wb->buf_io_rev, sizeof(wb->buf_io_rev), "%u", (unsigned)c->identity.io0_func_rev);
-    snprintf(wb->buf_mem_rev, sizeof(wb->buf_mem_rev), "%u", (unsigned)c->identity.io0_minor_rev);
-    snprintf(wb->buf_bp_rev, sizeof(wb->buf_bp_rev), "%u", (unsigned)c->identity.io0_mfg_days);
+    snprintf(wb->buf_io_mfg_rev, sizeof(wb->buf_io_mfg_rev), "%u",
+             (unsigned)c->identity.io0_mfg_rev);
+    snprintf(wb->buf_io_func_rev, sizeof(wb->buf_io_func_rev), "%u",
+             (unsigned)c->identity.io0_func_rev);
+    snprintf(wb->buf_io_minor_rev, sizeof(wb->buf_io_minor_rev), "%u",
+             (unsigned)c->identity.io0_minor_rev);
+    snprintf(wb->buf_bp_rev, sizeof(wb->buf_bp_rev), "%u",
+             (unsigned)c->identity.io0_mfg_days);
     wb->chk_sony_monitor = (c->identity.monitor_type == 1U) ? 1 : 0;
     snprintf(wb->buf_mac, sizeof(wb->buf_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
              c->identity.mac_addr[0], c->identity.mac_addr[1], c->identity.mac_addr[2],
@@ -270,13 +348,13 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     if (parse_u32_auto(wb->buf_io_part, &v)) {
         c->identity.io0_part_number = v;
     }
-    if (parse_u32_auto(wb->buf_main_rev, &v)) {
+    if (parse_u32_auto(wb->buf_io_mfg_rev, &v)) {
         c->identity.io0_mfg_rev = (uint8_t)v;
     }
-    if (parse_u32_auto(wb->buf_io_rev, &v)) {
+    if (parse_u32_auto(wb->buf_io_func_rev, &v)) {
         c->identity.io0_func_rev = (uint8_t)v;
     }
-    if (parse_u32_auto(wb->buf_mem_rev, &v)) {
+    if (parse_u32_auto(wb->buf_io_minor_rev, &v)) {
         c->identity.io0_minor_rev = (uint8_t)v;
     }
     if (parse_u32_auto(wb->buf_bp_rev, &v)) {
@@ -414,58 +492,6 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->has_machine_def = true;
 }
 
-void wb_sync_net_serial_from_cfg(UiWorkbench *wb) {
-    if (!wb) {
-        return;
-    }
-    if (wb->host.cfg) {
-        snprintf(wb->buf_net_cidr, sizeof(wb->buf_net_cidr), "%s",
-                 wb->host.cfg->net_cidr[0] ? wb->host.cfg->net_cidr : "10.0.2.0/24");
-        snprintf(wb->buf_net_ifname, sizeof(wb->buf_net_ifname), "%s",
-                 wb->host.cfg->net_ifname);
-        snprintf(wb->buf_net_chaos, sizeof(wb->buf_net_chaos), "%s",
-                 wb->host.cfg->net_chaos_addr);
-        snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "%s",
-                 wb->host.cfg->serial_a[0] ? wb->host.cfg->serial_a : "none");
-        snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "%s",
-                 wb->host.cfg->serial_b[0] ? wb->host.cfg->serial_b : "none");
-        snprintf(wb->buf_serial_console, sizeof(wb->buf_serial_console), "%s",
-                 wb->host.cfg->serial_console[0] ? wb->host.cfg->serial_console : "none");
-    }
-    wb->net_serial_synced = true;
-}
-
-void wb_repl_append(UiWorkbench *wb, const char *text) {
-    if (!wb || !text || text[0] == '\0') {
-        return;
-    }
-    size_t cur_len = strlen(wb->repl_log);
-    size_t add_len = strlen(text);
-    if (cur_len + add_len + 2U >= UI_REPL_LOG_CAP) {
-        /* Drop oldest half of transcript */
-        size_t cut = cur_len / 2U;
-        while (cut < cur_len && wb->repl_log[cut] != '\n') {
-            cut++;
-        }
-        if (cut < cur_len) {
-            cut++;
-        }
-        size_t keep = cur_len - cut;
-        memmove(wb->repl_log, wb->repl_log + cut, keep + 1U);
-        cur_len = keep;
-    }
-    if (cur_len + add_len + 1U < UI_REPL_LOG_CAP) {
-        memcpy(wb->repl_log + cur_len, text, add_len + 1U);
-        cur_len += add_len;
-        if (cur_len > 0U && wb->repl_log[cur_len - 1U] != '\n' &&
-            cur_len + 1U < UI_REPL_LOG_CAP) {
-            wb->repl_log[cur_len++] = '\n';
-            wb->repl_log[cur_len] = '\0';
-        }
-    }
-}
-
-
 static int sdl_key_to_mu_key(SDL_Scancode sc) {
     switch (sc) {
     case SDL_SCANCODE_LSHIFT:
@@ -517,7 +543,6 @@ static void ui_queue_text_input(UiWorkbench *wb, const char *text) {
     size_t room = (cur + 1U < cap) ? (cap - 1U - cur) : 0U;
     size_t len = strlen(text);
 
-    /* If nothing is queued yet, push the leading slice immediately into mu.input_text. */
     size_t offset = 0U;
     if (wb->pending_text[0] == '\0' && room > 0U) {
         size_t take = (len < room) ? len : room;
@@ -584,6 +609,59 @@ static bool ui_point_over_container(const mu_Context *ctx, int x, int y) {
     return false;
 }
 
+static bool wb_repl_eval_cb(void *ctx, const char *expr,
+                            char *out_buf, size_t out_cap,
+                            char *err_buf, size_t err_cap) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    EmuScriptCtx *sc = (wb && wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
+    if (!sc) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "s7 script runtime not initialized");
+        }
+        return false;
+    }
+    return emu_script_eval_string(sc, expr, NULL, out_buf, out_cap, err_buf, err_cap);
+}
+
+static bool wb_repl_complete_cb(void *ctx, const char *prefix,
+                                char *out_list, size_t out_cap) {
+    UiWorkbench *wb = (UiWorkbench *)ctx;
+    EmuScriptCtx *sc = (wb && wb->host.script_ctx) ? *wb->host.script_ctx : NULL;
+    if (!sc || !out_list || out_cap == 0U) {
+        return false;
+    }
+    char esc[192];
+    size_t o = 0U;
+    for (const char *p = prefix ? prefix : ""; *p != '\0' && o + 3U < sizeof(esc); p++) {
+        if (*p == '\\' || *p == '"') {
+            esc[o++] = '\\';
+        }
+        esc[o++] = *p;
+    }
+    esc[o] = '\0';
+
+    char expr[256];
+    snprintf(expr, sizeof(expr), "(emu/complete \"%s\")", esc);
+    char err[256] = "";
+    return emu_script_eval_string(sc, expr, NULL, out_list, out_cap, err, sizeof(err));
+}
+
+static void wb_repl_copy_cb(void *ctx, const char *text) {
+    (void)ctx;
+    if (text && text[0] != '\0') {
+        (void)sdl_console_clipboard_set(text, strlen(text));
+    }
+}
+
+static void wb_fill_repl_host(UiWorkbench *wb, UiReplHost *out) {
+    memset(out, 0, sizeof(*out));
+    out->ctx = wb;
+    out->large_font = wb->large_font;
+    out->eval_expr = wb_repl_eval_cb;
+    out->complete_prefix = wb_repl_complete_cb;
+    out->copy_clipboard = wb_repl_copy_cb;
+}
+
 static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
                                     int out_w, int out_h, bool is_fullscreen) {
     UiWorkbench *wb = (UiWorkbench *)vctx;
@@ -635,7 +713,7 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
                 wb->dropdown_rect = mu_rect(0, 0, 0, 0);
                 if (!over_ui) {
                     wb->last_click_dismissed_menu = true;
-                    return true; /* Dismiss dropdown WITHOUT clicking through to mouse capture */
+                    return true;
                 }
             }
             if (mb) {
@@ -675,7 +753,6 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
         }
 
         if (wb->mu.focus != 0) {
-            /* Clipboard Ctrl+V paste into focused microui textbox */
             if (is_down && ev->key.scancode == SDL_SCANCODE_V &&
                 (ev->key.mod & SDL_KMOD_CTRL) != 0U) {
                 char *clip = SDL_GetClipboardText();
@@ -685,31 +762,25 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
                 }
                 return true;
             }
-            /* Clipboard Ctrl+C copy of REPL input when focused */
-            if (is_down && ev->key.scancode == SDL_SCANCODE_C &&
-                (ev->key.mod & SDL_KMOD_CTRL) != 0U &&
-                wb->mu.focus == wb->repl_input_id && wb->repl_input[0] != '\0') {
-                (void)SDL_SetClipboardText(wb->repl_input);
-                return true;
-            }
-            /* REPL Up/Down history recall */
-            if (is_down && wb->mu.focus == wb->repl_input_id && wb->repl_hist_count > 0U) {
-                if (ev->key.scancode == SDL_SCANCODE_UP) {
-                    if (wb->repl_hist_pos > 0) {
-                        wb->repl_hist_pos--;
-                    }
-                    snprintf(wb->repl_input, sizeof(wb->repl_input), "%s",
-                             wb->repl_hist[wb->repl_hist_pos]);
+            bool in_repl = (wb->repl.input_id != 0U && wb->mu.focus == (mu_Id)wb->repl.input_id);
+            if (is_down && in_repl) {
+                if (ev->key.scancode == SDL_SCANCODE_C &&
+                    (ev->key.mod & SDL_KMOD_CTRL) != 0U && wb->repl.input[0] != '\0') {
+                    (void)SDL_SetClipboardText(wb->repl.input);
                     return true;
-                } else if (ev->key.scancode == SDL_SCANCODE_DOWN) {
-                    if (wb->repl_hist_pos + 1 < (int)wb->repl_hist_count) {
-                        wb->repl_hist_pos++;
-                        snprintf(wb->repl_input, sizeof(wb->repl_input), "%s",
-                                 wb->repl_hist[wb->repl_hist_pos]);
-                    } else {
-                        wb->repl_hist_pos = (int)wb->repl_hist_count;
-                        wb->repl_input[0] = '\0';
-                    }
+                }
+                if (ev->key.scancode == SDL_SCANCODE_TAB) {
+                    UiReplHost rhost;
+                    wb_fill_repl_host(wb, &rhost);
+                    (void)ui_repl_tab_complete(&wb->repl, &rhost);
+                    return true;
+                }
+                if (ev->key.scancode == SDL_SCANCODE_UP) {
+                    ui_repl_history_step(&wb->repl, -1);
+                    return true;
+                }
+                if (ev->key.scancode == SDL_SCANCODE_DOWN) {
+                    ui_repl_history_step(&wb->repl, +1);
                     return true;
                 }
             }
@@ -723,7 +794,6 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
             return true;
         }
 
-        /* Unfocused hotkeys (F11 fullscreen + registered s7 actions) */
         if (is_down && !ev->key.repeat && wb->open_menu == TOP_MENU_NONE) {
             if (ev->key.scancode == SDL_SCANCODE_F11) {
                 if (wb->host.toggle_fullscreen) {
@@ -784,13 +854,10 @@ static bool wb_serial_term_attach(void *ctx, uint8_t ch, char *err_buf, size_t e
     if (ok && wb->host.cfg) {
         if (ch == 0U) {
             snprintf(wb->host.cfg->serial_a, sizeof(wb->host.cfg->serial_a), "terminal");
-            snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "terminal");
         } else if (ch == 1U) {
             snprintf(wb->host.cfg->serial_b, sizeof(wb->host.cfg->serial_b), "terminal");
-            snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "terminal");
         } else if (ch == XL1200_SERIAL_CH_CONSOLE) {
             snprintf(wb->host.cfg->serial_console, sizeof(wb->host.cfg->serial_console), "terminal");
-            snprintf(wb->buf_serial_console, sizeof(wb->buf_serial_console), "terminal");
         }
     }
     return ok;
@@ -804,110 +871,6 @@ static bool wb_serial_term_copy_clip(void *ctx, const char *text, size_t len) {
 static void wb_subwin_set_status(void *ctx, const char *msg) {
     UiWorkbench *wb = (UiWorkbench *)ctx;
     wb_set_status(wb, msg);
-}
-
-static void wb_wizard_on_browse(void *ctx, UiWizardBrowseKind kind) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb) {
-        return;
-    }
-    switch (kind) {
-    case UI_WIZ_BROWSE_PARENT_DIR:
-        ui_launch_folder_dialog(wb, DLG_WIZ_PARENT_DIR,
-                                wb->wizard.parent_dir[0] ? wb->wizard.parent_dir : NULL);
-        break;
-    case UI_WIZ_BROWSE_EXISTING_DISK:
-        ui_launch_dialog(wb, DLG_WIZ_EXISTING_DISK, 0U, false, k_disk_filters, 2);
-        break;
-    case UI_WIZ_BROWSE_ROM_LOW:
-        ui_launch_dialog(wb, DLG_WIZ_ROM_LOW, 0U, false, k_rom_filters, 2);
-        break;
-    case UI_WIZ_BROWSE_ROM_HI:
-        ui_launch_dialog(wb, DLG_WIZ_ROM_HI, 0U, false, k_rom_filters, 2);
-        break;
-    case UI_WIZ_BROWSE_KERNEL:
-        ui_launch_dialog(wb, DLG_WIZ_KERNEL, 0U, false, k_rom_filters, 2);
-        break;
-    default:
-        break;
-    }
-}
-
-static void wb_wizard_on_machine_created(void *ctx, const char *scm_path, const char *name) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb || !scm_path || scm_path[0] == '\0') {
-        return;
-    }
-    (void)name;
-    (void)wb_open_machine_config(wb, scm_path);
-}
-
-static bool wb_ft_get_status_cb(void *ctx, FrameThrowerStatus *out) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb || !out) {
-        return false;
-    }
-    if (wb->host.get_ft_status) {
-        return wb->host.get_ft_status(wb->host.host_ctx, out);
-    }
-    if (wb->host.board && wb->host.core_loader && wb->host.core_loader->api &&
-        wb->host.core_loader->api->vme_framethrower_get_status) {
-        wb_lock(wb);
-        bool ok = wb->host.core_loader->api->vme_framethrower_get_status(wb->host.board, out);
-        wb_unlock(wb);
-        return ok;
-    }
-    return false;
-}
-
-static bool wb_ft_reconfig_vin_cb(void *ctx, const char *spec, char *err_buf, size_t err_cap) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb || !wb->host.reconfigure_ft_video_in) {
-        if (err_buf && err_cap > 0U) {
-            snprintf(err_buf, err_cap, "live video-in switching unavailable");
-        }
-        return false;
-    }
-    return wb->host.reconfigure_ft_video_in(wb->host.host_ctx, spec, err_buf, err_cap);
-}
-
-static bool wb_ft_reconfig_vout_cb(void *ctx, const char *spec, char *err_buf, size_t err_cap) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb || !wb->host.reconfigure_ft_video_out) {
-        if (err_buf && err_cap > 0U) {
-            snprintf(err_buf, err_cap, "live video-out switching unavailable");
-        }
-        return false;
-    }
-    return wb->host.reconfigure_ft_video_out(wb->host.host_ctx, spec, err_buf, err_cap);
-}
-
-static void wb_ft_browse_vin_cb(void *ctx) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    ui_launch_dialog(wb, DLG_FT_VIDEO_IN_FILE, 0U, false, k_ft_vin_filters, 2);
-}
-
-static void wb_ft_browse_vout_cb(void *ctx) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    ui_launch_dialog(wb, DLG_FT_VIDEO_OUT_FILE, 0U, true, k_y4m_filters, 2);
-}
-
-static void wb_ft_toggle_monitor_cb(void *ctx) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    if (!wb) {
-        return;
-    }
-    if (wb->host.toggle_color_monitor) {
-        wb->host.toggle_color_monitor(wb->host.host_ctx);
-    } else if (wb->host.con) {
-        bool vis = sdl_console_is_color_head_visible(wb->host.con, 0U);
-        sdl_console_set_color_head_visible(wb->host.con, 0U, !vis);
-    }
-}
-
-static void wb_ft_save_screenshot_cb(void *ctx) {
-    UiWorkbench *wb = (UiWorkbench *)ctx;
-    ui_launch_dialog(wb, DLG_FT_COLOR_SCREENSHOT, 0U, true, k_ppm_filters, 2);
 }
 
 static void ui_draw_kbd_sheet_window(UiWorkbench *wb) {
@@ -933,8 +896,6 @@ static void ui_draw_kbd_sheet_window(UiWorkbench *wb) {
         }
     }
 
-    bool req_type_clip = false;
-    bool req_stop_clip = false;
     UiKbdSheetDrawParams params;
     memset(&params, 0, sizeof(params));
     params.profile = wb->host.con ? (IvoryKeymapId)sdl_console_get_keymap(wb->host.con)
@@ -944,21 +905,10 @@ static void ui_draw_kbd_sheet_window(UiWorkbench *wb) {
     params.emit_ctx = wb;
     params.custom_keys = (custom_count > 0U) ? custom_keys : NULL;
     params.custom_key_count = custom_count;
-    params.clipboard_typing_active = ui_clipboard_typer_active(&wb->clip_typer);
-    params.clipboard_typing_remaining = ui_clipboard_typer_remaining(&wb->clip_typer);
-    params.out_request_type_clipboard = &req_type_clip;
-    params.out_request_stop_clipboard = &req_stop_clip;
 
     bool still_open = ui_kbd_sheet_draw_window(&wb->mu, &wb->kbd_sheet, title,
                                                def_rect.x, def_rect.y, def_rect.w, def_rect.h,
                                                &params);
-    if (req_type_clip) {
-        wb_start_clipboard_typing(wb);
-    }
-    if (req_stop_clip) {
-        ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
-        wb_set_status(wb, "Stopped clipboard typing");
-    }
     if (!still_open) {
         wb->win_kbd_sheet = false;
         ui_kbd_sheet_release_all(&wb->kbd_sheet, wb_emit_slb_cb, wb);
@@ -984,56 +934,16 @@ static void ui_draw_serial_term_window(UiWorkbench *wb) {
     (void)ui_serial_term_draw(&wb->serial_term, &wb->mu, &st_host);
 }
 
-static void ui_draw_ft_panel_window(UiWorkbench *wb) {
-    if (!wb->ft_panel.open) {
+void ui_draw_repl_window(UiWorkbench *wb) {
+    if (!wb->repl.open) {
         return;
     }
-    mu_Rect def_rect = mu_rect(160, 60, wb->large_font ? 580 : 520, wb->large_font ? 520 : 460);
-    ui_prepare_window_open(wb, &wb->ft_panel.reopen, UI_FT_PANEL_WINDOW_TITLE, def_rect);
+    mu_Rect def_rect = mu_rect(180, 72, wb->large_font ? 720 : 640, wb->large_font ? 440 : 380);
+    ui_prepare_window_open(wb, &wb->repl.reopen, UI_REPL_WINDOW_TITLE, def_rect);
 
-    UiFtPanelHost ft_host;
-    memset(&ft_host, 0, sizeof(ft_host));
-    ft_host.ctx = wb;
-    ft_host.large_font = wb->large_font;
-    ft_host.get_ft_status = wb_ft_get_status_cb;
-    ft_host.active_video_in_spec = (wb->host.cfg && wb->host.cfg->framethrower_video_in[0])
-                                       ? wb->host.cfg->framethrower_video_in
-                                       : "bars";
-    ft_host.video_in_bound_port = wb->host.get_ft_video_in_bound_port
-                                      ? wb->host.get_ft_video_in_bound_port(wb->host.host_ctx)
-                                      : 0U;
-    ft_host.active_video_out_spec = (wb->host.cfg) ? wb->host.cfg->framethrower_video_out : "";
-    ft_host.video_out_active = wb->host.is_ft_video_out_active
-                                   ? wb->host.is_ft_video_out_active(wb->host.host_ctx)
-                                   : false;
-    ft_host.color_monitor_visible = wb->host.con
-                                        ? sdl_console_is_color_head_visible(wb->host.con, 0U)
-                                        : false;
-    ft_host.reconfigure_ft_video_in = wb_ft_reconfig_vin_cb;
-    ft_host.reconfigure_ft_video_out = wb_ft_reconfig_vout_cb;
-    ft_host.browse_video_in_file = wb_ft_browse_vin_cb;
-    ft_host.browse_video_out_file = wb_ft_browse_vout_cb;
-    ft_host.toggle_color_monitor = wb_ft_toggle_monitor_cb;
-    ft_host.save_color_screenshot = wb_ft_save_screenshot_cb;
-    ft_host.set_status = wb_subwin_set_status;
-
-    (void)ui_ft_panel_draw(&wb->ft_panel, &wb->mu, &ft_host);
-}
-
-static void ui_draw_machine_wizard_window(UiWorkbench *wb) {
-    if (!wb->wizard.open) {
-        return;
-    }
-    mu_Rect def_rect = mu_rect(170, 52, wb->large_font ? 760 : 720, wb->large_font ? 640 : 600);
-    ui_prepare_window_open(wb, &wb->wizard.reopen, UI_WIZARD_WINDOW_TITLE, def_rect);
-
-    UiWizardCallbacks wcb;
-    memset(&wcb, 0, sizeof(wcb));
-    wcb.ctx = wb;
-    wcb.on_browse = wb_wizard_on_browse;
-    wcb.on_machine_created = wb_wizard_on_machine_created;
-
-    (void)ui_wizard_draw(&wb->wizard, &wb->mu, &wcb, &wb->prefs, wb->host.cfg);
+    UiReplHost rhost;
+    wb_fill_repl_host(wb, &rhost);
+    (void)ui_repl_draw(&wb->repl, &wb->mu, &rhost);
 }
 
 static void ui_overlay_render(void *vctx, void *sdl_renderer,
@@ -1053,18 +963,8 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
     wb->last_out_h = out_h;
     wb->last_is_fullscreen = is_fullscreen;
 
-    /* Drain any completed native SDL3 file dialog results on Main Thread */
     ui_drain_dialog_result(wb);
     ui_drain_pending_text(wb);
-
-    /* Tick paced clipboard typer on Main Thread; stop cleanly on power-off or pause */
-    if (ui_clipboard_typer_active(&wb->clip_typer)) {
-        if (wb_powered_off(wb) || (wb->host.dbg && wb->host.dbg->paused)) {
-            ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
-        } else {
-            (void)ui_clipboard_typer_tick(&wb->clip_typer, emu_mono_ns(), wb_emit_slb_cb, wb);
-        }
-    }
 
     if (is_fullscreen) {
         wb->open_menu = TOP_MENU_NONE;
@@ -1076,15 +976,9 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
         ui_draw_open_dropdown(wb, out_w);
     }
     ui_draw_machine_setup(wb);
-    ui_draw_media_manager(wb);
-    ui_draw_net_serial(wb);
-    ui_draw_debug_window(wb);
-    ui_draw_video_rec_window(wb);
-    ui_draw_repl_window(wb);
-    ui_draw_kbd_sheet_window(wb);
     ui_draw_serial_term_window(wb);
-    ui_draw_ft_panel_window(wb);
-    ui_draw_machine_wizard_window(wb);
+    ui_draw_kbd_sheet_window(wb);
+    ui_draw_repl_window(wb);
     mu_end(&wb->mu);
 
     if (r) {
@@ -1098,7 +992,6 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
         *want_text_input = wb->last_want_text_input;
     }
 }
-
 
 void ui_apply_dark_theme(UiWorkbench *wb) {
     mu_Style *s = wb->mu.style;
@@ -1145,18 +1038,7 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
     wb->setup_ivfb_heads = 1;
     wb->chk_audio_enabled = 1;
     wb->setup_audio_volume = (int)XL1200_AUDIO_DEFAULT_VOLUME;
-    wb->chk_video_rec_audio = (wb->host.dbg && wb->host.dbg->video_rec.record_audio) ? 1 : 0;
-    snprintf(wb->buf_create_mb, sizeof(wb->buf_create_mb), "256");
-    snprintf(wb->buf_ckpt_interval, sizeof(wb->buf_ckpt_interval), "0");
-    wb->video_fps = 15;
-    snprintf(wb->buf_video_fps, sizeof(wb->buf_video_fps), "15");
-    wb->chk_attach_t0 = 1;
-    wb->debug_follow_pc = 1;
-    wb->debug_mem_addr = UINT32_C(0xF8007162);
-    snprintf(wb->buf_debug_disasm_addr, sizeof(wb->buf_debug_disasm_addr), "0xF8007162");
-    snprintf(wb->buf_debug_mem_addr, sizeof(wb->buf_debug_mem_addr), "0xF8007162");
 
-    /* Load persistent user preferences (prefs.scm) and apply when present */
     bool prefs_loaded = emu_prefs_load(&wb->prefs, NULL);
     if (prefs_loaded) {
         wb->large_font = wb->prefs.large_font;
@@ -1201,21 +1083,18 @@ UiWorkbench *ui_workbench_create(const UiWorkbenchHost *host) {
         (void)emu_prefs_save(&wb->prefs, NULL);
     }
 
-    ui_wizard_init(&wb->wizard, &wb->prefs, wb->host.cfg);
     ui_kbd_sheet_init(&wb->kbd_sheet);
-    ui_clipboard_typer_init(&wb->clip_typer);
     ui_serial_term_init(&wb->serial_term);
     if (wb->host.serial_host) {
         serial_host_set_tap(wb->host.serial_host, ui_serial_term_on_bytes, &wb->serial_term);
     }
-    ui_ft_panel_init(&wb->ft_panel);
+    ui_repl_init(&wb->repl);
 
     mu_init(&wb->mu);
     wb->mu.text_width = ui_text_width;
     wb->mu.text_height = ui_text_height;
     ui_apply_dark_theme(wb);
     wb_sync_setup_from_cfg(wb);
-    wb_sync_net_serial_from_cfg(wb);
     return wb;
 }
 
@@ -1226,7 +1105,6 @@ void ui_workbench_destroy(UiWorkbench *wb) {
     if (wb->host.serial_host) {
         serial_host_set_tap(wb->host.serial_host, NULL, NULL);
     }
-    ui_clipboard_typer_stop(&wb->clip_typer, wb_emit_slb_cb, wb);
     ui_kbd_sheet_release_all(&wb->kbd_sheet, wb_emit_slb_cb, wb);
     ui_serial_term_destroy(&wb->serial_term);
     if (wb->dlg_mb) {
@@ -1239,8 +1117,6 @@ void ui_workbench_destroy(UiWorkbench *wb) {
         if (!still_in_flight) {
             free(wb->dlg_mb);
         }
-        /* If a native portal dialog callback is still in-flight on exit, leaking
-         * the tiny 1KB mailbox avoids any UAF when the callback later returns. */
         wb->dlg_mb = NULL;
     }
     for (int i = 0; i < 4; i++) {
@@ -1327,16 +1203,9 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     }
     out->menubar_open = (wb->open_menu != TOP_MENU_NONE);
     out->machine_setup_open = wb->win_machine_setup;
-    out->media_manager_open = wb->win_media_manager;
-    out->net_serial_open = wb->win_net_serial;
-    out->debug_open = wb->win_debug;
-    out->debug_tab = wb->debug_tab;
-    out->video_rec_open = wb->win_video_rec;
-    out->repl_open = wb->win_repl;
+    out->repl_open = wb->repl.open;
     out->kbd_sheet_open = wb->win_kbd_sheet;
     out->serial_term_open = wb->serial_term.open;
-    out->ft_panel_open = wb->ft_panel.open;
-    out->machine_wizard_open = wb->wizard.open;
     out->want_text_input = wb->last_want_text_input;
     out->hover_any = wb->last_hover_any;
     out->allow_mouse_capture = ui_overlay_allow_mouse_capture((void *)wb);
@@ -1345,17 +1214,4 @@ void ui_workbench_get_state_for_test(const UiWorkbench *wb,
     out->last_is_fullscreen = wb->last_is_fullscreen;
     out->audio_muted = wb_is_audio_muted(wb);
     out->audio_volume = wb_get_audio_volume(wb);
-    out->video_rec_audio = (wb->chk_video_rec_audio != 0);
-}
-
-void ui_workbench_open_debug_tab(UiWorkbench *wb, int tab) {
-    if (!wb) {
-        return;
-    }
-    if (tab < 0 || tab > 3) {
-        tab = 0;
-    }
-    wb->debug_tab = tab;
-    wb->win_debug = true;
-    wb->reopen_debug = true;
 }

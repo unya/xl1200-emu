@@ -7,7 +7,7 @@ This document covers the Host Shell subsystem of `emu/`: OS portability (`emu_os
 ## 1. Host Runtime & Portability Layer
 
 ### Strict 2-Thread Execution Model (`emu/src/shell/main.c`)
-Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two threads** sharing an `EmuRuntime` coordinator (`emu/src/shell/main.c`):
+Interactive GUI sessions (`ivory-xl1200`) and `--cmd` sessions run with **two threads** sharing an `EmuRuntime` coordinator (`emu/src/shell/main.c`):
 
 1. **Main Thread**:
    - Owns SDL3 window/renderer lifecycle (`sdl_console_poll_events`, `sdl_console_prepare_frame`, `sdl_console_flush_present`) and `microui` UI rendering.
@@ -19,14 +19,14 @@ Interactive GUI sessions (`ivory-xl1200`) and `--puppet` sessions run with **two
    - Acquires `rt.state_mu` and executes `IvoryCoreApi` step chunks up to `min(slice, rt.script_step_ceiling - cpu->instr_count)` instructions, polling `merlin_step_timers`, SCSI/Ethernet/console DMA, and auto-checkpoints (`ivory_ckpt_maybe_auto`).
    - Releases `rt.state_mu` cleanly between slices so Main Thread UI rendering, Scheme tasks, and IPC inspection never contend on fine-grained per-instruction locks.
 
-Separate synchronous entry paths (`--steps N` without GUI, `--puppet` without `--headless` vs continuous) share `debug_ctl_run_budget` and `emu_script_tick`.
+Separate synchronous entry paths (`--steps N` without GUI, `--cmd` without `--headless` vs continuous) share `debug_ctl_run_budget` and `emu_script_tick`.
 
 ### Powered-Off Startup vs `--autostart`
 By design ([main.c](../../emu/src/shell/main.c#L3809-L3826)), interactive GUI launches start **powered off** (`dbg.powered_off = true`, `dbg.paused = true`): the SDL3 window, top menu bar, and **Machine Setup** (automatically opened when firmware/config is missing or incomplete) appear first, and firmware loads only when the user clicks **Power On** (or triggers `power-on` over debug IPC).
 
 Automatic immediate boot happens when any of these are true:
 - `--autostart` on the CLI, or `:autostart #t` inside `(define-machine ...)`
-- `--headless`, `--puppet`, `--puppet-file`, `--puppet-stdio`, `--script`, `--eval`, or `--steps`
+- `--headless`, `--cmd <cmds|->`, `--script`, `--eval`, or `--steps`
 - `--load <file.snap>` (restores a powered-on machine snapshot; stays paused in GUI unless `--autostart` or non-interactive flags are passed)
 
 ### CLI Flag Reference (`EmuCliConfig` in `emu/src/shell/main.c`)
@@ -38,7 +38,7 @@ Automatic immediate boot happens when any of these are true:
 | **SCSI Storage (IDs 0–6)** | `--disk <path>` (RO), `--disk-rw <path>`, `--disk-overlay <path>`, `--overlay-file <path>`, `--cdrom <iso>`, `--scsi-disk <id>:<path>[:ro\|:rw\|:overlay[=<ovl>]]`, `--scsi-cdrom <id>:<path>`, `--scsi-tape <id>:<path>[:ro\|:rw]` |
 | **Ethernet & Serial** | `--eth-user`, `--eth-net <cidr>`, `--eth-hostfwd <tcp\|udp:[haddr]:<hport>-[gaddr]:<gport>>`, `--eth-tap <if>`, `--eth-veth <if>` / `--eth-packet <if>`, `--eth-mac <xx:xx:xx:xx:xx:xx>` (alias `--mac`), `--serial-a <none\|script\|tcp-listen:...\|tcp:...\|pipe:...\|file:...>`, `--serial-b <spec>` |
 | **Display, Audio & Capture** | `--headless`, `--overscan <trim\|full>`, `--no-status-bar`, `--keymap <name>` / `--list-keymaps`, `--mouse-mode <capture\|relative>`, `--no-audio`, `--audio-volume <0..100>` (default `60`), `--record-y4m <path>`, `--record-fps <1..60>` (default `15`), `--dump-pbm <path>`, `--dump-panel-ppm <path>` |
-| **Debug, Puppet & Snapshots** | `--steps <N>`, `--break <hex_vma>`, `--trace`, `--puppet <cmds>`, `--puppet-file <path>`, `--puppet-stdio`, `--debug-sock <path>` / `--debug-pipe <name>`, `--debug-tcp <[addr]:port>`, `--no-debug-sock` / `--no-debug-pipe`, `--ckpt-interval <N>`, `--ckpt-max <M>`, `--ckpt-ttl <sec>` |
+| **Debug, Commands & Snapshots** | `--steps <N>`, `--break <hex_vma>`, `--trace`, `--cmd <cmds\|->`, `--load-user-actions`, `--debug-sock <path>` / `--debug-pipe <name>`, `--debug-tcp <[addr]:port>`, `--no-debug-sock` / `--no-debug-pipe`, `--ckpt-interval <N>`, `--ckpt-max <M>`, `--ckpt-ttl <sec>` |
 
 ### POSIX & Win32 / MinGW-w64 Portability Layer
 | Header | Purpose & Implementation Split |
@@ -85,40 +85,31 @@ Implemented in [sdl_console.c](../../emu/src/ui/sdl_console.c) and [keymap.c](..
 
 ---
 
-## 3. `microui` Workbench UI (`emu/src/ui/ui_*.c`, `ivory_ui*.h`)
+## 3. `microui` 4-Window Workbench UI (`emu/src/ui/ui_*.c`, `ivory_ui*.h`)
 
-The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas with 2× HiDPI antialiased proportional Inter typography and icon atlases (`emu/src/ui/ui_font_atlas.c`) via a `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar, 6 floating workbench windows, and dedicated helper panels (**Machine Setup Wizard** `ui_machine_wizard.c`, interactive **Symbolics Keymap Pad** `ui_kbd_sheet.c`, built-in **Serial Terminal** `ui_serial_term.c`, **FrameThrower/AVP Panel** `ui_ft_panel.c`, and persistent UI preferences `ui_prefs.c`):
+The immediate-mode overlay uses vendored `rxi/microui` v2.02 rendered into an SDL3 texture atlas with PackBits-RLE-compressed 2× HiDPI antialiased proportional Inter typography and icon atlases (`emu/src/ui/ui_font_atlas.c`) via a `28 px` (`XL1200_TOP_MENUBAR_HEIGHT`) top menu bar and **4 floating windows** (`Machine Setup`, `Serial Console`, `Keyboard Reference`, and `s7 Listener`):
 
 ### Top Menu Bar (`ui_draw_top_menubar`, hidden in `F11` Fullscreen)
 - **Menus**:
-  - `Machine`: `Configure Machine...`, `Open Config (.scm)...`, `Save Config`, `Save Config As...`, `Power On` / `Pause / Resume`, `Send NMI (Drop to FEP)`, `Warm VME Reset`, `Cold Power Reset`, `Quit`
-  - `Media`: `Configure SCSI Disks...` (opens `Machine Setup` on the `Disks & SCSI` tab), `Disk & Image Tools...`, `Insert / Swap CD (ID 4)...`, `Eject CD-ROM (ID 4)`, `Insert Tape RW (ID 5)...`, `Insert Tape RO (ID 5)...`, `Create Blank Tape...`, `Eject Tape (ID 5)`
-  - `Net & Serial`: `Network & Serial...`
-  - `Actions`: dynamic buttons for every `(define-action ...)` registered in `s7` (showing `[hotkey]`), `Load Script (.scm)...`, `Cancel Running Actions`
-  - `Debug`: `Debug & Snapshots...`, `s7 Lisp REPL...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Video Recording...`, `Save Bug Dump (.zip)...`, `Hot-Reload Core`
-  - `View`: `Toggle Fullscreen (F11)`, `Toggle Overscan Trim`, `Toggle Status LED Bezel`, `Large UI Font (18px)` toggle, `Video Recording...`, `Keyboard Mapping...` (opens the 9-profile `TOP_MENU_KEYMAP` picker), `Show Color Monitor`, `B&W Console (Debug)` (shown in `--color-primary` mode), `Mute Console Audio`
-- **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), crimson **`Stop REC mm:ss`** (shown while `.y4m` video recording is active for one-click stop with live elapsed time), **`Bug Dump`** (one-click single-archive `.zip` bug report saver pre-populated with `ivory-bug-report-YYYYMMDD-HHMMSS.zip`), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint (`Setup Machine to Boot`, `Powered off (Power On)`, `Paused (Click Resume)`, `Click screen to capture`, or recent toast).
+  - `Machine`: `Machine Setup...`, `Open Config (.scm)...`, `Recent Machines...`, `Save Config`, `Save Config As...`, `Power On` / `Pause / Resume`, `Send NMI (Drop to FEP)`, `Warm VME Reset`, `Cold Power Reset`, `Quit`
+  - `Actions`: dynamic entries for every `(define-action ...)` registered in `s7` (showing `[hotkey]`), `Load Script (.scm)...`, `Reload Action Scripts`, `Cancel Running Actions`, `s7 Listener...`, `Save Snapshot...`, `Load Snapshot...`, `Save Screenshot...`, `Hot-Reload Core`
+  - `View`: `Toggle Fullscreen (F11)`, `Toggle Overscan Trim`, `Toggle Status LED Bezel`, `Large UI Font (18px)` toggle, `Keyboard Mapping...` (9-profile `TOP_MENU_KEYMAP` picker), `Show Color Monitor` (per head), `B&W Console (Debug)` (in `--color-primary` mode), `Mute Console Audio`, `Scaling: ...`, `Resize Window 1:1 Native`, `B&W CRT: ...`, `Release Hotkey: ...`, `Serial Console...`, `Keyboard Reference...`, `s7 Listener...`
+- **Quick Controls**: `| Stop Task` (shown while Scheme coroutines are active), crimson **`Stop REC mm:ss`** (shown while `.y4m` video recording is active), **`Bug Dump`** (writes a plain directory bundle pre-named `ivory-bug-report-YYYYMMDD-HHMMSS`), `Power On` / `Pause` / `Resume` button, `KM:<badge>` quick keymap selector, and live status hint / compact FrameThrower badge.
 
-### 6 Floating Workbench Windows
-1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Save & Power On`):
-   - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, Main/IO revisions, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, and `Save NVRAM Now`.
-   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM preset buttons (`8` / `12` / `16` / `20` / `32` / `64` / `128` / `256 MW` + live multi-bank split display), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, `Overscan Trim (1084x812)`, `Host Key Repeat (Typematic)`, VMEbus Expansion Cards (`Univision UDC-3400`, `FrameThrower`, `FT: Auto (4B/1B)` / `FT: 4 Boards` / `FT: 1 Board` toggle, `Color Primary Console (CCU)`, `IVPV`, `IVFB` + `IVFB Heads` cycle, `PV HOST: Root Dir`, `PV RPC Sidecar`), and `Console Audio` (`Mute`, `25%`/`60%`/`100%`, `Test Beep`).
-   - `[Disks & Storage]`: 4-bus disk attachment tabs covering IO0 SCSI (`0..6`), IO0 ESDI, and expansion I/O board SCSI buses (matching the active I/O board count, including `:io1-scsi` `.scm` support), period-correct XL1200 ESDI & SCSI drive presets, `Empty` / `Disk` / `CD-ROM` / `Tape` & `RW` / `RO` / `Ovl` modes, native `Browse...`, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl`.
-2. **`Disk & Image Tools`** — Active attached storage summary across active I/O boards, 2-click overlay commit/reset, and the embedded FEPFS & Disk Image Toolkit (create initialized XL1200 FEPFS disk with period-correct ESDI/SCSI drive presets, create blank disk/tape, inspect image metadata including APM/HFS hidden volume inventories, and **Convert MacIvory...**).
-3. **`Network & Serial`** — Network backend mode (`None`, `User NAT (slirp)`, `CHUDP + SLIRP Mux`, `CHUDP`, `Linux/Win TAP`, `PCAP / Npcap`), CIDR, host port-forwarding rules, and Serial A/B (`none`, `script`, `tcp-listen:<[a]:port>`, `tcp:<[a]:port>`, `pipe:<name_or_path>`, `file:<path>`, plus built-in **Serial Terminal**).
-4. **`Debug & Snapshots`** — 4-tab live symbolic debugger and checkpoint workbench:
-   - `[Overview & Controls]`: Live `PC`/`SP`/`FP`/`LP`/`LED`/`instr_count` readout, `Save Bug Dump (.zip)...`, `Save .snap...` / `Load .snap...`, `Video Recording...` / `Stop .y4m Rec`, `Screenshot...` (`.pbm`/`.ppm`), `Reload Core`, COW checkpoint table (`Take`, `Restore`, `Pin`, `Del`, auto-interval/max/TTL, `Rewind -1`, `Goto instr`), and Breakpoints (`0..7`) + VMA/PMA Write Watchpoints (`0..3`).
-   - `[Registers & State]`: Full Ivory Rev 4 CPU registers, BAR0–3, `US-CLK`/`PREEMPT`, `ZONE-OLD`/`EPH-OLD`, W3x64 FPA status, and decoded active trap context (`trap_mode`, vector, handler, Rev 4 microstate).
-   - `[Disassembly & Stack]`: Live 40-bit disassembly around `PC` (or custom VMA) in human or canonical Lisp S-expression mode (`ivory_disasm.c`) alongside a symbolic control-stack backtrace (`ivory_sym_walk.c`) with resolved Genera function names.
-   - `[Memory]`: Side-effect-free VMA/PMA memory and Genera tagged object inspector.
-5. **`Video Recording`** — Dedicated YUV4MPEG2 (`.y4m`) capture controls: live resolution/FPS/frame-count/duration telemetry, output path textbox + `Browse...` (pre-filled with `ivory-video-YYYYMMDD-HHMMSS.y4m`, auto-appending `.y4m`), FPS preset buttons (`10`, `15`, `24`, `30`, `60`) + custom `1..60` FPS input, live capture geometry checkboxes (`Trim Overscan Border`, `Include Status LED Bezel`), `Start Recording` / `Stop Recording` + `Save As & Start...`, and an `ffmpeg` MP4 conversion hint.
-6. **`s7 Lisp REPL`** — Scrollable evaluation transcript, textbox with `SDL_StartTextInput` focus, `Ctrl+V` clipboard paste, `Ctrl+C` copy of current input, and `Up`/`Down` command history recall.
+### 4 Floating Workbench Windows
+1. **`Machine Setup`** — Three tabs (`Open .scm...`, `Save`, `Save As...`, `Clone / Save As...`, `Save & Power On`):
+   - `[Identity & NVRAM]`: Machine name, Merlin Main/IO serials, IO part number, `IO0 Mfg/Func Rev`, `IO0 Minor Rev`, `IO0 Mfg Days`, `Sony Monitor` toggle, Symbolics MAC (`08:00:05:..`) with `Gen Symbolics MAC` button, NVRAM file picker (`Browse...`), `Historical RTC` year override, `-28y Y2K shift`, and `Save NVRAM Now`.
+   - `[Firmware & Memory]`: `Boot PROM low` (`115988` or combined `rom.dump`), `Boot PROM high` (`115989`), `IFEP Kernel`, RAM presets (`8`–`256 MW` + live bank split), `I/O Boards` cycle (`1..3`), `Realtime Microsecond Clock`, `CPU Idle-Yield Power Saving`, `Overscan Trim`, `Host Key Repeat (Typematic)`, VMEbus expansion toggles (`Univision`, `FrameThrower` LLE + FPU + AVP + video-in, `IVPV`, `IVFB`), and `Console Audio`.
+   - `[Disks & Storage]`: Dynamic 4-bus disk attachment tabs (`IO0 SCSI`, `IO0 ESDI`, `IO1 SCSI`, `IO1 ESDI`) with `Empty` / `Disk` / `CD-ROM` / `Tape`, `RW` / `RO` / `Ovl` modes, native `Browse...`, `Apply Disk Changes Live`, and 2-click `Commit Ovl` / `Reset Ovl`.
+2. **`Serial Console`** (`ui_serial_term.c`) — Passive/bidirectional ANSI-stripped terminal tap across Serial A, Serial B, and Console channels.
+3. **`Keyboard Reference`** (`ui_kbd_sheet.c`) — Interactive 88-key Symbolics keyboard layout with sticky modifier latching and custom `s7` `(define-soft-key ...)` buttons.
+4. **`s7 Listener`** (`ui_repl.c`) — Pure-C11 `s7` Scheme REPL with caret editing, 16-entry `Up`/`Down` history recall, `Tab` completion via `(emu/complete prefix)`, live paren-balance pill (ignoring strings/comments), auto-scrolling 32 KiB transcript, `Copy`, `Clear`, and discoverability chips (`(emu/state)`, `(emu/help)`, `(emu/actions)`, `Reload Actions`).
 
-### Single-Archive Beta Bug Report (`ivory_bug_report.h`, `bug_report.c`)
-Clicking **`Bug Dump`** in the top menu bar (or `Debug -> Save Bug Dump (.zip)...`, `Debug & Snapshots -> Save Bug Dump (.zip)...`, or running `bug-report [path.zip]` over live debug IPC) writes a single standard DEFLATE-compressed `.zip` archive atomically with zero external CLI or compression library dependencies:
+### Directory-Based Beta Bug Report (`ivory_bug_report.h`, `bug_report.c`)
+Clicking **`Bug Dump`** in the top menu bar (or running `bug-report [dir]` over live debug IPC or `(emu/export-bug-report [dir])` from `s7`) creates a plain directory bundle (`ivory_bug_report_save_dir()`) containing:
 - `README.txt` — manifest and privacy notice for beta testers
-- `report.txt` — UTC timestamp, host/build/CPU accel tier, full Ivory Rev 4 CPU & W3x64 FPA registers, decoded active trap context (mode, vector, handler, Rev 4 microstate), non-zero scratchpad, **symbolic disassembly window around `PC`**, control stack window with Genera object summaries & **16-frame symbolic backtrace**, Merlin-II/Memory-Banks/PIT/SCSI/Ethernet/VMEbus/Color/FrameThrower/`IVPV`/Audio/Console/VRAM/Serial/Checkpoint diagnostics
-- `config.scm` — privacy-sanitized machine configuration (local directory prefixes stripped to basenames)
+- `report.txt` — UTC timestamp, host/build/CPU accel tier, Ivory Rev 4 CPU & W3x64 FPA registers, decoded trap context, non-zero scratchpad, symbolic disassembly around `PC`, control stack backtrace, and peripheral diagnostics
+- `config.scm` — privacy-sanitized machine configuration formatted via `emu_script_format_machine_config(cfg, true, ...)`
 - `screen.ppm` — XL1200 monochrome VRAM + front-panel LED strip screenshot
 - `color-screen.ppm` — VMEbus color display framebuffer capture (plus `color-screen-head<N>.ppm` for multi-head `IVFB` when active)
 - `nvram.bin` — raw 2 KiB Mostek MK48T02 NVRAM dump
@@ -183,18 +174,23 @@ Machine configurations (see [emu/xl1200.scm.example](../../emu/xl1200.scm.exampl
 
 Supported `:rom` forms: a single string (`"rom.dump"` or `"115988-e.bin"` with automatic `115989` sibling probing), a 2-element list `'("115988-e.bin" "115989-e.bin")`, or `#f`. `:ram-mw` accepts `1..776`. Optional `:eco #x...`, `:vme-univision`, `:vme-framethrower`, `:framethrower-boards` (`:auto` | `1` | `4`), `:kernel`, `:snapshot`, and `:autostart #t` are also supported and persisted when configured. In unpack-and-run release bundles, `xl1200.scm` is auto-discovered next to the bundle root (`<exe_dir>/../xl1200.scm`), `emu_script_eval_file()` adds the config's `base_dir` to s7 `*load-path*`, and `scripts/genera-autoinstall.scm` is prepackaged into the GUI **Actions** menu via `*xl-gui-action-mode*`.
 
-### Surgical Byte-Span `Save Config`
-When saving from the GUI (`Machine -> Save Config` / `Machine Setup -> Save Config`), `emu_script_save_machine_config` locates the exact top-level `(define-machine ...)` S-expression span in the original `.scm` file (`find_top_level_define_machine_span`), rewrites only that span atomically via `.tmp` + `emu_atomic_replace`, and preserves all surrounding comments, `(define-action ...)`, `(emu/on-boot ...)`, and custom Scheme helpers verbatim.
+### Surgical Byte-Span `Save Config` & `prelude.scm` Sole S-Expression Parser
+`emu/src/shell/prelude.scm` (embedded at build time into `build/gen/emu_prelude.inc`) is the **sole S-expression parser** in the emulator — there are no custom C S-expression lexers. It owns:
+- User preferences (`prefs.scm` via `(emu/%parse-prefs-string)`),
+- Surgical `(define-machine ...)` splicing (`(emu/%splice-define-machine)` using `s7` `read` + `port-position`) preserving all surrounding comments, `(define-action ...)`, `(emu/on-boot ...)`, and custom Scheme helpers verbatim,
+- Config formatting (`(emu/format-machine-config :redact-paths #t|#f)` shared by both `Save Config` and `bug_report.c`),
+- Introspection & completion (`(emu/actions)`, `(emu/complete prefix)`, `(emu/help [prefix])`), and
+- Drop-in action scripts in `$CONFIG_DIR/action-scripts/*.scm` (`(emu/load-action-scripts!)` / `(emu/reload-action-scripts!)`, auto-loaded in GUI mode or with `--load-user-actions`).
 
 ### `(define-action ...)` & Pure-Scheme `call/cc` Cooperative Scheduler
-User-defined macros in `.scm` files register GUI menu items + hotkeys in the `Actions` menu:
+User-defined macros in `.scm` files (or `$CONFIG_DIR/action-scripts/*.scm`) register GUI menu items + hotkeys in the `Actions` menu:
 
 ```scheme
 (define-action quick-checkpoint (:label "Take Checkpoint" :hotkey "F5")
   (emu/cmd "ckpt take quick"))
 ```
 
-Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in the `g_s7_prelude` ([emu_script.c](../../emu/src/shell/emu_script.c#L2897)):
+Non-blocking automation uses pure Scheme first-class continuations (`call/cc`) in `emu/src/shell/prelude.scm`:
 - `(emu/spawn label thunk)` and `emu/yield-until` suspend tasks in `*emu-tasks*` and compute the earliest target instruction count (`*emu-script-step-ceiling*`) via `emu/%recompute-ceiling!`.
 - In continuous GUI/runtime execution, `emu_thread` runs uninterrupted up to that ceiling (`rt.script_step_ceiling`), then `main` ticks ready tasks via `emu_script_tick()`, resuming each continuation cleanly without blocking SDL events or UI frames.
 - In `--steps` / synchronous runs (`*emu-yield-esc*` is `#f`), `emu/yield-until` falls back to `emu/%run-sync-until!` using `emu/%sync-step!`.
@@ -216,7 +212,7 @@ Every command handler writes into a unified `DebugCtlSink` spanning four fronten
    - POSIX: `AF_UNIX` stream socket `/tmp/ivory-xl1200-<pid>.sock` (cleaned up on exit)
    - Windows: Win32 Named Pipe `\\.\pipe\ivory-xl1200-<pid>`
 2. **Dual-stack TCP listener** (`--debug-tcp [host:]port` or `:debug-tcp`): `0.0.0.0:port` / `[::]:port` via `EmuTcpListener`.
-3. **Puppet mode** (`--puppet "<cmds>"`, `--puppet-file`, `--puppet-stdio`): semicolon/newline script execution against the exact same parser.
+3. **Command mode** (`--cmd "<cmds|->"`): semicolon/newline script execution against the exact same `s7`-dispatched parser (`emu_script_dispatch_ctl()`).
 4. **`s7` bridge** (`emu/cmd "..."`): direct in-process invocation without socket overhead.
 
 Client convenience helper: `python3 scripts/xl1200-ctl.py [--list | --sock PATH | --pipe NAME | --tcp HOST:PORT] [COMMAND...]` (cross-platform Linux/macOS/Windows one-shot & interactive REPL; see [`docs/TROUBLESHOOTING.md`](../TROUBLESHOOTING.md)).
@@ -235,6 +231,6 @@ Client convenience helper: `python3 scripts/xl1200-ctl.py [--list | --sock PATH 
 ### COW Checkpoints, Deterministic Replay & `.snap` v2 Binary Format ([snapshot.c](../../emu/src/shell/snapshot.c), [ivory_snapshot.h](../../emu/include/ivory_snapshot.h))
 - **256-Word COW Dirty-Page Checkpoints (`IvoryCheckpointStore`)**: Checkpoints deduplicate unmodified `256`-word Ivory pages across Main RAM, expansion banks (`Mem0..2`), VRAM, ROM, and SCSI overlays using page-hash refcounting, tracking unique page memory and eviction via `--ckpt-max` / `--ckpt-ttl` / `pin`.
 - **Deterministic Input Replay (`rewind` / `goto`)**: Keyboard packets, mouse deltas, serial RX bytes, NMI, warm resets, and timer ticks are logged against `cpu->instr_count` in `store->input_log`. `goto <instr>` locates the nearest preceding checkpoint and deterministically replays logged hardware inputs step-exact up to the requested instruction count.
-- **Sparse `.snap` Binary Format (`IVORY_SNAP_MAGIC = 0x59525649`, `"IVRY"`, v2 with v1 load compatibility)**:
+- **Sparse `.snap` Binary Format (`IVORY_SNAP_MAGIC = 0x59525649`, `"IVRY"`, v2 only — v1 rejected with `IVORY_ERR_BAD_FORMAT`)**:
   - `24`-byte header: `[magic:u32, version:u32 (2), payload_size:u64, fnv1a_64(payload):u64]`
   - Payload: struct/size guard metadata -> host-pointer-sanitized `IvoryCpu`, `MerlinBoard`, `boot_comm`, `map_cache` -> `io_sram` & `scsi_io_buf` -> sparse non-zero `256`-word pages for `boot_prom`, Main `ram`, and `vram` -> per-target sparse SCSI overlays -> deterministic `IvoryInputEvent` log -> **`EBNK`** (`0x4B4E4245`) sparse expansion memory bank pages (`Mem0..2`) -> **`VME0`** (`0x30454D56`) serialized VMEbus card state chunks (Univision, FrameThrower `VFT0`, `IVPV`, `IVFB`).

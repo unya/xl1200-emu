@@ -1,8 +1,8 @@
 /*
  * SPDX-License-Identifier: MIT
  *
- * ivory_ui_kbd.h — Interactive Graphical Symbolics 88-Key Keyboard Cheat Sheet,
- *                  Soft-Key Pad (with s7 extensibility) & Paced Clipboard Typer
+ * ivory_ui_kbd.h — Interactive Graphical Symbolics 88-Key Keyboard Cheat Sheet
+ *                  and Soft-Key Pad (with s7 extensibility)
  *
  * Host-shell module linked into ivory-xl1200 and test_ui_workbench only.
  * Zero libivory_core ABI impact and zero sdl_console.o dependency.
@@ -53,10 +53,6 @@ typedef struct UiKbdSheetDrawParams {
     void                   *emit_ctx;
     const UiSoftKeyDef     *custom_keys;               /* Optional: s7 (define-soft-key ...) entries */
     size_t                  custom_key_count;
-    bool                    clipboard_typing_active;
-    size_t                  clipboard_typing_remaining;
-    bool                   *out_request_type_clipboard; /* Optional: set true on "Type Clipboard" click */
-    bool                   *out_request_stop_clipboard; /* Optional: set true on "Stop Typing" click */
 } UiKbdSheetDrawParams;
 
 void ui_kbd_sheet_init(UiKbdSheetState *state);
@@ -76,38 +72,6 @@ void ui_kbd_sheet_draw_contents(struct mu_Context *ctx, UiKbdSheetState *state,
 bool ui_kbd_sheet_draw_window(struct mu_Context *ctx, UiKbdSheetState *state,
                               const char *title, int x, int y, int w, int h,
                               const UiKbdSheetDrawParams *params);
-
-/* ========================================================================== *
- * 3. Paced "Type Clipboard into Guest" SLB Injector                          *
- * ========================================================================== */
-
-#define UI_CLIPBOARD_MAX_EVENTS       8192U
-#define UI_CLIPBOARD_DEFAULT_DELAY_MS 20U
-#define UI_CLIPBOARD_RETURN_EXTRA_MS  30U
-
-typedef struct UiClipboardEvent {
-    uint16_t slb_packet;
-    uint16_t delay_after_ms;
-} UiClipboardEvent;
-
-typedef struct UiClipboardTyper {
-    UiClipboardEvent events[UI_CLIPBOARD_MAX_EVENTS];
-    size_t           head;
-    size_t           count;
-    uint64_t         next_emit_ns;
-    bool             active;
-    bool             live_shift_down;
-} UiClipboardTyper;
-
-void   ui_clipboard_typer_init(UiClipboardTyper *typer);
-size_t ui_clipboard_typer_start(UiClipboardTyper *typer, const char *text,
-                                size_t len, uint32_t delay_ms);
-bool   ui_clipboard_typer_tick(UiClipboardTyper *typer, uint64_t now_ns,
-                               IvoryKeymapEmitFn emit_fn, void *emit_ctx);
-void   ui_clipboard_typer_stop(UiClipboardTyper *typer,
-                               IvoryKeymapEmitFn emit_fn, void *emit_ctx);
-bool   ui_clipboard_typer_active(const UiClipboardTyper *typer);
-size_t ui_clipboard_typer_remaining(const UiClipboardTyper *typer);
 
 #ifdef __cplusplus
 }

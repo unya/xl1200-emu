@@ -162,10 +162,9 @@ HEADERS := \
 	include/ivory_fep_tools.h \
 	include/ivory_serial_host.h \
 	include/ivory_ui.h \
-	include/ivory_ui_wizard.h \
 	include/ivory_ui_kbd.h \
 	include/ivory_ui_serial_term.h \
-	include/ivory_ui_ft_panel.h \
+	include/ivory_ui_repl.h \
 	include/ivory_bug_report.h \
 	include/ivory_disasm.h \
 	include/ivory_sym_walk.h \
@@ -235,10 +234,9 @@ UI_SRCS := \
 	$(SRC_DIR)/ui/ui_wb_menus.c \
 	$(SRC_DIR)/ui/ui_wb_windows.c \
 	$(SRC_DIR)/ui/ui_font_atlas.c \
-	$(SRC_DIR)/ui/ui_machine_wizard.c \
 	$(SRC_DIR)/ui/ui_kbd_sheet.c \
 	$(SRC_DIR)/ui/ui_serial_term.c \
-	$(SRC_DIR)/ui/ui_ft_panel.c
+	$(SRC_DIR)/ui/ui_repl.c
 
 DEBUG_CTL_SRCS := \
 	$(SRC_DIR)/shell/debug_ctl.c \
