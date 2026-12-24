@@ -1,6 +1,7 @@
 ---
 title: "XL1200 Hardware Alignment, .IBIN Toolchain, VMEbus, Univision 82786, Audio & FrameThrower Spec"
 date: 2026-12-04
+commit: "b88270aa1d36addbcc5da39014361b31de4ae621"
 summary: "Hardware alignment across Ivory CPU/GC/FPA and Merlin-II I/O, full 42-opcode .IBIN FASL support in ivasm, sparse expansion RAM (up to 776 MW), Merlin-II VMEbus/VIC068 bridge (Core ABI v5), complete Univision UDC-3400 Intel 82786 GP+DP with dual-head SDL3, XL1200 console beeper audio + .wav sidecar, IVPV idle yield, and full FrameThrower .ibin hardware reference."
 ---
 

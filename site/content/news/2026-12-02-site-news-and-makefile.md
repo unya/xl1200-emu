@@ -1,6 +1,7 @@
 ---
 title: "Public Documentation Site, Top-Level Makefile & Human-Prose Attribution"
 date: 2026-12-02
+commit: "d94e4d9e0f35ef02843e291ae5407863c2a29429"
 summary: "Added the top-level Makefile (including local Hugo dev server), inline human-written prose framing and edit guards, and this News section."
 ---
 

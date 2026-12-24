@@ -156,7 +156,6 @@ Machine configurations (see [emu/xl1200.scm.example](../../emu/xl1200.scm.exampl
   :vme-ivfb     #f                ; #f | #t | 0..4
   :ivfb-heads   1
   :pv-host-dir  #f
-  :pv-rpc-socket #f
   :audio        #t
   :audio-volume 60
   :overscan     :trim
@@ -224,7 +223,7 @@ Client convenience helper: `python3 scripts/xl1200-ctl.py [--list | --sock PATH 
 | **Breakpoints & Watchpoints** | `break <hex>` / `del <hex>` / `clear` / `list` (up to `8` VMA breakpoints); `watch pma\|vma <hex>` / `list` / `clear [idx]` (up to `4` write watchpoints) |
 | **Symbolic Debug & Profiling** | `regs`, `disasm [--lisp] [vma] [count]`, `bt [max_frames]`, `bt-sym [max_frames]`, `inspect <hex_vma>`, `trap-info`, `mem <hex_vma> [count]`, `pma <hex_pma> [count]`, `hw`, `sample [N]` (top-16 hot PCs), `sample-sym [samples] [step_k] [out.folded]` (top-20 hot functions + flamegraph export), `bug-report [dir]`, `trace on\|off` |
 | **Hardware & Settings** | `clock [realtime\|deterministic]`, `idle-yield [on\|off\|status]`, `keymap [status\|list\|set <name>]`, `audio [on\|off\|mute\|unmute\|volume <0..100>\|test [ms]\|status]`, `vme-list`, `scsi ...`, `disk ...`, `serial ...`, `reload [path]` |
-| **Paravirtual (`IVPV`) & RPC** | `pv-status`, `pv-mouse <sid> <x> <y> [btn] [whl]`, `rpc-ping`, `rpc-eval <pkg> <form>`, `rpc-compile-load <path>`, `rpc-last` |
+| **Paravirtual (`IVPV`)** | `pv-status`, `pv-mouse <sid> <x> <y> [btn] [whl]` |
 | **Input & Media Capture** | `type <text>`, `key <name>`, `keydown <name>`, `keyup <name>`, `mouse <dx> <dy> [btn]`, `serial-rx <ch> <hex>`, `record start <path> [fps] [audio\|no-audio\|color\|bw] \| stop \| status`, `dump <path.pbm>`, `dump-panel <path.ppm>`, `color-dump [head] <path.ppm>` |
 | **Checkpoints & `.snap`** | `ckpt [take [lbl]\|list\|config\|purge\|pin\|unpin\|del\|clear]`, `rewind [id\|-N]`, `goto <instr>`, `save <path>`, `load <path>` |
 

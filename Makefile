@@ -23,7 +23,7 @@ endif
 SITE_OUT := $(abspath $(SITE_DIR))
 
 .PHONY: help all dist-all release-all \
-        emu prom site site-serve serve dev \
+        emu prom site site-serve serve dev serve-site \
         linux windows linux-bundle \
         test test-emu test-e2e test-win test-ivasm check-human-prose \
         clean
@@ -40,7 +40,7 @@ help:
 		'' \
 		'Website Dev Server:' \
 		'  make site-serve        Start Hugo live-reload dev server at http://$(HUGO_BIND):$(HUGO_PORT)/' \
-		'  make serve | make dev  Aliases for site-serve' \
+		'  make serve | make dev | make serve-site  Aliases for site-serve' \
 		'' \
 		'Distribution & Cross-Platform Builds (via Nix):' \
 		'  make linux             Build & stage Linux x86_64 binaries into dist/linux-x86_64/' \
@@ -78,6 +78,7 @@ site-serve:
 
 serve: site-serve
 dev: site-serve
+serve-site: site-serve
 
 linux:
 	@mkdir -p "$(CURDIR)/dist/linux-x86_64"

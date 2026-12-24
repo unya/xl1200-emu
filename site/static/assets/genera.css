@@ -572,6 +572,40 @@ a:focus-visible {
   font-size: 0.93rem;
 }
 
+.feature-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem;
+  margin-top: 0.65rem;
+}
+
+.feature-box {
+  border: 1px solid var(--border);
+  padding: 0.75rem 0.95rem;
+  background: var(--surface-alt);
+}
+
+.doc-content .feature-box h4 {
+  margin: 0 0 0.5rem 0;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--border-soft);
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.doc-content .feature-box ul {
+  margin: 0;
+  padding-left: 1.15rem;
+}
+
+.doc-content .feature-box li {
+  margin: 0.32rem 0;
+  font-size: 0.91rem;
+  line-height: 1.42;
+}
+
 /* ========================================================================== *
  * News Pane (Welcome Page) & Blog Archive / Single Entry                     *
  * ========================================================================== */
@@ -1437,7 +1471,8 @@ pre.mermaid svg {
 @media (max-width: 960px) {
   .hero-grid,
   .two-col,
-  .doc-group-grid {
+  .doc-group-grid,
+  .feature-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .gallery-grid {

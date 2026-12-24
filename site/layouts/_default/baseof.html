@@ -7,6 +7,8 @@
   {{- $meta = partial "doc_meta.html" . -}}
 {{- end -}}
 {{- $pageTitle := cond (ne (index $meta "title" | default "") "") (index $meta "title") (.Title | default site.Title) -}}
+{{- $cssHash := substr (md5 (readFile "static/assets/genera.css")) 0 8 -}}
+{{- $jsHash := substr (md5 (readFile "static/assets/genera.js")) 0 8 -}}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -23,7 +25,7 @@
   {{- end }}
   <link rel="icon" type="image/svg+xml" href="{{ "assets/favicon.svg" | relURL }}">
   <script>(function(){document.documentElement.classList.add('has-js');try{var s=localStorage.getItem('ivory-xl1200-polarity');var t=(s==='wob'||s==='bow')?s:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches?'wob':'bow');document.documentElement.setAttribute('data-theme',t);}catch(_){}})();</script>
-  <link rel="stylesheet" href="{{ "assets/genera.css" | relURL }}">
+  <link rel="stylesheet" href="{{ printf "assets/genera.css?v=%s" $cssHash | relURL }}">
   {{- if $hasMath }}
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   {{- end }}
@@ -47,7 +49,7 @@
     </div>
   </div>
 
-  <script src="{{ "assets/genera.js" | relURL }}"></script>
+  <script src="{{ printf "assets/genera.js?v=%s" $jsHash | relURL }}"></script>
   {{- if $hasMath }}
   <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
   <script>(function(){if(!window.katex)return;document.querySelectorAll('.math-block[data-tex]').forEach(function(el){katex.render(el.getAttribute('data-tex'),el,{displayMode:true,throwOnError:false});});document.querySelectorAll('.math-inline[data-tex]').forEach(function(el){katex.render(el.getAttribute('data-tex'),el,{displayMode:false,throwOnError:false});});})();</script>

@@ -1,6 +1,6 @@
 # Symbolics XL1200 Emulator (`emu/`)
 
-The `emu/` subsystem is a from-scratch C11 (plus optional x86-64-v3 AVX2/ASM/JIT and ARMv8.0-A + NEON assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, sparse multi-bank RAM expansion up to 776 MW, Merlin-II VMEbus/memory controller with 1–3 I/O boards, monochrome console framebuffer & SDL3 console beeper, simultaneous VMEbus color & paravirtual cards (Univision UDC-3400, Symbolics FrameThrower + AVP, `IVPV`, `IVFB`), WD33C93A SCSI-2, DP8466 ESDI, Intel 82586 Ethernet (`libslirp`/TAP/PCAP/`CHUDP`/`eth_mux`), MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC & sync HDLC/modem), and an SDL3 + `microui` + `s7` Scheme workstation shell.
+The `emu/` subsystem is a from-scratch C11 (plus optional strict-W^X x86-64 JIT and ARMv8.0-A assembly) implementation of the Symbolics XL1200 Lisp Machine workstation: 40-bit tagged Ivory Rev 4 CPU, W3x64 floating-point accelerator, sparse multi-bank RAM expansion up to 776 MW, Merlin-II VMEbus/memory controller with 1–3 I/O boards, monochrome console framebuffer & SDL3 console beeper, simultaneous VMEbus color & paravirtual cards (Univision UDC-3400, Symbolics FrameThrower + AVP, `IVPV`, `IVFB`), WD33C93A SCSI-2, DP8466 ESDI, Intel 82586 Ethernet (`libslirp`/TAP/PCAP/`CHUDP`/`eth_mux`), MK48T02 NVRAM/RTC, Signetics SCN68562 DUSCC dual serial UARTs (+ Intel 8237A DMAC & sync HDLC/modem), and an SDL3 + `microui` + `s7` Scheme workstation shell.
 
 ---
 
@@ -64,10 +64,10 @@ flowchart TD
 ### Emulator Subsystem Guides
 - **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, addressing-mode specialization (`272..282`), W3x64 FPA, inlined scalar PHT/Zone 31 paging, strict-W^X x86-64 JIT / ARM64 ASM / portable C11 (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v7 (`41` C11 / `43` ARM64 `CORE_OBJS`).
 - **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & 1–3 I/O boards, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & simultaneous multi-head expansion cards (Univision UDC-3400, Symbolics FrameThrower + AVP, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + sparse overlay), DP8466 ESDI, Intel 82586 NIC + SLIRP/TAP/PCAP/`CHUDP`/`eth_mux`, Signetics SCN68562 DUSCC (incl. sync HDLC/modem) + 8237A DMAC + `serial_host`, and IFEP/EPROM image conversion.
-- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, 2× HiDPI `microui` workbench windows, setup wizard, keymap pad, serial terminal, AVP panel, `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
+- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, 2× HiDPI `microui` workbench with 4 floating windows (`Machine Setup` with Create Disk / Tape presets, `Serial Console`, `Keyboard Reference`, and `s7 Listener`), `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
 
 ### Related Repository References
-- **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones (including Chaosnet/PCAP/TAP networking & `tools/gns/`) and remaining next-phase plans (`platforms-and-ci-plan.md`, `multithreaded-io-plan.md`).
+- **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones (including Chaosnet/PCAP/TAP networking & `tools/gns/`) and archived implementation plans.
 - **[Clean-Room XL1200 Boot PROM & Overlays](../custom-boot-prom.md)** — Open-source `"IFEP prom"` (`v330`, Boot PROM v1.2) firmware (`prom/`, ESDI + SCSI `0..6` + ISO-9660 CD-ROM boot, interactive FEPFS formatter, full 88-key SLB decode) and `custom-diag.flod`.
 - **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
@@ -75,7 +75,7 @@ flowchart TD
 - **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`) and **[FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md)**.
 - **[Genera Chaosnet Wire Protocols & Site Bootstrap](../chaosnet-protocols-and-site-bootstrap.md)** — Wire-level Chaosnet packet/routing/NFILE protocol reference and Genera site bringup.
 - **[Keyboard Reference](../KEYBOARD_REFERENCE.md)** — Symbolics SLB scancodes and host keymap profiles.
-- **[GUI, Scripting & Windows Plan](../plans/gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
+- **[GUI, Scripting & Windows Plan](../archive/plans/gui-scripting-windows-plan.md)** — Completed implementation specification (Phase 1–4).
 
 ---
 
@@ -120,8 +120,8 @@ flowchart TD
 | [ivory_sym_walk.h](../../emu/include/ivory_sym_walk.h) | Read-only Genera symbol/function/backtrace/object/trap inspection API |
 | [ivory_bug_report.h](../../emu/include/ivory_bug_report.h) | `IvoryBugReportParams`, `ivory_bug_report_default_filename()`, `ivory_bug_report_save_dir()` |
 | [ivory_audio.h](../../emu/include/ivory_audio.h) | XL1200 console beeper SDL3 audio & `.wav` sidecar API |
-| [ivory_framethrower.h](../../emu/include/ivory_framethrower.h) | Symbolics FrameThrower Photon Rev 2 VME device, `FrameThrowerConfig` (`auto`/`hle`/`lle`, `--framethrower-fpu`, `--framethrower-strict`), ASQ LLE/HLE/FPU, and COW snapshot interface |
-| [ivory_pv_host.h](../../emu/include/ivory_pv_host.h) | Host-side `IVPV` RPC sidecar proxy, `HOST:` DMA filesystem & clipboard interface |
+| [ivory_framethrower.h](../../emu/include/ivory_framethrower.h) | Symbolics FrameThrower Photon Rev 2 VME device, `FrameThrowerConfig` (always-LLE 56-bit ASQ + optional `TMS34082` FPU, `--framethrower-fpu`, `--framethrower-strict`), and COW snapshot interface |
+| [ivory_pv_host.h](../../emu/include/ivory_pv_host.h) | Host-side `IVPV` `HOST:` DMA filesystem, RPC & clipboard interface |
 | [ivory_snapshot.h](../../emu/include/ivory_snapshot.h) | `IVORY_SNAP_MAGIC` (`"IVRY"`), `IvoryInputEvent`, `IvoryCheckpoint`, `IvoryCheckpointStore` |
 | [emu_os.h](../../emu/include/emu_os.h) | Cross-platform mutex, condvar, thread, monotonic ns timer, aligned alloc, mlock, `dlopen`/`LoadLibraryA` helpers |
 | [emu_io.h](../../emu/include/emu_io.h) | Portable 64-bit `fopen`/`fseek64`/`ftell64`/`ftruncate64`, `pread`/`pwrite` (`OVERLAPPED` on Win32), atomic replace |
@@ -140,7 +140,7 @@ All emulator targets live in [emu/Makefile](../../emu/Makefile) and [flake.nix](
 # Default build: emu/build/{ivory-xl1200,libivory_core.so,ivory-fep-convert} (ISA_MODE=runtime)
 nix develop --command make -C emu -j all
 
-# Force portable C11-only core (no x86-64-v3 AVX2/ASM/JIT fast paths)
+# Force portable C11-only core (no x86-64 JIT or ARM64 assembly fast paths)
 nix develop --command make -C emu -j all ISA_MODE=portable
 
 # Force compile-time -march=native core
@@ -158,7 +158,7 @@ Core ABI and hot-reload invariants are enforced at compile and load time:
 - `IvoryCoreApi` runtime validation in [core_loader.c](../../emu/src/shell/core_loader.c) checks `abi_version == 7U`, `struct_size`, `cpu_size`, `mem_size`, `board_size`, and FrameThrower `ft_ctx_version`/`ft_ctx_size` on `dlopen`/`LoadLibraryA` reload; core objects (`core/*.o`) must keep zero writable `.data`/`.bss` state per [emu/AGENTS.md](../../emu/AGENTS.md).
 
 ### Windows Cross-Compile & Wine 11 CI
-The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3`, `libslirp`, `glib`, `s7`, `microui`, Win64-ABI `cpu_zen4_loop.S`, Windows sockets/named pipes) and runs both unit tests and the Scheme E2E suite under Wine 11:
+The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3`, `libslirp`, `glib`, `s7`, `microui`, Win64-ABI strict-W^X x86-64 JIT, Windows sockets/named pipes) and runs both unit tests and the Scheme E2E suite under Wine 11:
 
 ```bash
 # Cross-compile ivory-xl1200.exe, libivory_core.dll, ivory-fep-convert.exe + bundled DLLs in emu/build-win/dist/

@@ -1,6 +1,7 @@
 ---
 title: "Release v0.9: Symbolics FrameThrower, Full Genera PV (IVPV + IVFB), 1.2G Layered-Products Builder & 56-Bit ASQ Disassembler"
 date: 2026-12-06
+commit: "efa607ffa3bd82171968b679903ee2269c385ec0"
 summary: "Tagged version 0.9 (0.9.0): completed Genera paravirtualization (IVPV Waves 2–3 uncaptured multi-head mouse, bidirectional VMA-page RPC + external sidecar proxy, path-jailed HOST: DMA filesystem, clipboard/time, and decoupled multi-head IVFB linear color), shipped Symbolics FrameThrower Milestones 4a–4c with configurable 4-board (32 MiB) / 1-board (8 MiB) auto-selection and --color-primary CCU console boot fixes, added a 1.2G complete patched + all-layered-products Genera 8.3 image builder (34 systems verified), confirmed Photon PCBA 170857 Weitek XL-8136/XL-8137 silicon with 3 archived datasheets, and added a 100%-coverage 56-bit FrameThrower ASQ microcode disassembler (ivasm disasm-asq)."
 ---
 

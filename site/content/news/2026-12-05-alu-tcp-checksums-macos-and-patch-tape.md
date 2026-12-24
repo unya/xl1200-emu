@@ -1,6 +1,7 @@
 ---
 title: "Release v0.2: TCP/IP Checksum Fix (#13), Arithmetic Audit, Color/Audio/VMEbus, s7 Auto-Install & Dual-Node Networking"
 date: 2026-12-05
+commit: "e3c4a6209e1345d53ab776460cf6e58cf95ce8f4"
 summary: "Tagged version 0.2 (0.2.0): fixed %%ALU-ENABLE-LOAD-CIN for Genera 8.3 IPv4/TCP checksums and macOS builds reported by Derrell Piper (ddp), completed a full C and Zen 4 ASM arithmetic audit, shipped sparse RAM expansion, VMEbus/VIC068 (ABI v5), Univision UDC-3400 color graphics, XL1200 console beeper audio, MIT XL1200-EMU IVPV + Distribution .TAPE builder, and verified an s7 Scheme Genera 8.3 auto-installer plus dual-node IPv4/TCP, Chaosnet (0x0804), and DECnet Phase IV (0x6003) networking over a Linux L2 bridge."
 ---
 

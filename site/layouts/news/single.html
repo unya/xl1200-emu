@@ -36,6 +36,11 @@
         {{- with $dateStr }}<time class="news-date" datetime="{{ . }}">{{ . }}</time>{{ end }}
         {{- with .Params.author }}<span class="news-author">by {{ . }}</span>{{ end }}
         <span class="news-readtime">{{ .ReadingTime }} min read</span>
+        {{- with .Params.commit }}
+          {{- if site.Params.repoUrl }}
+        <a class="news-tree-link" href="{{ strings.TrimRight "/" site.Params.repoUrl }}/tree/{{ . }}" target="_blank" rel="noopener">Browse repo @ <code>{{ substr . 0 8 }}</code></a>
+          {{- end }}
+        {{- end }}
         {{- with $newsIndex }}<a class="news-back-link" href="{{ .RelPermalink }}">&larr; All News</a>{{ end }}
       </div>
       {{- with .Params.heroImage }}

@@ -5,7 +5,7 @@ paneTitle: "XL1200 Hardware Emulator"
 paneMeta: "C11 · Ivory Rev 4A · Merlin-II (XL1200) board"
 heroImage: "assets/screenshots/genera-desktop.png"
 heroImageAlt: "Symbolics Genera 8.3 Lisp Listener running in ivory-xl1200"
-heroCaption: "Unmodified Genera 8.3 running on emulated XL1200 Merlin-II hardware (1084×840 trimmed console + passive LED bezel)."
+heroCaption: "Unmodified Genera 8.3 running on emulated XL1200 Merlin-II hardware (1024×846 trimmed console + passive LED bezel)."
 ---
 
 A register-level emulator for the Symbolics XL1200 workstation and its

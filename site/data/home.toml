@@ -1,18 +1,18 @@
 [[specs]]
-title = "Ivory Rev 4A emulated"
-detail = "Including floating point accelerator"
+title = "Ivory Rev 4A + FPA"
+detail = "40-bit tagged Lisp processor & Weitek W3x64 floating-point accelerator"
 
 [[specs]]
-title = "W^X x86-64 JIT (~113–122 MIPS)"
-detail = "Default on x86-64-v3+: basic-block JIT, ARM64 ASM & portable C11"
+title = "Fast Execution (~113–122 MIPS)"
+detail = "Strict-W^X x86-64 JIT, ARM64 assembly & portable C11 fallback"
 
 [[specs]]
-title = "Hot-Reload & 27 Suites"
-detail = "Stateless ABI v7 core (0 .data/.bss) + always-LLE FrameThrower + lockstep"
+title = "Live Core Hot-Reload"
+detail = "Stateless core library reloads mid-session without rebooting Genera"
 
 [[specs]]
 title = "Linux, Windows & macOS"
-detail = "SDL3 GUI + self-contained bundles (Linux, Windows, macOS arm64/x86_64)"
+detail = "SDL3 multi-monitor GUI & self-contained bundles (x86_64 & arm64)"
 
 [quickstart]
 buildHeading = "1. Build Everything or Preview the Site (`Makefile`)"
@@ -27,7 +27,7 @@ make all                 # or individually: make emu / make prom / make site
 make test
 
 # Start live-reloading Hugo dev server at http://127.0.0.1:1313/:
-make site-serve          # aliases: make serve, make dev (HUGO_PORT=8080 optional)
+make site-serve          # aliases: make serve, make dev, make serve-site (HUGO_PORT=8080 optional)
 
 # Cross-platform & release bundles (Linux, Windows .zip, self-contained .run):
 make windows             # MinGW-w64 Windows x86_64 + .zip
@@ -53,25 +53,65 @@ bootCommands = """
 
 nonNixNote = "Without Nix, install a C11 compiler, GNU `make`, `pkg-config`, `SDL3`, `libslirp`, and `glib-2.0`, plus `sbcl`/`ecl`/`clisp` for `prom/` and `hugo` for `site/` — then run the same top-level `make` targets directly (`USE_NIX=0`)."
 
-[[hardwareBullets]]
-label = "CPU & Execution Tiers"
-body = "Strict-W^X basic-block x86-64 JIT (`IVORY_ACCEL=jit`, default on x86-64-v3+, `128 MiB` 2 MiB-aligned THP hugepage slabs, `jit_l0[2048]`, selective `0016`/`0017` oldspace invalidation), `2,048`-page `IvoryDcache` with split I/D map cache & inlined scalar PHT, ARMv8.0-A assembly (`cpu_arm64_loop.S`), and portable C11 direct-threaded fallback. Verified across `27` unit test suites and differential lockstep (`test_diff_lockstep`) with COW-rewind bisection."
+[[hardwareGroups]]
+title = "CPU & Execution"
+items = [
+  "**Ivory Rev 4A + W3x64 FPA** — 40-bit tagged Lisp processor and floating-point accelerator",
+  "**x86-64 JIT (~113–122 MIPS)** — strict-W^X basic-block compiler (default on x86-64-v3+)",
+  "**ARM64 ASM & Portable C11** — native ARMv8.0-A hot loop plus portable fallback",
+  "**Live Core Hot-Reload** — stateless ABI v7 library reloads mid-session without rebooting",
+  "**Lockstep Verification** — 27 unit test suites and differential lockstep testing",
+]
 
-[[hardwareBullets]]
-label = "Motherboard & I/O"
-body = "Merlin-II C-Bus/B-Bus, sparse expansion RAM up to 776 MW, 1–3 I/O boards, Cypress VIC068 VMEbus bridge & slave buffer, 82C54 PIT timers, Mostek MK48T02 2 KiB NVRAM/TOD clock, WD33C93A SCSI-2 (1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROM, SIMH `.tap` tape, sparse `.ovl` overlays), DP8466 ESDI, Intel 82586 Ethernet (`libslirp` NAT, `CHUDP`/`eth_mux`, Linux/Windows TAP, dynamic `libpcap`/Npcap — verified with IPv4/TCP, Chaosnet `0x0804`, and DECnet Phase IV `0x6003`, documented in [Chaosnet protocols & site bootstrap](docs/chaosnet-protocols-and-site-bootstrap.md)), Signetics SCN68562 DUSCC dual serial (incl. sync HDLC/modem) + Intel 8237A DMAC, and 1152×880 monochrome console + authentic XL1200 console beeper."
+[[hardwareGroups]]
+title = "Motherboard & Storage"
+items = [
+  "**Merlin-II & RAM Expansion** — sparse expansion memory up to 776 MW and 1–3 I/O boards",
+  "**WD33C93A SCSI-2** — 1,280-byte disks, ISO-9660 & `.CUE`/`.BIN` CD-ROMs, SIMH `.tap` tape",
+  "**Copy-on-Write Overlays** — non-destructive `.ovl` disk layers with live commit and reset",
+  "**DP8466 ESDI & Timers** — ESDI disk controller, 82C54 timers, and MK48T02 NVRAM/clock",
+  "**Console & Audio** — 1152×880 monochrome framebuffer, SLB keyboard, and console beeper",
+]
 
-[[hardwareBullets]]
-label = "VME Color & Paravirtualization"
-body = "Simultaneous SDL3 windows for **Univision UDC-3400** (3× Bt458 RAMDACs + Intel 82786 GP/DP), **Symbolics FrameThrower** (Photon Rev 2 1-board CCU / 4-board secondary, always-LLE **56-bit ASQ** over planar VRAM with AVX2/NEON DP & strict-W^X x86-64/AVX-512VL & ARM64 acceleration, opt-in **TI `TMS34082` FPU**, all 3 AVP video/framegrabber boards with live SDL3 camera & TCP Y4M I/O, and `VFT0`/`AVP0` snapshots + COW rewind), and **`IVPV` + `IVFB`** paravirtualization (idle yield, uncaptured multi-head mouse + IRQ4, bidirectional RPC, path-jailed `HOST:` DMA filesystem, clipboard/time, and 1–4 head linear color) paired with `lisp/xl1200-emu/`."
+[[hardwareGroups]]
+title = "Networking & Serial"
+items = [
+  "**Intel 82586 Ethernet** — `libslirp` user-mode NAT, Linux/Windows TAP, and `libpcap`/Npcap",
+  "**Multi-Protocol Stack** — verified with IPv4/TCP, [Chaosnet](docs/chaosnet-protocols-and-site-bootstrap.md), and DECnet Phase IV",
+  "**Chaosnet UDP & Mux** — built-in `CHUDP` bridge and EtherType splitting",
+  "**Dual Serial + DMAC** — Signetics SCN68562 UARTs (including sync HDLC/modem)",
+  "**Genera Network Server** — portable Common Lisp server suite (`tools/gns/`)",
+]
 
-[[hardwareBullets]]
-label = "Workbench UI"
-body = "PackBits-RLE 2× HiDPI antialiased Inter font & icon atlases, 28 px top menu bar (`Machine`, `Actions`, `View`), scaling & B&W CRT modes, 4 floating windows (`Machine Setup` with 4-bus ESDI/multi-IO tabs & `Clone / Save As...`, `Serial Console`, `Keyboard Reference`, and upgraded `s7 Listener` with Tab completion, history & paren balance), `$CONFIG_DIR/action-scripts/*.scm` drop-in actions, directory-based `Bug Dump`, and 9 switchable host keyboard maps."
+[[hardwareGroups]]
+title = "VME Color & Paravirtualization"
+items = [
+  "**Symbolics FrameThrower** — 1-board CCU or 4-board Photon Rev 2 running 56-bit ASQ microcode",
+  "**TI `TMS34082` FPU** — optional hardware floating-point graphics processor",
+  "**AVP Video & Framegrabber** — all 3 AVP boards with live camera and TCP Y4M capture",
+  "**Univision UDC-3400** — 3× Bt458 RAMDACs + Intel 82786 graphics/display processor",
+  "**`IVPV` & `IVFB` Extensions** — idle yield, uncaptured multi-head mouse, `HOST:` files, 1–4 head linear color",
+]
 
-[[hardwareBullets]]
-label = "Scripting, Auto-Install & Tooling"
-body = "Embedded `s7` Scheme `(define-machine ...)` profiles, cooperative `call/cc` automation, 1.2G complete patched + all-layered-products Genera 8.3 image builder (`scripts/build-complete-genera-image.sh`), fast snapshot-preload Lisp test harness (`scripts/xl1200-test-eval.sh`), COW checkpoints, sparse `.snap` v2 saves, live `AF_UNIX` / Win32 Named Pipe / TCP control, clean-room Boot PROM v1.2 (`prom/`), `tools/ivasm/` (portable SBCL/ECL/CLISP & native **Symbolics Genera 8.3** Ivory + FrameThrower microcode assembler/disassembler), `tools/gns/` (portable CL Genera Network Server), `tools/doc-convert/` (`.sab` → Markdown/Org/PDF), and `tools/doc-examiner/` (McCLIM 6-pane Document Examiner viewer)."
+[[hardwareGroups]]
+title = "Workbench UI"
+items = [
+  "**Multi-Head SDL3 Console** — simultaneous windows per color board, scaling & B&W CRT modes",
+  "**Machine Setup** — 4-bus ESDI/multi-IO tabs, `Clone / Save As...`, and **Create Disk / Tape Image** with XL1200 drive presets",
+  "**Focused Floating Windows** — `Serial Console`, `Keyboard Reference`, and `s7 Listener` (Tab completion, history, paren balance)",
+  "**Extensible Menu Bar** — 2× HiDPI typography, `$CONFIG_DIR/action-scripts/*.scm` drop-ins, and 9 keyboard profiles",
+  "**One-Click Diagnostics** — directory-based `Bug Dump` bundle with zero proprietary assets",
+]
+
+[[hardwareGroups]]
+title = "Scripting, Firmware & Tooling"
+items = [
+  "**`s7` Scheme Engine** — `(define-machine ...)` configs and cooperative `call/cc` automation",
+  "**Snapshots & Time Travel** — copy-on-write rewind checkpoints and sparse `.snap` v2 saves",
+  "**Live Control & Auto-Install** — `AF_UNIX` / Named Pipe / TCP IPC, 1.2G Genera builder, and fast snapshot eval",
+  "**Clean-Room Boot PROM v1.2** — open-source `\"IFEP prom\"` (`prom/`) with SCSI/ESDI boot menu and formatter",
+  "**Common Lisp Toolchain** — `tools/ivasm/` (host + native Genera 8.3), `tools/doc-convert/`, and `tools/doc-examiner/`",
+]
 
 [[screenshots]]
 src = "assets/screenshots/framethrower-avp-framegrab.png"

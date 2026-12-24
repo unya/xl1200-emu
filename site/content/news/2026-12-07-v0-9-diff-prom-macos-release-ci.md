@@ -1,6 +1,7 @@
 ---
 title: "Release v0.9 Updates: Diagnostic PROM & Differential Lockstep, macOS CI, Multi-Platform Release Bundles & FrameThrower/ISA Fixes"
 date: 2026-12-07
+commit: "88f5e89a6441502854e1111fff80878c5c4107f0"
 summary: "Updated v0.9 release build: added a clean-room Ivory Rev 4/4A Diagnostic PROM (prom/diag/) and parallel C-vs-ASM differential lockstep harness with COW-rewind bisection (test_diff_lockstep, 22/22 unit suites), automated GitHub Actions macOS CI (Apple Silicon arm64 + Intel x86_64) and tag-triggered multi-platform Release CI producing self-contained unpack-and-run bundles (Linux .tar.gz/.run, Windows .zip, macOS arm64/x86_64 .tar.gz), fixed FrameThrower HLE BITBLT/DRAW-TRIANGLE/DRAW-CIRCLE against Photon ASQ microcode with a live color-demo test harness, and fixed Ivory ENTRY apply-list pulls across DTP_ELEMENT_FORWARD cons cells."
 ---
 

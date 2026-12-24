@@ -1,6 +1,6 @@
 # Emulator Core Architecture, Hot-Reload ABI & Multi-Tier Acceleration
 
-This document is the engineering reference for the from-scratch C11 Ivory CPU core, memory subsystem, Weitek W3x64 FPA, hot-reloadable `libivory_core` shared-library boundary, and multi-architecture acceleration stack (x86-64-v3 AVX2/ASM + strict-W^X basic-block JIT, ARMv8.0-A + NEON ASM, and portable C11) under `emu/`.
+This document is the engineering reference for the from-scratch C11 Ivory CPU core, memory subsystem, Weitek W3x64 FPA, hot-reloadable `libivory_core` shared-library boundary, and multi-architecture acceleration stack (strict-W^X basic-block x86-64 JIT, ARMv8.0-A assembly, and portable C11) under `emu/`.
 
 For peripheral hardware models (Merlin-II motherboard, VMEbus & Univision/FrameThrower/`IVPV`/`IVFB` expansion cards, WD33C93A SCSI, SCN68562 DUSCC, MK48T02 NVRAM, Intel 82586 Ethernet, console beeper) see [Peripherals & Backends](peripherals-and-backends.md); for the SDL3 console, `s7` scripting, and debug IPC see [GUI, Scripting & Debug](gui-scripting-and-debug.md). For the empirical postmortem on retiring the former Zen 4 AVX-512 tier, see [AVX-512 Historical Note](../avx512.md).
 
@@ -16,12 +16,12 @@ Every file in `libivory_core` (`41` C11 `CORE_SRCS` — 15 CPU + 8 Merlin + 4 VM
 | `emu/include/ivory_emu.h` | Frozen page-aligned state structs (`IvoryCpu`, `IvoryMem`, `MerlinBoard`), `IvoryDcache` (`512×4` pages + split I-TLB), `IvoryDecodedSlot`, `IvoryAccelTier`, `IvoryHandlerId` (`0..295`), and internal APIs |
 | `emu/include/ivory_core_api.h` | Hot-reload function-table contract (`IVORY_CORE_ABI_VERSION = 7`, `FT_CTX_VERSION = 2`) |
 | `emu/include/ivory_asm_offsets.h` | Single source of truth for struct field offsets shared by C (`_Static_assert` verified in `cpu.c`), `cpu_arm64_loop.S`, and `cpu_jit_x64*.c` |
-| `emu/include/ivory_jit_x64.h` | Stage 3 / Wave 2 strict-W^X x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitPage`, `IvoryJitLoopCtx`, GPR ABI, and x86-64 emitter helpers) |
+| `emu/include/ivory_jit_x64.h` | Strict-W^X x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitPage`, `IvoryJitLoopCtx`, GPR ABI, and x86-64 emitter helpers) |
 | `emu/src/cpu/core_api.c` | Exports read-only `k_ivory_core_api` via sole dynamic symbol `ivory_core_get_api()` |
 | `emu/src/shell/core_loader.c` | Host shell `dlopen`/`LoadLibraryA` loader with temp-copy hot reload and ABI validation |
 | `emu/src/cpu/mem.c` | Sparse multi-bank RAM (`IvoryMemBanks`, up to 776 MW across Main + Mem0..2), Zone 31 / PHT / `DTP_PHYSICAL_ADDRESS` translation, inlined scalar `ivory_pht_hash()` & 4-lane `pht_probe_bucket()`, Table-13 cycle LUTs, split I/D Map Cache (`code_map_epoch`, `used_for_icache`), resident `mc_miss` / `TT_FLAG` I-cache page resolution, single-translation `ivory_mem_cycle_write()`, `ivory_mem_is_ram_pma()`, dirty bitmaps, hardware watchpoints |
 | `emu/src/cpu/cpu.c` | Reset/init, 128-word stack cache, internal registers `#o000..#o1077`, pre/post-trap dispatcher, persistent 512-entry `ic_l0`/`asm_l0`, `inval_epoch`/`code_map_epoch` & non-MMIO `SYS`/`LISP` sync gating, selective `0016`/`0017` oldspace invalidation, Mode-0 event-horizon timer batching (`cpu_compute_horizon_us()`), direct-threaded C loop (`cpu_run_threaded`), slow-path trampoline, and `JIT_X64` / `ARM64_ASM` dispatch |
-| `emu/src/cpu/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 2,048 pages, `512×4`-way 3-bit tree-PLRU, `8 KiB` tag directory, `tt_fw_flags`, embedded split `ic_map_cache`), scalar 256-word decoder, `TT_FLAG` oldspace fullword classification (`HANDLER_TRAP_FETCH_TRANSPORT`), and Wave 3.2 addressing-mode specialization (`272..282`) |
+| `emu/src/cpu/cpu_decode.c` | Pure leaf decoded instruction page cache (`IvoryDcache`: 2,048 pages, `512×4`-way 3-bit tree-PLRU, `8 KiB` tag directory, `tt_fw_flags`, embedded split `ic_map_cache`), scalar 256-word decoder, `TT_FLAG` oldspace fullword classification (`HANDLER_TRAP_FETCH_TRANSPORT`), and addressing-mode specialization (`272..282`) |
 | `emu/include/jit_x64_common.h`, `emu/src/cpu/jit_x64_arena.c` | Shared baseline-compiled x86-64 `CPUID`/`XGETBV` probes (`ivory_host_has_x64_v3`, `ivory_host_probe_avx512`), W^X probe, `2 MiB` THP slab allocator, and runtime tier selector shared by the CPU JIT and FrameThrower ASQ/FPU JITs |
 | `emu/src/cpu/cpu_jit_x64.c` (+ `_arena.c`, `_stubs.c`, `_analysis.c`, `_emit.c`) | Pure baseline-compiled C11 3-pass whole-page basic-block x86-64-v3 JIT compiler, strict-W^X `128 MiB` THP arena, `64 KiB` shared RX stub table, `jit_l0[2048]`, and execution driver |
 | `emu/src/cpu/cpu_arm64_loop.S`, `asm_abi_arm64.h` | 64-bit ARMv8.0-A assembly hot loop (`arm64_asm`) |
@@ -81,13 +81,13 @@ Instead of decoding 40-bit instruction words (CDR sequence codes, Even/Odd halfw
 
 ### 3.3 Addressing-Mode Specialization (`272..282`)
 During page decode (`cpu_decode.c`), the canonical scalar decoder runs one safe peephole pass shared across portable C, ARM64 ASM, and x86-64 JIT (JIT unmasks `272..282` back to base ops before basic-block codegen):
-- **Wave 3.2 Addressing-Mode Specialization (`272..282`)**: Pre-specializes hot `OP_PUSH`, `OP_POP`, and `OP_MOVEM` addressing modes (`FP`, `LP`, `SP_IDX`, `IMM`, `SP_POP`) to eliminate runtime mode switches.
-- *(Historical note: the 13 Stage 2 Option B superinstructions `283..295` were retired alongside `cpu_zen4_loop.S` because they were punting hot Lisp pairs out of `cpu_arm64_loop.S` into the slow trampoline.)*
+- **Addressing-Mode Specialization (`272..282`)**: Pre-specializes hot `OP_PUSH`, `OP_POP`, and `OP_MOVEM` addressing modes (`FP`, `LP`, `SP_IDX`, `IMM`, `SP_POP`) to eliminate runtime mode switches.
+- *(Historical note: 13 earlier superinstructions `283..295` were retired alongside `cpu_zen4_loop.S` because they were punting hot Lisp pairs out of `cpu_arm64_loop.S` into the slow trampoline.)*
 
 ### 3.4 Strict-W^X Basic-Block x86-64 JIT (`cpu_jit_x64.c`, `cpu_jit_x64_stubs.c`)
 `IVORY_ACCEL_JIT_X64` (`5`) is a whole-page basic-block x86-64-v3 compiler written in pure baseline-compiled C11 emitting pure GPR + BMI1/BMI2 machine code (zero SIMD, zero dynamic relocations):
 - **Strict W^X Memory Protection**: No memory mapping is ever simultaneously writable and executable (`0` `PROT_READ|PROT_WRITE|PROT_EXEC` or `PAGE_EXECUTE_READWRITE` pages). Pages transition strictly `RW -> RX` (`mmap`/`mprotect` on Linux; `VirtualAlloc`/`VirtualProtect` + `FlushInstructionCache` on Windows).
-- **Wave 2 `128 MiB` THP Arena & `64 KiB` Shared Stubs**: On Linux, the `128 MiB` arena is aligned to `2 MiB` boundaries (`IVORY_JIT_CHUNK_ALIGN = 2 MiB`, `64 KiB` on Windows) and advised with `madvise(MADV_HUGEPAGE)` (`emu_os_jit_advise_hugepage()`). Slab 0 holds the permanently-RX `64 KiB` shared stub table (`~21 KiB` used), reachable via 5-byte `rel32` calls/jumps from all compiled pages; compiled pages pack at `16 B` alignment inside `2 MiB` W^X slabs (`10.95 KiB` average per compiled page, `64 KiB` compile scratch, `2048` max relocs). Live `/proc/<pid>/smaps` inspection during Genera 8.3 Boot + 4 Systems confirms `34 MiB` of 2 MiB `AnonHugePages`, `1` anonymous RX VMA, and `0` RWX mappings, cutting iTLB misses by **`8.6×–9.1×`**.
+- **`128 MiB` THP Arena & `64 KiB` Shared Stubs**: On Linux, the `128 MiB` arena is aligned to `2 MiB` boundaries (`IVORY_JIT_CHUNK_ALIGN = 2 MiB`, `64 KiB` on Windows) and advised with `madvise(MADV_HUGEPAGE)` (`emu_os_jit_advise_hugepage()`). Slab 0 holds the permanently-RX `64 KiB` shared stub table (`~21 KiB` used), reachable via 5-byte `rel32` calls/jumps from all compiled pages; compiled pages pack at `16 B` alignment inside `2 MiB` W^X slabs (`10.95 KiB` average per compiled page, `64 KiB` compile scratch, `2048` max relocs). Live `/proc/<pid>/smaps` inspection during Genera 8.3 Boot + 4 Systems confirms `34 MiB` of 2 MiB `AnonHugePages`, `1` anonymous RX VMA, and `0` RWX mappings, cutting iTLB misses by **`8.6×–9.1×`**.
 - **Demand Compilation & Dynamic Leaders**: Pages compile on their 32nd entry (`hit_count >= 32`) after collecting warm entry slots into `ext_leaders[8]`. Subsequent uncompiled entry points trigger `ASM_EXIT_NEW_LEADER`, recording the slot in `ext_leaders`, setting `new_leader_pending = 1`, and coalescing recompilations at power-of-two milestones (`64, 128, 256, ...`) — never recompiling when `!new_leader_pending`.
 - **Basic-Block Optimizations & Out-of-Line Hot Stubs**: Coalesces up to `32` straight-line instructions (`JIT_MAX_BLOCK_LEN`) with unified stack-cache bounds checks, `(Predicate -> CondBranch)` tail fusion, `OP_PUSH+OP_PUSH` fusion, coalesced same-BAR `OP_BLOCK_0..3_WRITE` pair fusion (`stub_block_write_pair`), intra-block `tos_is_fixnum` propagation, dead write-through elision (`skip_wt`), `mode==3` immediate specialization, widened `OP_ENTRY_REST_ACCEPTED` (handling spread and exact-max apply rest args natively), tightened zero-spill `stub_block_read_test`, `jit_l0[2048]` direct cross-page chaining, and out-of-line pure-GPR stubs including `stub_p_dpb`, `stub_memory_read_address`, `stub_memory_write`, `stub_block_read_alu`, `stub_block_read_shift`, `stub_push_lexical_var`, and `stub_stack_blt_address`.
 
@@ -118,21 +118,21 @@ All active tiers use the inlined scalar `ivory_pht_hash()` and 4-lane `pht_probe
 
 Measured on an AMD Ryzen 9 7940HS (Zen 4) running genuine **Genera 8.3** workloads (`--headless --no-audio --no-idle-yield --ram-mw 16 --rtc-y2k-shift --disk-overlay`, `fep330/rom.dump`):
 
-### Genera 8.3 Campaign Progression (`bench_phase1_load.scm` ~3.96B insns & Full GC ~566M–576M insns)
+### Genera 8.3 Optimization Progression (`bench_phase1_load.scm` ~3.96B insns & Full GC ~566M–576M insns)
 | Milestone | Tier | Boot + 4 Systems (`3.96B` insns) | Full GC (`566M–576M` insns) | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| Pre-Waves Baseline | `avx512` (retired) | `200.34 s` (`19.80 MIPS`, `1.00×`) | `27.48 s` (`21.25 MIPS`, `1.00×`) | `PHT1.TT` uncached + per-op timer sync |
-| Waves 1–3 (`018afe7c`) | `avx2` / `avx512` | `47.33 s` (`83.72 MIPS`, `4.23×`) | `7.78–7.84 s` (`72.2–72.8 MIPS`, `3.4×`) | `TT_FLAG`, sync gating, `512×4` dcache, x86-64-v3 AVX2 |
-| Stage 1 — Option A (`343db8dc`) | ASM | `41.33 s` (`95.81 MIPS`, `4.85×`) | `6.80 s` (`84.63 MIPS`, `4.04×`) | Split I/D map cache, VME nosync VRAM, hot ASM ops |
-| Stage 2 — Option B (`ded7edb0`) | ASM | `33.60 s` (`117.73 MIPS`, `5.96×`) | `5.21 s` (`111.20 MIPS`, `5.27×`) | 13 decode-time superinstructions (`283..295`) |
-| Stage 3.1 — Option C (`670af3ab`) | **`jit`** | **`33.52 s` (`118.20 MIPS`, `5.98×`)** | **`4.70 s` (`122.40 MIPS`, `5.84×`)** | Strict-W^X basic-block JIT (`+15.9%` vs same-build ASM on GC) |
-| JIT Wave 2 (`cd986e80`, THP + stubs) | **`jit`** | `35.04 s` @ `3.78 GHz` (`32.52 cyc/insn`, `87.71 host insns/guest`) | `5.17 s` @ `3.8 GHz` (**`+20.0%` wall / `+24.1%` user vs same-build ASM**, `2.49×` `portable`) | `128 MiB` `2 MiB` THP slabs (`34 MiB` hugepages, **`8.6×–9.1×` fewer iTLB misses**), `jit_l0[2048]`, selective `0016`/`0017` invalidation |
-| Post-AVX-512 Retirement (`2377e377`) | **`jit`** | Boot + 2 Sys (`1.054B` insns): `8.58 s` (`31.51B` cycles, `90.19B` host insns) | Shorter GC (`+341.7M` insns): `2.94 s` (`10.25B` cycles, `27.95B` host insns) | Unified x86-64-v3 + JIT + inlined scalar PHT; `avx2` used fewer host insns than retired `avx512` |
+| Initial Baseline | `avx512` (retired) | `200.34 s` (`19.80 MIPS`, `1.00×`) | `27.48 s` (`21.25 MIPS`, `1.00×`) | `PHT1.TT` uncached + per-op timer sync |
+| Transport-Trap Cache & Sync Gating | `avx2` / `avx512` (historical) | `47.33 s` (`83.72 MIPS`, `4.23×`) | `7.78–7.84 s` (`72.2–72.8 MIPS`, `3.4×`) | `TT_FLAG`, sync gating, `512×4` dcache, x86-64-v3 AVX2 |
+| Split I/D Map Cache & Non-Syncing VME VRAM | ASM (historical) | `41.33 s` (`95.81 MIPS`, `4.85×`) | `6.80 s` (`84.63 MIPS`, `4.04×`) | Split I/D map cache, VME nosync VRAM, hot ASM ops |
+| Fused Superinstructions (historical ASM) | ASM (historical) | `33.60 s` (`117.73 MIPS`, `5.96×`) | `5.21 s` (`111.20 MIPS`, `5.27×`) | 13 decode-time superinstructions (`283..295`, later retired) |
+| Strict-W^X Basic-Block JIT | **`jit`** | **`33.52 s` (`118.20 MIPS`, `5.98×`)** | **`4.70 s` (`122.40 MIPS`, `5.84×`)** | Strict-W^X basic-block JIT (`+15.9%` vs same-build ASM on GC) |
+| 128 MiB THP Slabs & Selective Oldspace Invalidation | **`jit`** | `35.04 s` @ `3.78 GHz` (`32.52 cyc/insn`, `87.71 host insns/guest`) | `5.17 s` @ `3.8 GHz` (**`+20.0%` wall / `+24.1%` user vs same-build ASM**, `2.49×` `portable`) | `128 MiB` `2 MiB` THP slabs (`34 MiB` hugepages, **`8.6×–9.1×` fewer iTLB misses**), `jit_l0[2048]`, selective `0016`/`0017` invalidation |
+| Unified x86-64-v3 JIT + Inlined Scalar PHT | **`jit`** | Boot + 2 Sys (`1.054B` insns): `8.58 s` (`31.51B` cycles, `90.19B` host insns) | Shorter GC (`+341.7M` insns): `2.94 s` (`10.25B` cycles, `27.95B` host insns) | Unified x86-64-v3 + JIT + inlined scalar PHT; `avx2` used fewer host insns than retired `avx512` |
 
 ### Lockstep Verification (`27/27` Unit Suites)
-- **Full-Tier Bit-Exactness**: From identical Genera 8.3 snapshots, `jit`, `avx2`, and `portable` produce **100% bit-exact** instruction counts, SCSI counts, PCs, and LED states.
-- `emu/tests/test_cpu_core.c` & `emu/tests/test_vme_bus.c`: Verify `scalar == avx2` `memcmp` decode parity (including Wave 3.2 `272..282`, 13 Option B superinstructions `283..295`, and `TT_FLAG` oldspace fullwords), selective `0016`/`0017` oldspace invalidation, W^X arena packing (`0` RWX in `/proc/self/maps`), and full-core lockstep across all tiers (`step`, `portable`, `avx2_c`, `avx2`, `jit`).
-- `emu/tests/test_diff_lockstep.c` + `prom/diag/` (`emu/tests/fixtures/diag-prom.dump`): Runs a 6-suite clean-room Ivory Rev 4/4A diagnostic PROM (or any `--rom` such as `fep330/rom.dump`) in parallel across **4/4 lockstep pairs** on x86-64-v3+ hosts (`step-oracle vs portable64-c`, `portable64-c vs avx2-c`, `portable64-c vs avx2-asm +hot-reload`, `portable64-c vs jit-x64 +hot-reload`) plus a built-in COW-checkpoint rewind divergence bisector self-test with 40-bit disassembly.
+- **Full-Tier Bit-Exactness**: From identical Genera 8.3 snapshots, `jit` (or `arm64_asm` on ARM64) and `portable` produce **100% bit-exact** instruction counts, SCSI counts, PCs, and LED states.
+- `emu/tests/test_cpu_core.c` & `emu/tests/test_vme_bus.c`: Verify addressing-mode specialization (`272..282`), `TT_FLAG` oldspace fullwords, selective `0016`/`0017` oldspace invalidation, W^X arena packing (`0` RWX in `/proc/self/maps`), and full-core lockstep across `step`, `portable`, and `jit` (or `arm64_asm`).
+- `emu/tests/test_diff_lockstep.c` + `prom/diag/` (`emu/tests/fixtures/diag-prom.dump`): Runs a 6-suite clean-room Ivory Rev 4/4A diagnostic PROM (or any `--rom` such as `fep330/rom.dump`) in parallel across **2/2 lockstep pairs** (`step-oracle vs portable64-c`, `portable64-c vs jit-x64 +hot-reload` on x86-64-v3+ or `portable64-c vs arm64-asm +hot-reload` on ARM64) plus a built-in COW-checkpoint rewind divergence bisector self-test with 40-bit disassembly.
 - `emu/tests/test_snapshot_reload.c`: Verifies 10M-step bit-exact register/memory/cycle parity across tiers **including mid-run `dlopen`/`LoadLibraryA` hot-reload of `libivory_core`** on Linux and Windows/Wine.
 
 ---
@@ -140,7 +140,7 @@ Measured on an AMD Ryzen 9 7940HS (Zen 4) running genuine **Genera 8.3** workloa
 ## 6. Build, Override & Test Commands
 
 ```bash
-# Default build (ISA_MODE=runtime: portable baseline + dynamic x86-64-v3 AVX2 + W^X JIT)
+# Default build (ISA_MODE=runtime: portable baseline + dynamic x86-64 JIT / ARM64 ASM)
 nix develop --command make -C emu -j all
 
 # Pure portable C11 build (zero x86 intrinsics/assembly/JIT)
@@ -150,8 +150,7 @@ nix develop --command make -C emu -j ISA_MODE=portable all
 nix develop --command make -C emu test
 
 # Force a specific execution tier at runtime
-IVORY_ACCEL=portable ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
-IVORY_ACCEL=avx2_c   ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
-IVORY_ACCEL=avx2     ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
-IVORY_ACCEL=jit      ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
+IVORY_ACCEL=portable  ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
+IVORY_ACCEL=jit       ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
+IVORY_ACCEL=arm64_asm ./emu/build/ivory-xl1200 --headless --rom 115988-e.bin --rom-hi 115989-e.bin
 ```

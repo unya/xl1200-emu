@@ -11,7 +11,7 @@ homeSections = [
   "Start Here",
   "C11 Emulator",
   "Hardware Reference",
-  "Plans & Roadmap Specs",
+  "Architecture & Guides",
 ]
 
 [startHereOrder]

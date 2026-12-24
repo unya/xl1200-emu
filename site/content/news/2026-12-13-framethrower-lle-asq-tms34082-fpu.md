@@ -1,6 +1,7 @@
 ---
 title: "Release v0.12: FrameThrower Microcode & FPU JIT — Faster Than Real 12 MHz Silicon"
 date: 2026-12-13
+commit: "abbd112e685e42ac4878c0dbd1b654e2f77f1b29"
 summary: "Version 0.12 accelerates Symbolics FrameThrower low-level microcode and Texas Instruments TMS34082 FPU execution past real 12 MHz 4-board hardware using native planar VRAM, AVX2 drawing-processor kernels, opportunistic 4-board lockstep, and strict-W^X x86-64 JIT compilers with runtime-gated AVX-512VL."
 ---
 

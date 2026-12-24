@@ -107,11 +107,18 @@
       </div>
 
       <h3>Emulated Hardware &amp; Workbench</h3>
-      <ul>
-        {{- range $home.hardwareBullets }}
-        <li><strong>{{ .label }}</strong>: {{ .body | $.RenderString }}</li>
+      <div class="feature-grid">
+        {{- range $home.hardwareGroups }}
+        <div class="feature-box">
+          <h4>{{ .title }}</h4>
+          <ul>
+            {{- range .items }}
+            <li>{{ . | $.RenderString }}</li>
+            {{- end }}
+          </ul>
+        </div>
         {{- end }}
-      </ul>
+      </div>
     </div>
   </section>
 

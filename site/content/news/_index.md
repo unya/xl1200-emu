@@ -2,6 +2,6 @@
 title: "News"
 ---
 
-Project updates, milestones, and release notes. Add new entries as dated Markdown files
-under `site/content/news/` (for example `site/content/news/2026-12-02-my-update.md`, or
-run `hugo new --source site news/YYYY-MM-DD-slug.md`).
+Release notes, project milestones, and development updates for the Symbolics XL1200 emulator.
+Posts link to the repository tree at their release or milestone commit so historical notes can
+be read alongside the codebase as it stood at the time.

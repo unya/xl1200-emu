@@ -1,6 +1,7 @@
 ---
 title: "Releases v0.12.1 & v0.12.2: FrameThrower CCU Boot, Live Hot-Reload & LLE Cursor-Trail Fixes"
 date: 2026-12-15
+commit: "972b29b9288f6696d8b33d93c64a7803f8fe9fc8"
 summary: "v0.12.1 fixes FrameThrower Mode-0 DP aperture decode for Genera 8.1.1 CCU boots and multi-card VME/JIT live hot-reload; v0.12.2 fixes a 1-pixel horizontal blue cursor trail in FrameThrower LLE caused by EXT1 Sync ISR local writes clobbering the RAS-WR FILL-MASK latch, and documents S-Geometry/S-Graphics dual-head requirements."
 tags: ["release", "framethrower", "bugfix", "hot-reload"]
 ---
