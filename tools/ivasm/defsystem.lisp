@@ -29,6 +29,7 @@
     "disassembler"
     (:module ivory ("arch;ivory;word"
                     "arch;ivory;opcodes"
+                    "arch;ivory;alpha-axp"
                     "arch;ivory;codec"
                     "arch;ivory;macros"))
     (:module framethrower ("arch;framethrower;avp2910"
@@ -42,6 +43,7 @@
                       "formats;ifep-fep"
                       "formats;ifep-flod"
                       "formats;ibin-codec"
-                      "formats;ibin-fasl"))
+                      "formats;ibin-fasl"
+                      "formats;world-lod"))
     "cli"
     "genera-helper"))

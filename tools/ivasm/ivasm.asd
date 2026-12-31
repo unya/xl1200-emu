@@ -22,6 +22,7 @@
     :components
     ((:file "word")
      (:file "opcodes")
+     (:file "alpha-axp")
      (:file "codec")
      (:file "macros")))
    (:module "arch/framethrower"
@@ -41,5 +42,6 @@
      (:file "ifep-fep")
      (:file "ifep-flod")
      (:file "ibin-codec")
-     (:file "ibin-fasl")))
+     (:file "ibin-fasl")
+     (:file "world-lod")))
    (:file "cli")))

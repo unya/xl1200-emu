@@ -1673,6 +1673,10 @@ Returns (values len dotted-p all-ints-p)."
         (:fix32
          (emit-head "BIN-OP-32-BIT-FIXNUM"
                     (format nil "   ~D (#x~8,'0X)" (first args) (logand (first args) #xFFFFFFFF))))
+        (:native-insn
+         (let ((u (logand (first args) #xFFFFFFFF)))
+           (emit-head "BIN-OP-NATIVE-INSTRUCTION"
+                      (format nil "   #x~8,'0X  ; AXP: ~A" u (decode-alpha-axp-instruction u)))))
         (:f32
          (emit-head "BIN-OP-IEEE-SINGLE-FLOAT"
                     (format nil "   ~A (#x~8,'0X)"
@@ -1717,8 +1721,44 @@ Returns (values len dotted-p all-ints-p)."
         (otherwise
          (emit-head (format nil "~S" node)))))))
 
+(defun ibin-vlm-pathname-p (pathname)
+  (when pathname
+    (let ((s (string-upcase (princ-to-string pathname))))
+      (not (null (search ".VBIN" s))))))
+
+(defun ibin-ast-has-native-insn-p (node)
+  (cond
+    ((not (consp node)) nil)
+    ((eq (car node) :native-insn) t)
+    (t (some #'ibin-ast-has-native-insn-p (cdr node)))))
+
+(defun ibin-vlm-stream-p (parsed &optional pathname)
+  "Return T if PARSED or PATHNAME indicates an OpenGenera / VLM .VBIN FASL."
+  (or (ibin-vlm-pathname-p pathname)
+      (some #'ibin-ast-has-native-insn-p (ibin-parsed-commands parsed))
+      (some (lambda (fn)
+              (let ((words (ibin-compiled-fn-words fn))
+                    (wattrs (ibin-compiled-fn-word-attrs fn)))
+                (or (when wattrs
+                      (block found
+                        (maphash (lambda (k v)
+                                   (declare (ignore k))
+                                   (when (and (listp v) (eq (getf v :kind) :fasl)
+                                              (ibin-ast-has-native-insn-p (getf v :expr)))
+                                     (return-from found t)))
+                                 wattrs)
+                        nil))
+                    (loop for i from 0 below (length words)
+                          for w = (aref words i)
+                          for dtp = (ivory-word-dtp w)
+                          thereis (or (= dtp #o41)
+                                      (and (>= dtp #o60)
+                                           (or (= (ldb (byte 8 10) (ivory-word-even-hw w)) #o016)
+                                               (= (ldb (byte 8 10) (ivory-word-odd-hw w)) #o016))))))))
+            (ibin-parsed-functions parsed))))
+
 (defun unbin-container (octets stream &key pathname (mode :raw) fn-filter (annotate nil annotate-supplied-p))
-  "Inspect/dump a Genera .IBIN / .SYNC FASL container OCTETS to STREAM.
+  "Inspect/dump a Genera .IBIN / .VBIN / .SYNC FASL container OCTETS to STREAM.
 Modes:
   :raw         — Default Genera SI:UNBIN-FILE structural tree + normalized Ivory disassembly.
   :forms       — Compact reconstructed Lisp top-level forms + normalized annotated disassembly.
@@ -1728,7 +1768,8 @@ Options:
   :fn-filter   — NIL, pattern string, or list of pattern strings (case-insensitive substring or `*` glob).
   :annotate    — Boolean controlling inline Ivory annotations (default T in all disassembly modes)."
   (let* ((parsed (parse-ibin-stream octets))
-         (eff-annotate (if annotate-supplied-p annotate (not (eq mode :summary)))))
+         (eff-annotate (if annotate-supplied-p annotate (not (eq mode :summary))))
+         (*ivory-vlm-mode* (or *ivory-vlm-mode* (ibin-vlm-stream-p parsed pathname))))
     (ecase mode
       (:forms
        (unbin-emit-forms-mode parsed octets stream
@@ -1772,4 +1813,6 @@ Options:
                    (length (ibin-parsed-trailing-bytes parsed))))
          parsed)))))
 
-(register-format (make-instance 'ibin-fasl-format))
+(let ((fmt (make-instance 'ibin-fasl-format)))
+  (register-format fmt)
+  (setf (gethash :vbin-fasl *formats*) fmt))

@@ -2,8 +2,8 @@
 ;;;
 ;;; SPDX-License-Identifier: MIT
 ;;;
-;;; genera-helper.lisp — Symbolics Genera 8.3 Command Processor integration and
-;;; live FrameThrower (Photon ASQ / TMS34082 FPU) microcode loader/disassembler.
+;;; genera-helper.lisp — Symbolics Genera 8.3 & OpenGenera 2.0 (Genera 8.5 / VLM)
+;;; Command Processor integration and live FrameThrower microcode loader/disassembler.
 ;;;
 ;;; Loaded automatically on #+genera by src/load.lisp and defsystem.lisp.
 ;;; Safe to load even in Genera worlds without the Color/FrameThrower system
@@ -126,7 +126,7 @@ and print formatted disassembly to STREAM."
   (cp:define-command (com-ivasm-inspect :name "Inspect Ivory Binary"
                                         :command-table "User")
       ((pathname 'scl:pathname :prompt "binary pathname"))
-    "Inspect an Ivory/FrameThrower binary container (.ibin, .flod, .dump, .sync)."
+    "Inspect an Ivory/OpenGenera/FrameThrower binary container (.ibin, .vbin, .vlod, .ilod, .flod, .dump, .sync)."
     (let ((octets (ivasm.compat:read-file-octets pathname)))
       (ivasm:inspect-container octets :stream *standard-output*))
     (values))
@@ -138,7 +138,7 @@ and print formatted disassembly to STREAM."
        (summary 'scl:boolean :default nil :documentation "Show fast table of contents only.")
        (forms   'scl:boolean :default nil :documentation "Show reconstructed Lisp forms.")
        (fn      '((scl:null-or-type scl:string)) :default nil :documentation "Filter functions by substring/glob."))
-    "Disassemble or summarize a Genera .ibin / .sync FASL file via ivasm."
+    "Disassemble or summarize a Genera .ibin / .vbin / .sync FASL file via ivasm."
     (let ((octets (ivasm.compat:read-file-octets pathname)))
       (ivasm:unbin-container octets
                              :stream *standard-output*

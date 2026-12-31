@@ -154,16 +154,24 @@ return a plist describing its fields; otherwise return NIL."
            collect x))
     (t (list (princ-to-string res)))))
 
+(defun sanitize-comment-line (s)
+  "Replace any embedded newlines/CRs in comment string S with spaces so `; ...` stays single-line."
+  (if (and (stringp s) (or (find #\Newline s) (find #\Return s)))
+      (substitute #\Space #\Return (substitute #\Space #\Newline s))
+      s))
+
 (defun combine-comment-parts (base extra)
-  (let ((has-base (and (stringp base) (> (length base) 0)))
-        (has-extra (and (stringp extra) (> (length extra) 0))))
+  (let* ((b (sanitize-comment-line base))
+         (e (sanitize-comment-line extra))
+         (has-base (and (stringp b) (> (length b) 0)))
+         (has-extra (and (stringp e) (> (length e) 0))))
     (cond
       ((and has-base has-extra)
-       (if (string= base extra)
-           base
-           (format nil "~A | ~A" base extra)))
-      (has-base base)
-      (has-extra extra)
+       (if (string= b e)
+           b
+           (format nil "~A | ~A" b e)))
+      (has-base b)
+      (has-extra e)
       (t nil))))
 
 (defun ivar-opcode-p (op)
@@ -210,6 +218,16 @@ return a plist describing its fields; otherwise return NIL."
        (let ((rname (internal-reg-name imm10)))
          (when rname
            (push (format nil "reg=~A" (symbol-name rname)) notes))))
+      (:coprocessor-reg
+       (let ((cname (coprocessor-reg-name imm10)))
+         (when cname
+           (push (format nil "coproc=~A" (symbol-name cname)) notes))))
+      (:addr-unsigned
+       (when (and *ivory-vlm-mode* (= op #o016) (= (ldb (byte 2 8) imm10) 3))
+         (let ((dfop (case (ldb (byte 8 0) imm10)
+                       (0 "ADD") (1 "SUB") (2 "MUL") (3 "DIV"))))
+           (when dfop
+             (push (format nil "dfop=~A" dfop) notes)))))
       (:finish-call
        (multiple-value-bind (disp nargs raw-cnt apply-p tos-p)
            (decode-finish-call op imm10)
@@ -320,6 +338,8 @@ return a plist describing its fields; otherwise return NIL."
       (t
        (let ((parts nil)
              (attr-note (and (listp attr) (getf attr :note))))
+         (when (and *ivory-vlm-mode* (= (ivory-word-dtp w) #o41))
+           (push (format nil "AXP: ~A" (decode-alpha-axp-instruction (ivory-word-data w))) parts))
          (when (and context (disasm-context-constants context))
            (let* ((consts (disasm-context-constants context))
                   (cval (or (disasm-table-lookup consts index)
@@ -423,7 +443,10 @@ return a plist describing its fields; otherwise return NIL."
                     (format nil "(~A #x~8,'0X)" mnem ptr)
                     (format nil "(~A #x~8,'0X :cdr :~A)" mnem ptr cdr-kw))))
              (t
-              (let ((dtp-kw (string-downcase (symbol-name (dtp-keyword dtp)))))
+              (let ((dtp-kw (string-downcase
+                              (symbol-name (if (and *ivory-vlm-mode* (= dtp #o41))
+                                               :native-instruction
+                                               (dtp-keyword dtp))))))
                 (format nil "(word :cdr :~A :dtp :~A :data #x~8,'0X)"
                         cdr-kw dtp-kw ptr))))))
     (if (and final-comment (> (length final-comment) 0))
@@ -449,7 +472,10 @@ return a plist describing its fields; otherwise return NIL."
              (dtp (ivory-word-dtp w))
              (ptr (ivory-word-data w))
              (cdr-kw (string-downcase (symbol-name (cdr-keyword cdr))))
-             (dtp-kw (string-downcase (symbol-name (dtp-keyword dtp))))
+             (dtp-kw (string-downcase
+                       (symbol-name (if (and *ivory-vlm-mode* (= dtp #o41))
+                                        :native-instruction
+                                        (dtp-keyword dtp)))))
              (eff-indent (or indent "  "))
              (kind (getf attr :kind))
              (tft (getf attr :type-from-tag t))
@@ -705,6 +731,16 @@ return a plist describing its fields; otherwise return NIL."
               (let ((reg (lookup-internal-reg arg)))
                 (values (logior (ash op 10) (logand reg #x3FF)) nil)))
              (t (error "Invalid internal register operand in ~S" form)))))
+
+        (:coprocessor-reg
+         (let ((arg (first args)))
+           (cond
+             ((and (consp arg) (symbolp (car arg)) (string= (sym-upcase (car arg)) "IMM"))
+              (values (logior (ash op 10) (logand (second arg) #x3FF)) nil))
+             ((or (keywordp arg) (integerp arg))
+              (let ((reg (lookup-coprocessor-reg arg)))
+                (values (logior (ash op 10) (logand reg #x3FF)) nil)))
+             (t (error "Invalid coprocessor register operand in ~S" form)))))
 
         (otherwise ; :mem-read, :catch-open, :imm10, :spare
          (let ((arg (first args)))
@@ -993,3 +1029,39 @@ Returns (values word40 fixup-or-nil word-attr-or-nil)."
          (error "Unknown fixup kind ~S" (ir-fixup-kind fixup)))))))
 
 (register-architecture (make-instance 'ivory-rev4-architecture))
+
+;;; =========================================================================
+;;; OpenGenera / VLM (Ivory Rev 5) Architecture Backend
+;;; =========================================================================
+
+(defclass ivory-vlm-architecture (ivory-rev4-architecture) ())
+
+(defmethod arch-name ((arch ivory-vlm-architecture)) :ivory-vlm)
+
+(defmethod arch-format-word :around ((arch ivory-vlm-architecture) word vma &key comment)
+  (declare (ignore comment))
+  (let ((*ivory-vlm-mode* t))
+    (call-next-method)))
+
+(defmethod arch-decode-region :around ((arch ivory-vlm-architecture) words base-vma
+                                       &key meta word-attrs context annotator
+                                       (annotate nil annotate-p)
+                                       (indent nil indent-p))
+  (declare (ignore meta word-attrs context annotator annotate annotate-p indent indent-p))
+  (let ((*ivory-vlm-mode* t))
+    (call-next-method)))
+
+(defmethod arch-pack-section-items :around ((arch ivory-vlm-architecture) forms base-vma symtab)
+  (declare (ignore forms base-vma symtab))
+  (let ((*ivory-vlm-mode* t))
+    (call-next-method)))
+
+(defmethod arch-resolve-fixup :around ((arch ivory-vlm-architecture) fixup words symtab)
+  (declare (ignore fixup words symtab))
+  (let ((*ivory-vlm-mode* t))
+    (call-next-method)))
+
+(let ((vlm-arch (make-instance 'ivory-vlm-architecture)))
+  (register-architecture vlm-arch)
+  (setf (gethash :ivory-rev5 *architectures*) vlm-arch)
+  (setf (gethash :opengenera *architectures*) vlm-arch))

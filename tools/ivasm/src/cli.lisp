@@ -17,7 +17,10 @@
       ((member k '("FEP" "IFEP-FEP" ":IFEP-FEP") :test #'string=) :ifep-fep)
       ((member k '("FLOD" "IFEP-FLOD" ":IFEP-FLOD") :test #'string=) :ifep-flod)
       ((member k '("IBIN" "IBIN-FASL" ":IBIN-FASL" "FASL" "SYNC") :test #'string=) :ibin-fasl)
-      (t (usage-error "Unknown format: ~A (expected raw-words, ifep-prom, ifep-fep, ifep-flod, ibin-fasl)" s)))))
+      ((member k '("VBIN" "VBIN-FASL" ":VBIN-FASL") :test #'string=) :vbin-fasl)
+      ((member k '("VLOD" ":VLOD") :test #'string=) :vlod)
+      ((member k '("ILOD" ":ILOD") :test #'string=) :ilod)
+      (t (usage-error "Unknown format: ~A (expected raw-words, ifep-prom, ifep-fep, ifep-flod, ibin-fasl, vbin-fasl, vlod, ilod)" s)))))
 
 (defun split-long-opt (arg)
   "If ARG is \"--flag=value\", return (values \"--flag\" \"value\" T); else (values ARG NIL NIL)."
@@ -35,9 +38,9 @@
   (format stream "Usage: ivasm <command> [options]~%~%")
   (format stream "Commands:~%")
   (format stream "  asm <in.lisp> -o <out.bin> [--format <fmt>] [--split-lo <115988> --split-hi <115989>]~%")
-  (format stream "  disasm <in.bin> [-o <out.lisp>] [--format <fmt>]~%")
+  (format stream "  disasm <in.bin> [-o <out.lisp>] [--format <fmt>] [--vma <hex> --count <n>]~%")
   (format stream "  inspect <in.bin> [--format <fmt>]~%")
-  (format stream "  unbin <in.ibin|.sync> [-o <out>] [view & filter options]~%")
+  (format stream "  unbin <in.ibin|.vbin|.sync> [-o <out>] [view & filter options]~%")
   (format stream "  disasm-asq <microload.ibin|.sync> [--list | --summary] [--record <idx|pat>] [--fn <pat>] [-o <out>]~%")
   (format stream "  asm-asq <in.lisp> [-o <out.bin>] [--scheme <out.scm>] [--disasm]~%")
   (format stream "  verify-roundtrip <in.bin> [--format <fmt>]~%")
@@ -54,7 +57,7 @@
   (format stream "  -o <out>         Write output to file instead of stdout~%~%")
   (format stream "Note: --forms, --disasm-only, and --summary are mutually exclusive.~%~%")
   (format stream "Formats (auto-detected by magic bytes for inspect/disasm/verify-roundtrip):~%")
-  (format stream "  raw-words, ifep-prom, ifep-fep, ifep-flod, ibin-fasl (.ibin / .sync / .~~N~~)~%~%")
+  (format stream "  raw-words, ifep-prom, ifep-fep, ifep-flod, ibin-fasl (.ibin / .vbin / .sync), vlod, ilod~%~%")
   (format stream "Examples:~%")
   (format stream "  ivasm inspect genera-original/sys.sct/ifep/i328-framethrower.sync.~~1~~~%")
   (format stream "  ivasm unbin probe.ibin --summary~%")
@@ -127,21 +130,52 @@ VALUE-FLAGS is a list of option strings (e.g. '(\"-o\" \"--format\")) that take 
             (format t "Split EPROMs -> ~A (~D B) + ~A (~D B)~%"
                     lo-path (length lo) hi-path (length hi))))))))
 
+(defun parse-int-arg (s opt-name)
+  "Parse decimal, #xHEX, 0xHEX, or #oOCTAL integer CLI argument."
+  (let* ((u (string-upcase s))
+         (val (cond
+                ((and (>= (length u) 2) (or (string= u "0X" :end1 2) (string= u "#X" :end1 2)))
+                 (ignore-errors (parse-integer u :start 2 :radix 16 :junk-allowed nil)))
+                ((and (>= (length u) 2) (string= u "#O" :end1 2))
+                 (ignore-errors (parse-integer u :start 2 :radix 8 :junk-allowed nil)))
+                (t
+                 (ignore-errors (parse-integer u :radix 10 :junk-allowed nil))))))
+    (unless (and (integerp val) (>= val 0))
+      (usage-error "Invalid integer for ~A: ~A" opt-name s))
+    val))
+
 (defun cmd-disasm (args)
   (multiple-value-bind (pos opts help-p)
-      (parse-simple-opts args "disasm" :value-flags '("-o" "--format"))
+      (parse-simple-opts args "disasm" :value-flags '("-o" "--format" "--vma" "--count"))
     (when help-p
       (print-usage)
       (return-from cmd-disasm))
     (when (or (null pos) (cdr pos))
-      (usage-error "Usage: ivasm disasm <in.bin> [-o <out.lisp>] [--format <fmt>]"))
+      (usage-error "Usage: ivasm disasm <in.bin> [-o <out.lisp>] [--format <fmt>] [--vma <hex> --count <n>]"))
     (let* ((in-path (first pos))
            (out-path (opt-last opts "-o"))
            (fmt-str (opt-last opts "--format"))
+           (vma-str (opt-last opts "--vma"))
+           (count-str (opt-last opts "--count"))
            (octets (read-file-octets in-path))
            (fmt (if fmt-str (parse-format-arg fmt-str) (detect-format-from-octets octets)))
-           (mod (disassemble-container octets :format fmt))
-           (text (disassemble-to-string mod)))
+           (text
+             (if (and vma-str (member fmt '(:vlod :ilod) :test #'eq))
+                 (let* ((start-vma (parse-int-arg vma-str "--vma"))
+                        (count (if count-str (parse-int-arg count-str "--count") 32))
+                        (info (parse-world-lod octets))
+                        (arch (if (eq fmt :vlod) :ivory-vlm :ivory-rev4)))
+                   (multiple-value-bind (words mapped)
+                       (world-lod-read-range octets info start-vma count)
+                     (let ((mod (make-ir-module
+                                 :arch arch
+                                 :format fmt
+                                 :meta (list :slice-vma start-vma :slice-count count :mapped-words mapped)
+                                 :sections (list (make-ir-section :name :slice :vma start-vma :words words)))))
+                       (disassemble-to-string mod))))
+                 (let* ((arch (if (or (eq fmt :vlod) (eq fmt :vbin-fasl)) :ivory-vlm :ivory-rev4))
+                        (mod (disassemble-container octets :format fmt :arch arch)))
+                   (disassemble-to-string mod)))))
       (if out-path
           (progn
             (ensure-parent-dir out-path)

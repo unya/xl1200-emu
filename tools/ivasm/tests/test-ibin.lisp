@@ -493,3 +493,50 @@
     ;; --fn filtering in --forms
     (assert-true (search "DRAW-RECT" forms-one) "forms --fn includes matched method")
     (assert-true (null (search "COMPUTE-PIXEL" forms-one)) "forms --fn excludes non-matching fn")))
+
+(deftest test-vbin-native-instruction-and-vlm-unbin
+  ;; Verify OpenGenera 43rd FASL opcode BIN-OP-NATIVE-INSTRUCTION (#xF03A / #o72)
+  ;; round-trips with 0 byte diffs and decodes Alpha AXP + VLM instructions in unbin.
+  (let* ((w0 (make-packed-word +cdr-jump+ (logior (ash #o177 10) 2) 2))
+         (w1 (make-packed-word +cdr-next+
+                               (logior (ash #o016 10) #x300) ; double-float-op (imm 0)
+                               (logior (ash #o157 10) #x289))) ; coprocessor-write :wait-for-event
+         (w2 (make-ivory-word +cdr-jump+ #o41 #xA4290008)) ; DTP-NATIVE-INSTRUCTION (ldq r1, 8(r9))
+         (w3 (make-packed-word +cdr-jump+ (logior (ash #o115 10) #o1000) (ash #o056 10)))
+         (w4 (make-ivory-word +cdr-nil+ #o25 0))
+         (words (vector w0 w1 w2 w3 w4))
+         (wattrs (make-hash-table :test #'eql))
+         (sec (make-ir-section :name :fn-0 :vma 0 :words words :word-attrs wattrs
+                               :meta (list :total-size 7 :suffix-size 1
+                                           :total-size-ast '(:imm 7)
+                                           :suffix-size-ast '(:imm 1)
+                                           :name-storage-ast '(:list (:sym (:str "VLM-TEST"))))))
+         (cmds (list '(:version (:imm 5))
+                     '(:attrs (:list (:psym (:str "") (:str "PACKAGE")) (:psym (:str "") (:str "USER"))))
+                     '(:fdefine (:sym (:str "VLM-TEST")) (:compiled-fn :fn-0))
+                     '(:form (:list (:sym (:str "INSTALL-NATIVE")) (:native-insn #x40220403)))
+                     '(:eof)))
+         (octets nil))
+    (setf (gethash 4 wattrs) (list :kind :fasl :type-from-tag nil :relative nil :extra-bits 0
+                                   :expr '(:list (:sym (:str "VLM-TEST")))))
+    (setf octets (emit-ibin-ast cmds (list sec)))
+    ;; Auto-detected as :ibin-fasl, and :vbin-fasl format alias resolves cleanly
+    (assert-equal :ibin-fasl (detect-format-from-octets octets) "detect .vbin as :ibin-fasl")
+    (assert-true (not (null (find-format :vbin-fasl))) ":vbin-fasl format alias registered")
+    ;; Lossless disasm -> asm 0-diff round-trip
+    (let* ((dis-mod (disassemble-container octets :format :vbin-fasl :arch :ivory-vlm))
+           (dis-src (disassemble-to-string dis-mod)))
+      (multiple-value-bind (mod2 rebuilt) (assemble-string dis-src :format-override :vbin-fasl)
+        (declare (ignore mod2))
+        (assert-true (octets-equal-p octets rebuilt) "VBIN BIN-OP-NATIVE-INSTRUCTION 0-diff round-trip")))
+    ;; unbin automatically enables VLM mode (both via .vbin suffix and via native-insn presence)
+    (let ((raw-out (with-output-to-string (s)
+                     (unbin-container octets s :pathname "vlm-test.vbin" :mode :raw)))
+          (dis-out (with-output-to-string (s)
+                     (unbin-container octets s :pathname "vlm-test.vbin" :mode :disasm-only))))
+      (assert-true (search "BIN-OP-NATIVE-INSTRUCTION" raw-out) "unbin raw shows BIN-OP-NATIVE-INSTRUCTION")
+      (assert-true (search "AXP: addq r1, r2, r3" raw-out) "unbin raw decodes Alpha AXP in BIN-OP-NATIVE-INSTRUCTION")
+      (assert-true (search "double-float-op" dis-out) "unbin disasm-only decodes double-float-op")
+      (assert-true (search "coproc=WAIT-FOR-EVENT" dis-out) "unbin disasm-only annotates VLM coproc reg")
+      (assert-true (search ":dtp :native-instruction" dis-out) "unbin disasm-only formats DTP #o41 as :native-instruction")
+      (assert-true (search "AXP: ldq r1, 8(r9)" dis-out) "unbin disasm-only decodes Alpha AXP in DTP #o41"))))

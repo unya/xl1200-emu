@@ -122,8 +122,8 @@
     (#o152 "set-sp-to-address-save-tos"                    :addr-only)
     (#o154 "read-internal-register"                        :internal-reg)
     (#o155 "write-internal-register"                       :internal-reg)
-    (#o156 "coprocessor-read"                              :imm10)
-    (#o157 "coprocessor-write"                             :imm10)
+    (#o156 "coprocessor-read"                              :coprocessor-reg)
+    (#o157 "coprocessor-write"                             :coprocessor-reg)
     (#o160 "block-0-read-alu"                              :addr-unsigned)
     (#o161 "block-1-read-alu"                              :addr-unsigned)
     (#o162 "block-2-read-alu"                              :addr-unsigned)
@@ -239,6 +239,13 @@
     (#o376 "catch-open"                                    :catch-open)
     (#o377 "hack"                                          :imm10)))
 
+(defvar *ivory-vlm-mode* nil
+  "When non-NIL, decode OpenGenera / VLM (Ivory Rev 5) extensions:
+opcode #o016 as double-float-op and DTP #o41 as :native-instruction.")
+
+(defvar *vlm-double-float-op-entry*
+  (make-opcode-entry :code #o016 :name "double-float-op" :format :addr-unsigned))
+
 (defvar *opcodes-by-code* (make-array 256 :initial-element nil))
 (defvar *opcodes-by-name* (make-hash-table :test #'equal))
 
@@ -254,13 +261,18 @@
       (let ((entry (make-opcode-entry :code code :name name :format fmt)))
         (setf (svref *opcodes-by-code* code) entry)
         (setf (gethash (string-upcase name) *opcodes-by-name*) entry))))
-  ;; Friendly assembler aliases
-  (setf (gethash "NOOP" *opcodes-by-name*) (svref *opcodes-by-code* #o056)))
+  ;; Friendly assembler aliases & OpenGenera VLM Rev 5 opcodes
+  (setf (gethash "NOOP" *opcodes-by-name*) (svref *opcodes-by-code* #o056))
+  (setf (gethash "DOUBLE-FLOAT-OP" *opcodes-by-name*) *vlm-double-float-op-entry*)
+  (setf (gethash "%DOUBLE-FLOAT-OP" *opcodes-by-name*) *vlm-double-float-op-entry*))
 
 (init-opcode-tables)
 
 (defun lookup-opcode-by-code (code)
-  (svref *opcodes-by-code* (logand code #xFF)))
+  (let ((c (logand code #xFF)))
+    (if (and *ivory-vlm-mode* (= c #o016))
+        *vlm-double-float-op-entry*
+        (svref *opcodes-by-code* c))))
 
 (defun lookup-opcode-by-name (sym-or-str)
   (let ((key (string-upcase (if (symbolp sym-or-str) (symbol-name sym-or-str) sym-or-str))))

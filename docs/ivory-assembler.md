@@ -1,6 +1,6 @@
 # Ivory Assembler & Disassembler (`tools/ivasm/`)
 
-`tools/ivasm/` is a standalone, portable ANSI Common Lisp multi-architecture assembler, disassembler, and binary container toolkit for Symbolics **Ivory Rev 4/4A** firmware/binaries and **Symbolics FrameThrower Photon ASQ** (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Photon Bank 1) microcode.
+`tools/ivasm/` is a standalone, portable ANSI Common Lisp multi-architecture assembler, disassembler, and binary container toolkit for Symbolics **Ivory Rev 4/4A**, **OpenGenera 2.0 / VLM (Ivory Rev 5 + Alpha AXP native instructions)**, and **Symbolics FrameThrower Photon ASQ** (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Photon Bank 1) microcode.
 
 It shares the exact canonical Lisp S-expression syntax emitted by the C11 emulator's live disassembler ([`emu/src/cpu/ivory_disasm.c`](../emu/src/cpu/ivory_disasm.c)), requires zero external Quicklisp libraries, and runs on **SBCL**, **ECL**, and **GNU CLISP**.
 
@@ -24,12 +24,14 @@ Invoke the CLI launcher at [`tools/ivasm/bin/ivasm`](../tools/ivasm/bin/ivasm). 
 # Disassemble any supported binary (format auto-detected by header/magic)
 ./tools/ivasm/bin/ivasm disasm prom/build/custom-rom.dump -o /tmp/custom-rom.lisp
 
-# Inspect container headers, sections, checksums, .flod command tables, or .ibin/.sync FASLs
+# Inspect container headers, sections, checksums, .flod command tables, .ibin/.vbin/.sync FASLs, or .vlod/.ilod worlds
 ./tools/ivasm/bin/ivasm inspect prom/build/custom-rom.dump
 ./tools/ivasm/bin/ivasm inspect prom/build/custom-diag.flod
 ./tools/ivasm/bin/ivasm inspect genera-original/sys.sct/ifep/i328-framethrower.sync.~1~
+./tools/ivasm/bin/ivasm inspect og2/usr/opt/VLM200/lib/symbolics/Genera-8-5.vlod
+./tools/ivasm/bin/ivasm disasm og2/usr/opt/VLM200/lib/symbolics/Genera-8-5.vlod --vma 0x08070000 --count 16
 
-# Reverse-engineer Genera .ibin / .sync FASL v5 files
+# Reverse-engineer Genera .ibin / OpenGenera .vbin / .sync FASL v5 files
 ./tools/ivasm/bin/ivasm unbin probe.ibin.~17~ --summary
 ./tools/ivasm/bin/ivasm unbin photon-hardware.ibin --forms -o /tmp/photon-hardware.forms.lisp
 ./tools/ivasm/bin/ivasm unbin command-queue.ibin --disasm-only --fn '*QUEUE*' --fn 'START-SYNC'
@@ -56,15 +58,15 @@ IVASM_LISP=clisp ./tools/ivasm/bin/ivasm inspect prom/build/custom-rom.dump
 | Command | Arguments & Flags | Behavior |
 | :--- | :--- | :--- |
 | `asm` | `<in.lisp> -o <out.bin> [--format <fmt>] [--split-lo <115988> --split-hi <115989>]` | Multi-pass assembly (macro expansion, halfword packing, label/fixup resolution, container serialization). `--format` overrides the module's `:format`. |
-| `disasm` | `<in.bin> [-o <out.lisp>] [--format <fmt>]` | Disassembles container into canonical `(module ...)` S-expressions (stdout if `-o` omitted). |
-| `inspect` | `<in.bin> [--format <fmt>]` | Prints container format, byte size, entry VMA, header metadata, section ranges, `.flod` command tables, or `.ibin`/`.sync` FASL summaries (slots, top-level ops, compiled functions, total instructions). |
-| `unbin` | `<in.ibin\|.sync> [-o <out>] [--forms \| --disasm-only \| --summary] [--fn <pat> ...] [--no-annotate]` | Dumps Genera Ivory FASL v5 containers: lossless `SI:UNBIN-FILE` wire tree (default), compact reconstructed Lisp forms (`--forms`), compiled functions/methods only (`--disasm-only`), or fast index (`--summary`). |
+| `disasm` | `<in.bin> [-o <out.lisp>] [--format <fmt>] [--vma <hex> --count <n>]` | Disassembles container into canonical `(module ...)` S-expressions (stdout if `-o` omitted). `--vma` / `--count` disassembles a targeted VMA slice from `.vlod`/`.ilod` world files. |
+| `inspect` | `<in.bin> [--format <fmt>]` | Prints container format, byte size, entry VMA, header metadata, section ranges, `.flod` command tables, `.vlod`/`.ilod` world load maps & UIDs, or `.ibin`/`.vbin`/`.sync` FASL summaries. |
+| `unbin` | `<in.ibin\|.vbin\|.sync> [-o <out>] [--forms \| --disasm-only \| --summary] [--fn <pat> ...] [--no-annotate]` | Dumps Genera Ivory / OpenGenera VLM FASL v5 containers (all 43 BIN-OPs including `BIN-OP-NATIVE-INSTRUCTION` `#xF03A`): lossless wire tree (default), compact Lisp forms (`--forms`), compiled functions/methods only (`--disasm-only`), or fast index (`--summary`). |
 | `disasm-asq` | `<microload.ibin\|.sync> [--list \| --summary] [--record <idx\|pat>] [--fn <pat>] [-o <out>]` | Extracts and disassembles FrameThrower Photon 56-bit ASQ microcode (`Weitek XL-8136` PSU + `XL-8137` IPU + 24-bit Bank 1 horizontal control + Photon ASQ external register names) with symbolic branch/call target resolution. |
 | `verify-roundtrip` | `<in.bin> [--format <fmt>]` | Disassembles `<in.bin>`, reassembles the output in memory, and checks byte-for-byte equality (`0 diffs`). |
 | `split-prom` | `<in.dump> <out-lo-115988> <out-hi-115989>` | Splits an `IFEP prom` image into two zero-padded 64 KiB EPROM files. |
 | `join-prom` | `<in-lo-115988> <in-hi-115989> -o <out.dump>` | Concatenates low + high 64 KiB EPROM dumps into a combined `rom.dump`. |
 
-Accepted `--format` values: `raw-words` (`raw`), `ifep-prom` (`prom`), `ifep-fep` (`fep`), `ifep-flod` (`flod`), `ibin-fasl` (`ibin`, `fasl`, `sync`). When omitted, `detect-format-from-octets` identifies `"IFEP overlayH"` (`:ifep-flod`), `"IFEP prom"` (`:ifep-prom`), `#xF013` (`:ibin-fasl` — independent of `.ibin`, `.sync`, or Genera `.~N~` version suffixes), 1,280-byte-aligned Page 0 header `0x48` (`:ifep-fep`), or falls back to `:raw-words`.
+Accepted `--format` values: `raw-words` (`raw`), `ifep-prom` (`prom`), `ifep-fep` (`fep`), `ifep-flod` (`flod`), `ibin-fasl` (`ibin`, `fasl`, `sync`), `vbin-fasl` (`vbin`), `vlod`, `ilod`. When omitted, `detect-format-from-octets` identifies `"IFEP overlayH"` (`:ifep-flod`), `"IFEP prom"` (`:ifep-prom`), `#xF013` (`:ibin-fasl` — independent of `.ibin`, `.vbin`, `.sync`, or Genera `.~N~` version suffixes), `#xA38A8988`/`#x88898AA3` (`:vlod`), `#x634A4948` (`:ilod`), 1,280-byte-aligned Page 0 header `0x48` (`:ifep-fep`), or falls back to `:raw-words`.
 
 ### Reverse-Engineering Views (`ivasm unbin`) & Inline Disassembler Annotations
 
@@ -147,6 +149,7 @@ tools/ivasm/
 | Keyword | Word Width | Status |
 | :--- | :---: | :--- |
 | `:ivory-rev4` | `40 bits` (`5 B`) | Complete Ivory Rev 4/4A encoder, decoder, macro kit, and 256-entry ISA table |
+| `:ivory-vlm` (`:ivory-rev5`, `:opengenera`) | `40 bits` (`5 B`) | OpenGenera 2.0 / VLM Rev 5 superset: `double-float-op` (`#o016`), `DTP-NATIVE-INSTRUCTION` (`#o41`) with inline DEC Alpha AXP decoder (`alpha-axp.lisp`), and all 27 VLM coprocessor registers (`#x202..#x28F`) |
 | `:framethrower-asq` | `32 bits` Bank 0 + `24 bits` Bank 1 (`56 bits` total) | Complete Weitek `XL-8136`/`XL-8137` + Photon Bank 1 microcode disassembler (`100%` decode coverage on `microload-74.ibin` and `i328-framethrower.sync.~1~`) |
 | `:framethrower-avp` | `32 bits` (`4 B`) | Complete AMD Am2910A sync-sequencer disassembler (`avp2910.lisp`, decodes all 12 AVP sync records `[62..73]` in `microload-74.ibin` for `NTSC/PAL-AVP` and `UNIVERSAL-AVP`) |
 
@@ -241,7 +244,8 @@ Macros expand recursively in Pass 1 before instruction packing and fixup resolut
 | `:ifep-prom` | `"IFEP prom"` + LE `u32` version (e.g. `330`→`'J'`, `328`→`'H'`, `325`→`'E'`) | 30-byte header (`"IFEP prom"` + LE `u32@9` version + 17 B tail), checksummed `(vma, nwords, 5B words, u32 byte-sum)` sections, `(entry_vma, 0xFFFFFFFF)` footer, plus 64 KiB `115988`/`115989` split/join |
 | `:ifep-fep` | Disk-resident `.fep` kernel | 1,280-byte pages (64 × 20-byte tag-first chunks: 4 tag bytes + 4 u32 LE payload words), Page 0 3-word descriptors (`target_vma, spec, source`), inline patches, and 32-bit ones-complement end-around-carry checksum (`w[5]`) |
 | `:ifep-flod` | `IFEP overlayH` v1 dynamic overlay | `"IFEP overlayH"` header, 64-bit Kernel Build UID (`5c3931aef3e75a93` for IFEP 328), command directory (`name`, `doc`, resolved `:entry` VMA), and checksummed overlay sections (typically `0xF8001100+`) |
-| `:ibin-fasl` | `#xF013` QFASL / IBIN / SYNC FASL v5 | Complete 42-opcode wire codec, high-level authoring emitter, `inspect-container` metadata, lossless `unbin` + `--forms`/`--disasm-only`/`--summary`/`--fn` views, and 0-diff round-trip serializer |
+| `:ibin-fasl` / `:vbin-fasl` | `#xF013` QFASL / IBIN / VBIN / SYNC FASL v5 | Complete 43-opcode wire codec (including OpenGenera `BIN-OP-NATIVE-INSTRUCTION` `#xF03A`), high-level authoring emitter, `inspect-container` metadata, lossless `unbin` + `--forms`/`--disasm-only`/`--summary`/`--fn` views, and 0-diff round-trip serializer |
+| `:vlod` / `:ilod` | OpenGenera `.VLOD` (VLM V1/V2) & Ivory `.ILOD` worlds | Auto-detected by `0xA38A8988`/`0x88898AA3` (`.vlod`) and `0x634A4948` (`.ilod`); parses Ivory-paged headers, base/incremental sysout UIDs, wired/unwired load maps, targeted `--vma`/`--count` slice disassembly, and synthetic round-trip serialization |
 
 ---
 

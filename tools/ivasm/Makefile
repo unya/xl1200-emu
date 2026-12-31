@@ -5,7 +5,7 @@ SBCL ?= sbcl
 ECL ?= ecl
 CLISP ?= clisp
 
-.PHONY: test test-sbcl test-ecl test-clisp test-cli test-all test-golden-c test-real-media test-ibin-corpus
+.PHONY: test test-sbcl test-ecl test-clisp test-cli test-all test-golden-c test-real-media test-ibin-corpus test-vbin-corpus
 
 test: test-sbcl test-cli test-golden-c
 
@@ -47,4 +47,9 @@ test-ibin-corpus:
 	$(SBCL) --noinform --non-interactive \
 		--load src/load.lisp --load tests/test-ibin-corpus.lisp
 
-test-all: test-sbcl test-ecl test-clisp test-cli test-golden-c test-real-media test-ibin-corpus
+test-vbin-corpus:
+	@echo "=== [Full Authentic OpenGenera .VBIN Corpus 0-Diff Round-Trip Gate] ==="
+	$(SBCL) --noinform --non-interactive \
+		--load src/load.lisp --load tests/test-vbin-corpus.lisp
+
+test-all: test-sbcl test-ecl test-clisp test-cli test-golden-c test-real-media test-ibin-corpus test-vbin-corpus

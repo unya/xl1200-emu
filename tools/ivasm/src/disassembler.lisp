@@ -66,7 +66,7 @@ Accepts optional DISASM-CONTEXT, ANNOTATOR callback, ANNOTATE toggle, and INDENT
                                (not (getf base-meta :n-instructions)))
                       (list :n-instructions (disasm-context-n-instructions context)))
                     base-meta)))
-    (if (eq (arch-name arch-obj) :ivory-rev4)
+    (if (member (arch-name arch-obj) '(:ivory-rev4 :ivory-vlm) :test #'eq)
         (arch-decode-region arch-obj words eff-base
                             :meta eff-meta
                             :word-attrs word-attrs)

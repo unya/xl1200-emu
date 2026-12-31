@@ -28,13 +28,22 @@
 
 (defun detect-format-from-octets (octets)
   "Auto-detect container format keyword from raw OCTETS header/magic bytes.
-Recognizes :ifep-flod, :ifep-prom, :ibin-fasl (including .ibin, .sync, .sync.~N~,
-and .ibin.~N~ FASL containers), :ifep-fep, and falls back to :raw-words."
+Recognizes :ifep-flod, :ifep-prom, :ibin-fasl (including .ibin, .vbin, .sync,
+and .~N~ FASL containers), :vlod (OpenGenera VLM world), :ilod (Ivory world),
+:ifep-fep, and falls back to :raw-words."
   (let ((len (length octets)))
     (cond
       ((and (>= len 13) (string= (octets-to-ascii octets 0 13) "IFEP overlayH")) :ifep-flod)
       ((and (>= len 9) (string= (octets-to-ascii octets 0 9) "IFEP prom")) :ifep-prom)
       ((and (>= len 4) (= (u16-le-ref octets 0) #xF013)) :ibin-fasl)
+      ((and (>= len 1280)
+            (let ((c (u32-le-ref octets 0)))
+              (or (= c #xA38A8988) (= c #x88898AA3))))
+       :vlod)
+      ((and (>= len 1280)
+            (= (u32-le-ref octets 0) #x634A4948)
+            (/= (u32-le-ref octets 4) #x00410040))
+       :ilod)
       ((and (>= len 1280) (= (mod len 1280) 0) (= (aref octets 0) #x48)) :ifep-fep)
       (t :raw-words))))
 

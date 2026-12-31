@@ -144,5 +144,30 @@ else
   echo "  SKIP real i328-framethrower.sync.~1~ (absent)"
 fi
 
+OG2_VBIN="${REPO_ROOT}/og2/sys.sct/mailer/mailboxes.vbin.~3~"
+OG2_VLOD="${REPO_ROOT}/og2/usr/opt/VLM200/lib/symbolics/Genera-8-5.vlod"
+OG2_INC_VLOD="${REPO_ROOT}/og2/usr/opt/VLM200/lib/symbolics/inc-clim-from-Genera-8-5.vlod"
+
+if [[ -f "${OG2_VBIN}" ]]; then
+  expect_exit "cli-real-og2-vbin-inspect" 0 "Genera Ivory FASL v5" "${IVASM}" inspect "${OG2_VBIN}"
+  expect_exit "cli-real-og2-vbin-summary" 0 "Functions / Methods" "${IVASM}" unbin "${OG2_VBIN}" --summary
+  expect_exit "cli-real-og2-vbin-roundtrip" 0 "OK verify-roundtrip" "${IVASM}" verify-roundtrip "${OG2_VBIN}" --format vbin
+else
+  echo "  SKIP real OpenGenera mailboxes.vbin.~3~ (absent)"
+fi
+
+if [[ -f "${OG2_VLOD}" ]]; then
+  expect_exit "cli-real-og2-vlod-inspect" 0 "OpenGenera VLM World v2" "${IVASM}" inspect "${OG2_VLOD}"
+  expect_exit "cli-real-og2-vlod-disasm-slice" 0 "dtp :nil" "${IVASM}" disasm "${OG2_VLOD}" --vma 0x08070000 --count 4
+else
+  echo "  SKIP real OpenGenera Genera-8-5.vlod (absent)"
+fi
+
+if [[ -f "${OG2_INC_VLOD}" ]]; then
+  expect_exit "cli-real-og2-inc-vlod-inspect" 0 "incremental world / IDS" "${IVASM}" inspect "${OG2_INC_VLOD}"
+else
+  echo "  SKIP real OpenGenera inc-clim-from-Genera-8-5.vlod (absent)"
+fi
+
 echo "=== [CLI] ${PASS} passed, ${FAIL} failed ==="
 [[ "${FAIL}" -eq 0 ]]

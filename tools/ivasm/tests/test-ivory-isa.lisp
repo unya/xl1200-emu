@@ -331,3 +331,54 @@
       (assert-equal exp hw (format nil "~A (imm -1) encoding" sym))
       (assert-equal (format nil "(~(~A~) (imm -1))" sym) txt
                     (format nil "~A (imm -1) format" sym)))))
+
+(deftest test-ivory-vlm-isa-and-alpha-axp
+  ;; 1. Architecture registration & aliases
+  (let ((vlm (find-architecture :ivory-vlm)))
+    (assert-equal :ivory-vlm (arch-name vlm) ":ivory-vlm arch-name")
+    (assert-true (eq vlm (find-architecture :ivory-rev5)) ":ivory-rev5 alias")
+    (assert-true (eq vlm (find-architecture :opengenera)) ":opengenera alias"))
+  ;; 2. double-float-op (#o016), VLM coprocessor registers, and DTP #o41 :native-instruction
+  (let ((src "(module :arch :ivory-vlm :format :raw-words
+                (section :vma #x08001000 :name :code
+                  (double-float-op (imm 0))
+                  (coprocessor-write :wait-for-event)
+                  (coprocessor-read :calendar-clock)
+                  (no-op)
+                  (word :cdr :jump :dtp :native-instruction :data #xA4290008)))"))
+    (multiple-value-bind (mod octets) (assemble-string src)
+      (let* ((words (ir-section-words (first (ir-module-sections mod))))
+             (w0 (aref words 0))
+             (w1 (aref words 1))
+             (w2 (aref words 2)))
+        (assert-equal 15 (length octets) "3 words = 15 bytes")
+        ;; w0: even = double-float-op (imm 0), odd = coprocessor-write #x289
+        (assert-equal (logior (ash #o016 10) #x300) (ivory-word-even-hw w0) "double-float-op encoding")
+        (assert-equal (logior (ash #o157 10) #x289) (ivory-word-odd-hw w0) "coprocessor-write :wait-for-event")
+        ;; w1: even = coprocessor-read #x283
+        (assert-equal (logior (ash #o156 10) #x283) (ivory-word-even-hw w1) "coprocessor-read :calendar-clock")
+        ;; w2: DTP #o41 :native-instruction (Alpha AXP ldq r1, 8(r9))
+        (assert-equal #o41 (ivory-word-dtp w2) "DTP-NATIVE-INSTRUCTION = #o41")
+        (assert-equal #xA4290008 (ivory-word-data w2) "Alpha AXP ldq payload")
+        ;; Disassembly under :ivory-vlm emits double-float-op, :native-instruction, and annotations
+        (let ((dis (disassemble-to-string mod :annotate t)))
+          (assert-true (search "(double-float-op (imm 0))" dis) "VLM disasm emits double-float-op")
+          (assert-true (search "dfop=ADD" dis) "VLM disasm annotates dfop=ADD")
+          (assert-true (search "coproc=WAIT-FOR-EVENT" dis) "VLM disasm annotates WAIT-FOR-EVENT")
+          (assert-true (search "coproc=CALENDAR-CLOCK" dis) "VLM disasm annotates CALENDAR-CLOCK")
+          (assert-true (search ":dtp :native-instruction" dis) "VLM disasm uses :native-instruction")
+          (assert-true (search "AXP: ldq r1, 8(r9)" dis) "VLM disasm decodes Alpha AXP ldq")
+          ;; Round-trip reassembly of VLM disassembly
+          (multiple-value-bind (mod2 octets2) (assemble-string dis)
+            (declare (ignore mod2))
+            (assert-true (octets-equal-p octets octets2) "VLM round-trip 0-diff")))
+        ;; Under :ivory-rev4, #o016 stays spare-op-0o016 and #o41 stays :spare-immediate-1
+        (let ((rev4-line (format-word-canonical #x08001000 w0))
+              (rev4-dtp  (format-word-canonical #x08001002 w2)))
+          (assert-true (search "spare-op-0o016" rev4-line) "Rev 4 keeps #o016 as spare-op-0o016")
+          (assert-true (search ":dtp :spare-immediate-1" rev4-dtp) "Rev 4 keeps #o41 as :spare-immediate-1")))))
+  ;; 3. Direct Alpha AXP instruction decoder spot-checks
+  (assert-equal "nop" (decode-alpha-axp-instruction #x47FF041F) "AXP nop")
+  (assert-equal "lda sp, -16(sp)" (decode-alpha-axp-instruction #x23DEFFF0) "AXP lda sp,-16(sp)")
+  (assert-equal "addq r1, r2, r3" (decode-alpha-axp-instruction #x40220403) "AXP addq")
+  (assert-equal "ret zero, (ra), #x1" (decode-alpha-axp-instruction #x6BFA8001) "AXP ret"))

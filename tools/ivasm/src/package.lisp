@@ -123,12 +123,17 @@
            #:opcode-entry-format
            #:lookup-internal-reg
            #:internal-reg-name
+           #:lookup-coprocessor-reg
+           #:coprocessor-reg-name
+           #:*ivory-vlm-mode*
+           #:decode-alpha-axp-instruction
            #:encode-halfword
            #:decode-halfword-to-form
            #:format-halfword-canonical
            #:format-word-canonical
            #:encode-fullword
            #:ivory-rev4-architecture
+           #:ivory-vlm-architecture
            #:register-ivory-macro
            #:memory-cycle-name
            #:decode-entry-word
@@ -203,7 +208,16 @@
            #:ibin-fn-match-p
            #:ibin-extract-fn-extra-info
            #:ibin-build-disasm-context
-           #:ibin-format-lisp-form))
+           #:ibin-format-lisp-form
+           #:parse-world-lod
+           #:world-lod-info
+           #:world-lod-info-kind
+           #:world-lod-info-version
+           #:world-lod-info-byte-swapped-p
+           #:world-lod-info-sysout-generation
+           #:world-lod-info-wired-entries
+           #:world-lod-info-unwired-entries
+           #:world-lod-read-range))
 
 (defpackage #:ivasm.cli
   (:use #-genera #:cl #+genera #:future-common-lisp #:ivasm.compat #:ivasm.core #:ivasm.ivory #:ivasm.framethrower #:ivasm.formats)

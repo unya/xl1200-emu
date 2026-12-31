@@ -91,8 +91,11 @@
 
 (defvar *dtp-by-name*
   (let ((ht (make-hash-table :test #'equal)))
-    (dotimes (i 64 ht)
-      (setf (gethash (string-upcase (symbol-name (svref +dtp-keywords+ i))) ht) i))))
+    (dotimes (i 64)
+      (setf (gethash (string-upcase (symbol-name (svref +dtp-keywords+ i))) ht) i))
+    ;; OpenGenera / VLM Rev 5 alias for DTP #o41 (spare-immediate-1)
+    (setf (gethash "NATIVE-INSTRUCTION" ht) #o41)
+    ht))
 
 (defun dtp-keyword (dtp)
   (svref +dtp-keywords+ (logand dtp #x3F)))
@@ -280,3 +283,54 @@
   (let ((c (logand cycle #xF)))
     (when (< c (length +memory-cycle-names+))
       (svref +memory-cycle-names+ c))))
+
+;;; OpenGenera / VLM (Ivory Rev 5) Coprocessor Registers (#x202..#x28F)
+(define-constant +vlm-coprocessor-regs+
+  '((#x202 . :microsecond-clock)
+    (#x208 . :host-interrupt)
+    (#x240 . :vm-register-command)
+    (#x241 . :vm-register-address)
+    (#x242 . :vm-register-extent)
+    (#x243 . :vm-register-attributes)
+    (#x244 . :vm-register-destination)
+    (#x245 . :vm-register-data)
+    (#x246 . :vm-register-mask-low)
+    (#x247 . :vm-register-mask-high)
+    (#x248 . :vm-register-command-block)
+    (#x280 . :stack-switch)
+    (#x281 . :flush-stack-cache)
+    (#x282 . :flush-id-caches)
+    (#x283 . :calendar-clock)
+    (#x284 . :flush-caches-for-vma)
+    (#x285 . :flip-to-stack)
+    (#x286 . :unwind-stack-for-restart-or-apply)
+    (#x287 . :save-world)
+    (#x288 . :console-input-available-p)
+    (#x289 . :wait-for-event)
+    (#x28A . :flush-hidden-array-registers)
+    (#x28B . :console-io)
+    (#x28C . :attach-disk-channel)
+    (#x28D . :grow-disk-partition)
+    (#x28E . :detach-disk-channel)
+    (#x28F . :unix-crypt)))
+
+(defvar *coprocessor-reg-by-name*
+  (let ((ht (make-hash-table :test #'equal)))
+    (dolist (pair +vlm-coprocessor-regs+ ht)
+      (setf (gethash (string-upcase (symbol-name (cdr pair))) ht) (car pair)))))
+
+(defvar *coprocessor-reg-by-num*
+  (let ((ht (make-hash-table :test #'eql)))
+    (dolist (pair +vlm-coprocessor-regs+ ht)
+      (setf (gethash (car pair) ht) (cdr pair)))))
+
+(defun lookup-coprocessor-reg (designator)
+  (cond
+    ((integerp designator) designator)
+    ((symbolp designator)
+     (or (gethash (string-upcase (symbol-name designator)) *coprocessor-reg-by-name*)
+         (error "Unknown VLM coprocessor register: ~S" designator)))
+    (t (error "Invalid coprocessor register designator: ~S" designator))))
+
+(defun coprocessor-reg-name (num)
+  (gethash (logand num #x3FF) *coprocessor-reg-by-num*))

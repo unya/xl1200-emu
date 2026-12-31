@@ -68,6 +68,7 @@
 (define-constant +bin-op-package+                            #xF037) ; #o67
 (define-constant +bin-op-table-store-initializer+            #xF038) ; #o70
 (define-constant +bin-op-initialize-list+                    #xF039) ; #o71
+(define-constant +bin-op-native-instruction+                 #xF03A) ; #o72 (OpenGenera VLM)
 
 (define-constant +ibin-format-version+ 5)
 
@@ -310,6 +311,9 @@
            (:complex (format nil "#C(~A ~A)"
                              (ibin-format-sem-val (second val) (1+ depth))
                              (ibin-format-sem-val (third val) (1+ depth))))
+           (:native-insn
+            (let ((u (logand (second val) #xFFFFFFFF)))
+              (format nil "#<NATIVE-INSN #x~8,'0X (~A)>" u (decode-alpha-axp-instruction u))))
            (:embedded-const
             (let ((off (second val))
                   (dtp-idx (third val)))
@@ -998,6 +1002,11 @@ Returns (values wire-ast semantic-value)."
                 (multiple-value-bind (elem-asts sem-list) (ibin-r-read-new-list r dotify-p lv)
                   (values (list* :init-list-long da la elem-asts) sem-list))))))
 
+         ;; #o72 BIN-OP-NATIVE-INSTRUCTION (OpenGenera VLM: 2 raw u16 LE -> 32-bit Alpha AXP insn, no table entry)
+         (#o72
+          (let ((u32 (ibin-r-u32-le r)))
+            (values (list :native-insn u32) (list :native-insn u32))))
+
          (otherwise
           (error "Unknown extended BIN-OP #xF~3,'0X (#o~O) at byte ~D"
                  lo lo (- (ibin-stream-reader-pos r) 2)))))
@@ -1325,6 +1334,11 @@ Returns (values wire-ast semantic-value)."
          (push-u16-le +bin-op-32-bit-fixnum+ out)
          (push-u16-le (ldb (byte 16 0) u) out)
          (push-u16-le (ldb (byte 16 16) u) out)))
+      (:native-insn
+       (let ((u (logand (first args) #xFFFFFFFF)))
+         (push-u16-le +bin-op-native-instruction+ out)
+         (push-u16-le (ldb (byte 16 0) u) out)
+         (push-u16-le (ldb (byte 16 16) u) out)))
       (:f32
        (let ((u (logand (first args) #xFFFFFFFF)))
          (push-u16-le +bin-op-ieee-single-float+ out)
@@ -1591,6 +1605,11 @@ Returns (values wire-ast semantic-value)."
            (:fix32
             (let ((u (logand (first args) #xFFFFFFFF)))
               (push-u16-le +bin-op-32-bit-fixnum+ out)
+              (push-u16-le (ldb (byte 16 0) u) out)
+              (push-u16-le (ldb (byte 16 16) u) out)))
+           ((:native-insn :native-instruction)
+            (let ((u (logand (first args) #xFFFFFFFF)))
+              (push-u16-le +bin-op-native-instruction+ out)
               (push-u16-le (ldb (byte 16 0) u) out)
               (push-u16-le (ldb (byte 16 16) u) out)))
            (:f32
