@@ -1324,21 +1324,7 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
         }
     }
 
-    (void)ui_cb_reconfigure_net(uctx, NULL, 0U);
-    if (uctx->serial_host) {
-        if (mcfg->serial_a[0] != '\0') {
-            (void)serial_host_configure(uctx->serial_host, 0U, mcfg->serial_a, NULL, 0U);
-        }
-        if (mcfg->serial_b[0] != '\0') {
-            (void)serial_host_configure(uctx->serial_host, 1U, mcfg->serial_b, NULL, 0U);
-        }
-        if (mcfg->serial_console[0] != '\0') {
-            (void)serial_host_configure(uctx->serial_host, XL1200_SERIAL_CH_CONSOLE,
-                                        mcfg->serial_console, NULL, 0U);
-        }
-    }
-
-    /* Enable secondary I/O boards (IO1/IO2) and attach ESDI / IO1 disks */
+    /* Enable secondary I/O boards (IO1/IO2) before net/serial/ESDI wiring */
     {
         uint32_t nb = (mcfg->io_boards >= 1U && mcfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS)
                           ? mcfg->io_boards
@@ -1346,6 +1332,47 @@ static bool ui_cb_cold_boot_from_cfg(void *ctx, bool unpause, char *err_buf, siz
         if (api->merlin_io_enable_slot) {
             (void)api->merlin_io_enable_slot(uctx->board, 1U, nb >= 2U);
             (void)api->merlin_io_enable_slot(uctx->board, 2U, nb >= 3U);
+        }
+        (void)ui_cb_reconfigure_net(uctx, NULL, 0U);
+        if (uctx->serial_host) {
+            if (mcfg->serial_a[0] != '\0') {
+                (void)serial_host_configure(uctx->serial_host, 0U, mcfg->serial_a, NULL, 0U);
+            }
+            if (mcfg->serial_b[0] != '\0') {
+                (void)serial_host_configure(uctx->serial_host, 1U, mcfg->serial_b, NULL, 0U);
+            }
+            if (mcfg->serial_console[0] != '\0') {
+                (void)serial_host_configure(uctx->serial_host, XL1200_SERIAL_CH_CONSOLE,
+                                            mcfg->serial_console, NULL, 0U);
+            }
+            if (nb >= 2U) {
+                if (mcfg->serial_io1_a[0] != '\0') {
+                    (void)serial_host_configure(uctx->serial_host, 3U, mcfg->serial_io1_a, NULL, 0U);
+                }
+                if (mcfg->serial_io1_b[0] != '\0') {
+                    (void)serial_host_configure(uctx->serial_host, 4U, mcfg->serial_io1_b, NULL, 0U);
+                }
+            }
+            if (nb >= 3U) {
+                if (mcfg->serial_io2_a[0] != '\0') {
+                    (void)serial_host_configure(uctx->serial_host, 5U, mcfg->serial_io2_a, NULL, 0U);
+                }
+                if (mcfg->serial_io2_b[0] != '\0') {
+                    (void)serial_host_configure(uctx->serial_host, 6U, mcfg->serial_io2_b, NULL, 0U);
+                }
+            }
+            if (api->merlin_io_set_serial_callbacks) {
+                Xl1200SerialCallbacks scb;
+                Xl1200SerialExtCallbacks ext_cb;
+                serial_host_fill_callbacks(uctx->serial_host, &scb);
+                serial_host_fill_ext_callbacks(uctx->serial_host, &ext_cb);
+                if (nb >= 2U) {
+                    api->merlin_io_set_serial_callbacks(uctx->board, 1U, &scb, &ext_cb);
+                }
+                if (nb >= 3U) {
+                    api->merlin_io_set_serial_callbacks(uctx->board, 2U, &scb, &ext_cb);
+                }
+            }
         }
         if (api->merlin_esdi_detach_disk) {
             for (uint8_t did = 1U; did <= (uint8_t)EMU_MACHINE_MAX_ESDI; did++) {
@@ -2318,6 +2345,46 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     }
+    if (mcfg.io_boards >= 2U) {
+        if (mcfg.serial_io1_a[0] != '\0') {
+            char serr[256] = {0};
+            if (!serial_host_configure(&serial_host, 3U, mcfg.serial_io1_a, serr, sizeof(serr))) {
+                fprintf(stderr, "error: failed to configure IO1 serial Ch.A '%s': %s\n",
+                        mcfg.serial_io1_a, serr[0] != '\0' ? serr : "unknown error");
+                exit_code = 1;
+                goto cleanup;
+            }
+        }
+        if (mcfg.serial_io1_b[0] != '\0') {
+            char serr[256] = {0};
+            if (!serial_host_configure(&serial_host, 4U, mcfg.serial_io1_b, serr, sizeof(serr))) {
+                fprintf(stderr, "error: failed to configure IO1 serial Ch.B '%s': %s\n",
+                        mcfg.serial_io1_b, serr[0] != '\0' ? serr : "unknown error");
+                exit_code = 1;
+                goto cleanup;
+            }
+        }
+    }
+    if (mcfg.io_boards >= 3U) {
+        if (mcfg.serial_io2_a[0] != '\0') {
+            char serr[256] = {0};
+            if (!serial_host_configure(&serial_host, 5U, mcfg.serial_io2_a, serr, sizeof(serr))) {
+                fprintf(stderr, "error: failed to configure IO2 serial Ch.A '%s': %s\n",
+                        mcfg.serial_io2_a, serr[0] != '\0' ? serr : "unknown error");
+                exit_code = 1;
+                goto cleanup;
+            }
+        }
+        if (mcfg.serial_io2_b[0] != '\0') {
+            char serr[256] = {0};
+            if (!serial_host_configure(&serial_host, 6U, mcfg.serial_io2_b, serr, sizeof(serr))) {
+                fprintf(stderr, "error: failed to configure IO2 serial Ch.B '%s': %s\n",
+                        mcfg.serial_io2_b, serr[0] != '\0' ? serr : "unknown error");
+                exit_code = 1;
+                goto cleanup;
+            }
+        }
+    }
     if (api->console_hw_set_serial_callbacks) {
         Xl1200SerialCallbacks scb;
         serial_host_fill_callbacks(&serial_host, &scb);
@@ -2338,7 +2405,9 @@ int main(int argc, char **argv) {
         board->console.status_bar_enabled = false;
     }
 
-    if (mcfg.net_mode != ETH_BACKEND_NONE) {
+    if (mcfg.net_mode != ETH_BACKEND_NONE ||
+        (mcfg.io_boards >= 2U && (mcfg.extra_net[0].net_mode != ETH_BACKEND_NONE || mcfg.extra_net[0].has_custom_mac)) ||
+        (mcfg.io_boards >= 3U && (mcfg.extra_net[1].net_mode != ETH_BACKEND_NONE || mcfg.extra_net[1].has_custom_mac))) {
         char net_err[256];
         memset(net_err, 0, sizeof(net_err));
         if (!main_eth_open_from_cfg(api, board, &mcfg,
@@ -2409,6 +2478,18 @@ int main(int argc, char **argv) {
                             (int)ist);
                     exit_code = 1;
                     goto cleanup;
+                }
+            }
+            if (api->merlin_io_set_serial_callbacks) {
+                Xl1200SerialCallbacks scb;
+                Xl1200SerialExtCallbacks ext_cb;
+                serial_host_fill_callbacks(&serial_host, &scb);
+                serial_host_fill_ext_callbacks(&serial_host, &ext_cb);
+                if (nb >= 2U) {
+                    api->merlin_io_set_serial_callbacks(board, 1U, &scb, &ext_cb);
+                }
+                if (nb >= 3U) {
+                    api->merlin_io_set_serial_callbacks(board, 2U, &scb, &ext_cb);
                 }
             }
         }

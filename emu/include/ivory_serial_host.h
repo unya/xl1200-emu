@@ -36,8 +36,12 @@
 extern "C" {
 #endif
 
-#define XL1200_SERIAL_NUM_CHANNELS   3U
+#define XL1200_SERIAL_NUM_CHANNELS   7U
 #define XL1200_SERIAL_CH_CONSOLE     2U
+#define XL1200_SERIAL_CH_IO1_A       3U
+#define XL1200_SERIAL_CH_IO1_B       4U
+#define XL1200_SERIAL_CH_IO2_A       5U
+#define XL1200_SERIAL_CH_IO2_B       6U
 #define XL1200_SERIAL_RING_SIZE      16384U
 #define XL1200_SERIAL_RING_MASK      (XL1200_SERIAL_RING_SIZE - 1U)
 #define XL1200_SERIAL_HDLC_MAX_FRAME 4096U
@@ -60,7 +64,9 @@ typedef enum Xl1200SerialMode {
     SERIAL_MODE_TERMINAL         = 6,
     SERIAL_MODE_HDLC_TCP_LISTEN  = 7,
     SERIAL_MODE_HDLC_TCP_CONNECT = 8,
-    SERIAL_MODE_HDLC_UDP         = 9
+    SERIAL_MODE_HDLC_UDP         = 9,
+    SERIAL_MODE_DEVICE           = 10, /* Physical host serial port (termios / Win32 COM) */
+    SERIAL_MODE_PTY              = 11  /* POSIX pseudo-terminal (/dev/pts/N) */
 } Xl1200SerialMode;
 
 /* Passive Main-Thread TX/RX monitor tap callback (invoked for ALL modes,
@@ -80,6 +86,9 @@ typedef struct Xl1200SerialChannelStatus {
     uint64_t         rx_bytes;
     uint64_t         tx_frames;
     uint64_t         rx_frames;
+    Xl1200SerialLineParams line_params;
+    bool             has_line_params;
+    char             pty_path[128];
     char             last_error[128];
 } Xl1200SerialChannelStatus;
 
@@ -109,7 +118,17 @@ typedef struct Xl1200SerialChannel {
     uint64_t                last_reconnect_ns;
     atomic_uint_fast8_t     modem_bits;
     atomic_uint_fast8_t     dtr_rts; /* bit 0 = DTR, bit 1 = RTS */
+    atomic_uint_fast32_t    pending_baud;
+    atomic_uint_fast32_t    pending_line_cfg;
+    atomic_bool             line_params_dirty;
+    atomic_bool             break_pending;
     atomic_bool             active;
+    Xl1200SerialLineParams  line_params;
+    bool                    has_line_params;
+    uint8_t                 applied_dtr_rts;
+    intptr_t                dev_handle;       /* POSIX fd or Win32 HANDLE for dev:/pty: */
+    char                    pty_slave_path[128];
+    char                    pty_link_path[256];
     Xl1200SerialRing        tx_ring; /* producer: emu_thread; consumer: Main Thread */
     Xl1200SerialRing        rx_ring; /* producer: Main Thread; consumer: emu_thread */
     Xl1200SerialHdlcState  *hdlc;    /* Heap-allocated HDLC frame rings & UDP/reassembly state */

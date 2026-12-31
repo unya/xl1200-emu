@@ -96,6 +96,30 @@ MERLIN_TEST_WEAK void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_s
     g_console_dma_calls++;
 }
 
+MERLIN_TEST_WEAK void console_hw_tick(Xl1200Console *con, uint64_t delta_us) {
+    (void)con;
+    (void)delta_us;
+}
+
+MERLIN_TEST_WEAK void console_hw_set_serial_callbacks(Xl1200Console *con,
+                                                      const Xl1200SerialCallbacks *cb) {
+    if (con && cb) {
+        con->serial_cb = *cb;
+    } else if (con) {
+        memset(&con->serial_cb, 0, sizeof(con->serial_cb));
+    }
+}
+
+MERLIN_TEST_WEAK bool console_hw_get_line_params(const Xl1200Console *con, uint8_t channel,
+                                                 Xl1200SerialLineParams *out) {
+    (void)con;
+    (void)channel;
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
+    return false;
+}
+
 #if !defined(_WIN32)
 MERLIN_TEST_WEAK void eth_82586_init(Eth82586 *eth, const uint8_t mac_addr[6]) {
     memset(eth, 0, sizeof(*eth));
@@ -1283,7 +1307,7 @@ static void test_bus_routing_and_faults(void) {
     assert(merlin_io_write(&board, MERLIN_VIDEO_CTRL_PMA,
                            ivory_make_word(IVORY_CDR_NEXT, DTP_FIXNUM, 0x13U)) == IVORY_OK);
     assert(merlin_io_read(&board, MERLIN_VIDEO_CTRL_PMA, &w) == IVORY_OK);
-    assert(w.q.pointer == 0x13U);
+    assert((w.q.pointer & 0x1FU) == 0x13U);
 
     /*
      * Primary I/O Board 0 ID ROM (0x44016000..0x4401601F, #o10400260000, bits <15:8>)

@@ -117,7 +117,7 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
         }
 
         /* Tabs */
-        mu_layout_row(ctx, 3, (int[]){ 238, 246, -1 }, rh_btn);
+        mu_layout_row(ctx, 4, (int[]){ 186, 194, 186, -1 }, rh_btn);
         if (mu_button(ctx, wb->setup_tab == 0 ? "[Identity & NVRAM]" : "Identity & NVRAM")) {
             wb->setup_tab = 0;
         }
@@ -126,6 +126,9 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
         }
         if (mu_button(ctx, wb->setup_tab == 2 ? "[Disks & Storage]" : "Disks & Storage")) {
             wb->setup_tab = 2;
+        }
+        if (mu_button(ctx, wb->setup_tab == 3 ? "[Net & Serial]" : "Net & Serial")) {
+            wb->setup_tab = 3;
         }
 
         if (wb->setup_tab == 0) {
@@ -364,13 +367,7 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
                                           : (wb->setup_ft_boards == 4) ? 1 : 0;
                 }
             }
-            mu_layout_row(ctx, 3, (int[]){ 200, 180, -1 }, rh_inp);
-            {
-                const char *ft_mlbl = "FT Mode: LLE";
-                if (mu_button(ctx, ft_mlbl)) {
-                    wb->setup_ft_mode = (int)FT_MODE_AUTO;
-                }
-            }
+            mu_layout_row(ctx, 2, (int[]){ 360, -1 }, rh_inp);
             mu_checkbox(ctx, "FT Strict Hazards", &wb->chk_ft_strict);
             mu_checkbox(ctx, "FT FPU (TMS34082)", &wb->chk_ft_fpu);
             {
@@ -479,7 +476,7 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
                 }
                 mu_pop_id(ctx);
             }
-        } else {
+        } else if (wb->setup_tab == 2) {
             /* Count attached entries per bus for tab badges */
             uint32_t cnt_bus[4] = { 0U, 0U, 0U, 0U };
             for (uint32_t i = 0U; i < EMU_MACHINE_MAX_SCSI; i++) {
@@ -554,19 +551,19 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
             if (wb->setup_disk_bus == 0) {
                 snprintf(bus_hint, sizeof(bus_hint),
                          "IO Board 0 SCSI Targets 0..6 (FEP7..13) | Active I/O Boards: %d%s",
-                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth+Ser)" : "");
             } else if (wb->setup_disk_bus == 1) {
                 snprintf(bus_hint, sizeof(bus_hint),
                          "IO Board 0 DP8466 ESDI Drives 1..7 (FEP0..6) | Active I/O Boards: %d%s",
-                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth+Ser)" : "");
             } else if (wb->setup_disk_bus == 2) {
                 snprintf(bus_hint, sizeof(bus_hint),
                          "IO Board 1 SCSI Targets 0..6 (FEP23..29) | Active I/O Boards: %d%s",
-                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth+Ser)" : "");
             } else {
                 snprintf(bus_hint, sizeof(bus_hint),
                          "IO Board 1 DP8466 ESDI Drives 1..7 (FEP16..22) | Active I/O Boards: %d%s",
-                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth only)" : "");
+                         eff_io_boards, eff_io_boards == 3 ? " (IO2: Eth+Ser)" : "");
             }
             mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
             mu_label(ctx, bus_hint);
@@ -863,6 +860,115 @@ void ui_draw_machine_setup(UiWorkbench *wb) {
                 if (mu_button(ctx, "Create Blank Tape...")) {
                     ui_launch_dialog(wb, DLG_CREATE_TAPE, 5U, true, k_tape_filters, 2);
                 }
+            }
+        } else {
+            /* Tab 3: Net & Serial */
+            static const char *const k_net_modes[6] = {
+                "None", "User NAT (slirp)", "TAP", "Veth / Packet", "PCAP", "Chaos UDP"
+            };
+            int nm = (wb->setup_net_mode >= 0 && wb->setup_net_mode <= 5) ? wb->setup_net_mode : 0;
+            mu_layout_row(ctx, 3, (int[]){ 156, 220, -1 }, rh_btn);
+            mu_label(ctx, "IO0 Ethernet Mode:");
+            char nmlbl[48];
+            snprintf(nmlbl, sizeof(nmlbl), "Mode: %s", k_net_modes[nm]);
+            if (mu_button(ctx, nmlbl)) {
+                wb->setup_net_mode = (nm + 1) % 6;
+            }
+            if (mu_button(ctx, "Apply Net & Serial Now")) {
+                char err[256] = "";
+                wb_stage_setup_to_cfg(wb);
+                bool ok_net = true;
+                if (wb->host.reconfigure_net) {
+                    ok_net = wb->host.reconfigure_net(wb->host.host_ctx, err, sizeof(err));
+                }
+                if (wb->host.serial_host && wb->host.cfg) {
+                    const EmuMachineConfig *c = wb->host.cfg;
+                    (void)serial_host_configure(wb->host.serial_host, 0U, c->serial_a, NULL, 0U);
+                    (void)serial_host_configure(wb->host.serial_host, 1U, c->serial_b, NULL, 0U);
+                    (void)serial_host_configure(wb->host.serial_host, XL1200_SERIAL_CH_CONSOLE,
+                                                c->serial_console, NULL, 0U);
+                    if (c->io_boards >= 2U) {
+                        (void)serial_host_configure(wb->host.serial_host, XL1200_SERIAL_CH_IO1_A,
+                                                    c->serial_io1_a, NULL, 0U);
+                        (void)serial_host_configure(wb->host.serial_host, XL1200_SERIAL_CH_IO1_B,
+                                                    c->serial_io1_b, NULL, 0U);
+                    }
+                    if (c->io_boards >= 3U) {
+                        (void)serial_host_configure(wb->host.serial_host, XL1200_SERIAL_CH_IO2_A,
+                                                    c->serial_io2_a, NULL, 0U);
+                        (void)serial_host_configure(wb->host.serial_host, XL1200_SERIAL_CH_IO2_B,
+                                                    c->serial_io2_b, NULL, 0U);
+                    }
+                }
+                wb_set_status(wb, ok_net ? "Applied Net & Serial configuration"
+                                         : (err[0] ? err : "Network reconfigure failed"));
+            }
+
+            mu_layout_row(ctx, 4, (int[]){ 156, 180, 120, -1 }, rh_inp);
+            mu_label(ctx, "Interface / CIDR:");
+            mu_textbox(ctx, wb->buf_net_ifname, (int)sizeof(wb->buf_net_ifname));
+            mu_label(ctx, "User CIDR:");
+            mu_textbox(ctx, wb->buf_net_cidr, (int)sizeof(wb->buf_net_cidr));
+
+            mu_layout_row(ctx, 2, (int[]){ 156, -1 }, rh_inp);
+            mu_label(ctx, "Chaosnet UDP Peer:");
+            mu_textbox(ctx, wb->buf_net_chaos, (int)sizeof(wb->buf_net_chaos));
+
+            int eff_io = (wb->setup_io_boards >= 1 &&
+                          wb->setup_io_boards <= (int)EMU_MACHINE_MAX_IO_BOARDS)
+                             ? wb->setup_io_boards
+                             : 1;
+            if (eff_io >= 2) {
+                mu_layout_row(ctx, 4, (int[]){ 156, -260, 74, -1 }, rh_inp);
+                mu_label(ctx, "IO1 Ethernet:");
+                mu_textbox(ctx, wb->buf_eth1_spec, (int)sizeof(wb->buf_eth1_spec));
+                mu_label(ctx, "IO1 MAC:");
+                mu_textbox(ctx, wb->buf_eth1_mac, (int)sizeof(wb->buf_eth1_mac));
+            }
+            if (eff_io >= 3) {
+                mu_layout_row(ctx, 4, (int[]){ 156, -260, 74, -1 }, rh_inp);
+                mu_label(ctx, "IO2 Ethernet:");
+                mu_textbox(ctx, wb->buf_eth2_spec, (int)sizeof(wb->buf_eth2_spec));
+                mu_label(ctx, "IO2 MAC:");
+                mu_textbox(ctx, wb->buf_eth2_mac, (int)sizeof(wb->buf_eth2_mac));
+            }
+
+            mu_layout_row(ctx, 1, (int[]){ -1 }, rh_lbl);
+            mu_label(ctx, "Serial Ports (none|terminal|pty:|dev:<path>,9600,8N1|tcp-listen:<p>|hdlc-tcp-listen:<p>|hdlc-udp:<l:r>):");
+
+            static const char *const k_ser_presets[] = {
+                "none", "terminal", "pty:", "tcp-listen:4001",
+                "hdlc-tcp-listen:5501", "dev:/dev/ttyUSB0,9600,8N1"
+            };
+            const size_t n_sp = sizeof(k_ser_presets) / sizeof(k_ser_presets[0]);
+            struct { const char *lbl; char *buf; size_t cap; bool show; } srows[7] = {
+                { "IO0 Ch.A (Diag):",    wb->buf_serial_a,       sizeof(wb->buf_serial_a),       true },
+                { "IO0 Ch.B (RS-232):",  wb->buf_serial_b,       sizeof(wb->buf_serial_b),       true },
+                { "IO0 Console (SLB):",  wb->buf_serial_console, sizeof(wb->buf_serial_console), true },
+                { "IO1 Ch.A:",           wb->buf_serial_io1_a,   sizeof(wb->buf_serial_io1_a),   eff_io >= 2 },
+                { "IO1 Ch.B:",           wb->buf_serial_io1_b,   sizeof(wb->buf_serial_io1_b),   eff_io >= 2 },
+                { "IO2 Ch.A:",           wb->buf_serial_io2_a,   sizeof(wb->buf_serial_io2_a),   eff_io >= 3 },
+                { "IO2 Ch.B:",           wb->buf_serial_io2_b,   sizeof(wb->buf_serial_io2_b),   eff_io >= 3 }
+            };
+            for (size_t si = 0U; si < 7U; si++) {
+                if (!srows[si].show) {
+                    continue;
+                }
+                mu_push_id(ctx, &si, (int)sizeof(si));
+                mu_layout_row(ctx, 3, (int[]){ 156, -94, -1 }, rh_inp);
+                mu_label(ctx, srows[si].lbl);
+                mu_textbox(ctx, srows[si].buf, (int)srows[si].cap);
+                if (mu_button(ctx, "Preset..")) {
+                    size_t next_idx = 0U;
+                    for (size_t pi = 0U; pi < n_sp; pi++) {
+                        if (strcmp(srows[si].buf, k_ser_presets[pi]) == 0) {
+                            next_idx = (pi + 1U) % n_sp;
+                            break;
+                        }
+                    }
+                    snprintf(srows[si].buf, srows[si].cap, "%s", k_ser_presets[next_idx]);
+                }
+                mu_pop_id(ctx);
             }
         }
 

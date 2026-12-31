@@ -897,6 +897,11 @@ void merlin_tick(MerlinBoard *board, IvoryCpu *cpu, uint64_t delta_us) {
         }
     }
 
+    if (delta_us > 0U &&
+        (((board->console.duscc_regs[0x1AU] | board->console.duscc_regs[0x3AU]) & 0x80U) != 0U)) {
+        console_hw_tick(&board->console, delta_us);
+    }
+
     if (board->extra_io[0] != NULL) {
         merlin_io_board_tick(board->extra_io[0], delta_us);
     }

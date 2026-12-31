@@ -10,6 +10,13 @@ void main_eth_close_all(MainEthBackends *eb) {
     if (!eb) {
         return;
     }
+    for (size_t i = 0U; i < 2U; i++) {
+        if (eb->extra[i]) {
+            main_eth_close_all(eb->extra[i]);
+            free(eb->extra[i]);
+            eb->extra[i] = NULL;
+        }
+    }
     if (eb->mux) {
         eth_mux_destroy(eb->mux);
         eb->mux = NULL;
@@ -55,7 +62,219 @@ bool main_eth_has_rx(const MainEthBackends *eb) {
     if (eb->tap_win && eth_tap_win_has_rx(eb->tap_win)) {
         return true;
     }
+    for (size_t i = 0U; i < 2U; i++) {
+        if (eb->extra[i] && main_eth_has_rx(eb->extra[i])) {
+            return true;
+        }
+    }
     return false;
+}
+
+bool main_eth_parse_extra_spec(const char *spec, EmuMachineExtraNetCfg *out) {
+    if (!out) {
+        return false;
+    }
+    uint8_t saved_mac[6];
+    bool saved_has_mac = out->has_custom_mac;
+    memcpy(saved_mac, out->mac, 6U);
+    memset(out, 0, sizeof(*out));
+    memcpy(out->mac, saved_mac, 6U);
+    out->has_custom_mac = saved_has_mac;
+
+    if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0) {
+        out->net_mode = ETH_BACKEND_NONE;
+        return true;
+    }
+    if (strcmp(spec, "user") == 0 || strcmp(spec, "slirp") == 0) {
+        out->net_mode = ETH_BACKEND_USER;
+        return true;
+    }
+    if (strncmp(spec, "user+chaos:", 11) == 0 && spec[11] != '\0') {
+        out->net_mode = ETH_BACKEND_USER;
+        snprintf(out->net_chaos_addr, sizeof(out->net_chaos_addr), "%.127s", spec + 11);
+        return true;
+    }
+    if (strncmp(spec, "tap:", 4) == 0 && spec[4] != '\0') {
+        out->net_mode = ETH_BACKEND_TAP;
+        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", spec + 4);
+        return true;
+    }
+    if ((strncmp(spec, "veth:", 5) == 0 && spec[5] != '\0') ||
+        (strncmp(spec, "packet:", 7) == 0 && spec[7] != '\0')) {
+        const char *ifn = (spec[0] == 'v') ? (spec + 5) : (spec + 7);
+        out->net_mode = ETH_BACKEND_PACKET;
+        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", ifn);
+        return true;
+    }
+    if (strncmp(spec, "pcap:", 5) == 0 && spec[5] != '\0') {
+        out->net_mode = ETH_BACKEND_PCAP;
+        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", spec + 5);
+        return true;
+    }
+    if (strncmp(spec, "chaos:", 6) == 0 && spec[6] != '\0') {
+        out->net_mode = ETH_BACKEND_CHAOS;
+        snprintf(out->net_chaos_addr, sizeof(out->net_chaos_addr), "%.127s", spec + 6);
+        return true;
+    }
+    return false;
+}
+
+void main_eth_format_extra_spec(const EmuMachineExtraNetCfg *cfg, char *out, size_t cap) {
+    if (!out || cap == 0U) {
+        return;
+    }
+    if (!cfg || cfg->net_mode == ETH_BACKEND_NONE) {
+        snprintf(out, cap, "none");
+        return;
+    }
+    switch (cfg->net_mode) {
+    case ETH_BACKEND_USER:
+        if (cfg->net_chaos_addr[0] != '\0') {
+            snprintf(out, cap, "user+chaos:%.127s", cfg->net_chaos_addr);
+        } else {
+            snprintf(out, cap, "user");
+        }
+        break;
+    case ETH_BACKEND_TAP:
+        snprintf(out, cap, "tap:%.63s", cfg->net_ifname);
+        break;
+    case ETH_BACKEND_PACKET:
+        snprintf(out, cap, "veth:%.63s", cfg->net_ifname);
+        break;
+    case ETH_BACKEND_PCAP:
+        snprintf(out, cap, "pcap:%.63s", cfg->net_ifname);
+        break;
+    case ETH_BACKEND_CHAOS:
+        snprintf(out, cap, "chaos:%.127s",
+                 cfg->net_chaos_addr[0] ? cfg->net_chaos_addr : "127.0.0.1:42042");
+        break;
+    default:
+        snprintf(out, cap, "none");
+        break;
+    }
+}
+
+static bool main_eth_chaos_has_rx_cb(void *ctx);
+
+static bool main_eth_open_extra_slot(const IvoryCoreApi *api,
+                                     MerlinBoard *board,
+                                     uint8_t slot,
+                                     const EmuMachineExtraNetCfg *ecfg,
+                                     MainEthBackends **slot_eb_ptr,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    if (!api || !board || !ecfg || !slot_eb_ptr || (slot != 1U && slot != 2U)) {
+        return true;
+    }
+    if (ecfg->has_custom_mac && api->merlin_io_set_mac) {
+        api->merlin_io_set_mac(board, slot, ecfg->mac);
+    }
+    if (ecfg->net_mode == ETH_BACKEND_NONE) {
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, NULL, NULL);
+        }
+        return true;
+    }
+    MainEthBackends *eb = (MainEthBackends *)calloc(1U, sizeof(MainEthBackends));
+    if (!eb) {
+        if (err_buf && err_cap > 0U) {
+            snprintf(err_buf, err_cap, "OOM allocating IO%u Ethernet backend", (unsigned)slot);
+        }
+        return false;
+    }
+    *slot_eb_ptr = eb;
+
+    const uint8_t *guest_mac = ecfg->has_custom_mac ? ecfg->mac : NULL;
+    if (ecfg->net_mode == ETH_BACKEND_TAP && ecfg->net_ifname[0] != '\0') {
+#ifdef _WIN32
+        EthTapWin *tw = eth_tap_win_open(ecfg->net_ifname, err_buf, err_cap);
+        if (!tw) return false;
+        eb->tap_win = tw;
+        EthHostCallbacks cb;
+        eth_tap_win_callbacks(tw, &cb);
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, &cb, eth_tap_win_summary(tw));
+        }
+#else
+        EthTapBackend *tap = eth_tap_linux_open_tap(ecfg->net_ifname, err_buf, err_cap);
+        if (!tap) return false;
+        eb->tap = tap;
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(tap, &cb);
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, &cb, eth_tap_linux_summary(tap));
+        }
+#endif
+    } else if (ecfg->net_mode == ETH_BACKEND_PACKET && ecfg->net_ifname[0] != '\0') {
+        EthTapBackend *tap = eth_tap_linux_open_packet(ecfg->net_ifname, err_buf, err_cap);
+        if (!tap) return false;
+        eb->tap = tap;
+        EthHostCallbacks cb;
+        eth_tap_linux_fill_callbacks(tap, &cb);
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, &cb, eth_tap_linux_summary(tap));
+        }
+    } else if (ecfg->net_mode == ETH_BACKEND_PCAP && ecfg->net_ifname[0] != '\0') {
+        EthPcap *pc = eth_pcap_open(ecfg->net_ifname, guest_mac, err_buf, err_cap);
+        if (!pc) return false;
+        eb->pcap = pc;
+        EthHostCallbacks cb;
+        eth_pcap_callbacks(pc, &cb);
+        char label[64];
+        snprintf(label, sizeof(label), "pcap:%.54s", ecfg->net_ifname);
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, &cb, label);
+        }
+    } else if (ecfg->net_mode == ETH_BACKEND_CHAOS) {
+        const char *addr = (ecfg->net_chaos_addr[0] != '\0') ? ecfg->net_chaos_addr : "127.0.0.1:42042";
+        EthChaosUdp *ch = eth_chaos_udp_open(addr, guest_mac, err_buf, err_cap);
+        if (!ch) return false;
+        eb->chaos = ch;
+        EthHostCallbacks cb;
+        eth_chaos_udp_callbacks(ch, &cb);
+        char label[64];
+        snprintf(label, sizeof(label), "chaos:%.54s", addr);
+        if (api->merlin_io_set_eth_callbacks) {
+            api->merlin_io_set_eth_callbacks(board, slot, &cb, label);
+        }
+    } else if (ecfg->net_mode == ETH_BACKEND_USER) {
+        EthSlirpConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.net_cidr = (ecfg->net_cidr[0] != '\0') ? ecfg->net_cidr : NULL;
+        EthSlirpBackend *sl = eth_slirp_create(&scfg, err_buf, err_cap);
+        if (!sl) return false;
+        eb->slirp = sl;
+        if (ecfg->net_chaos_addr[0] != '\0') {
+            EthChaosUdp *ch = eth_chaos_udp_open(ecfg->net_chaos_addr, guest_mac, err_buf, err_cap);
+            if (!ch) return false;
+            eb->chaos = ch;
+            EthHostCallbacks slirp_cb, chaos_cb;
+            eth_slirp_fill_callbacks(sl, &slirp_cb);
+            eth_chaos_udp_callbacks(ch, &chaos_cb);
+            EthMux *mux = eth_mux_create(&slirp_cb, NULL, &chaos_cb, main_eth_chaos_has_rx_cb);
+            if (!mux) {
+                if (err_buf && err_cap > 0U) {
+                    snprintf(err_buf, err_cap, "failed to allocate IO%u Ethernet mux", (unsigned)slot);
+                }
+                return false;
+            }
+            eb->mux = mux;
+            EthHostCallbacks mux_cb;
+            eth_mux_callbacks(mux, &mux_cb);
+            char label[64];
+            snprintf(label, sizeof(label), "user+chaos:%.48s", ecfg->net_chaos_addr);
+            if (api->merlin_io_set_eth_callbacks) {
+                api->merlin_io_set_eth_callbacks(board, slot, &mux_cb, label);
+            }
+        } else {
+            EthHostCallbacks cb;
+            eth_slirp_fill_callbacks(sl, &cb);
+            if (api->merlin_io_set_eth_callbacks) {
+                api->merlin_io_set_eth_callbacks(board, slot, &cb, eth_slirp_summary(sl));
+            }
+        }
+    }
+    return true;
 }
 
 static bool main_eth_chaos_has_rx_cb(void *ctx) {
@@ -210,6 +429,22 @@ bool main_eth_open_from_cfg(const IvoryCoreApi *api,
             EthHostCallbacks cb;
             eth_slirp_fill_callbacks(sl, &cb);
             api->eth_82586_set_callbacks(&board->eth, &cb, eth_slirp_summary(sl));
+        }
+    }
+
+    /* Wire secondary I/O Board Ethernet NICs (IO1 = slot 1, IO2 = slot 2) */
+    if (mcfg->io_boards >= 2U) {
+        if (!main_eth_open_extra_slot(api, board, 1U, &mcfg->extra_net[0],
+                                      &eb->extra[0], err_buf, err_cap)) {
+            main_eth_close_all(eb);
+            return false;
+        }
+    }
+    if (mcfg->io_boards >= 3U) {
+        if (!main_eth_open_extra_slot(api, board, 2U, &mcfg->extra_net[1],
+                                      &eb->extra[1], err_buf, err_cap)) {
+            main_eth_close_all(eb);
+            return false;
         }
     }
 

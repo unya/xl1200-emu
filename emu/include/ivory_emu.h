@@ -330,8 +330,33 @@ void        scsi_wd33c93_service_dma(Wd33c93Scsi *scsi, IvoryWord *io_sram, uint
 #define XL1200_SLB_SWITCHPACK_BW           0x06U /* 80 MHz B&W monitor attached (<0>=0) */
 #define XL1200_SLB_SWITCHPACK_CCU_SONY     0x17U /* CCU attached (<0>=1) + Sony FrameThrower (<4>=1) */
 #define XL1200_CONSOLE_AUDIO_FLAG_FREQ_HI  0x01U /* VIDEO_CTRL<4> high pitch (1320 Hz) */
+#define XL1200_CONSOLE_FLAG_IO_BOARD_EXT   0x20U /* Secondary I/O board serial (sdl_handle -> ConsoleExtHost) */
 #define XL1200_CONSOLE_FLAG_SERIAL_EXT_CB  0x40U /* MerlinBoard.serial_ext_cb is bound */
 #define XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB 0x80U /* MerlinBoard.audio_cb is bound      */
+
+typedef enum Xl1200SerialParity {
+    XL1200_SERIAL_PARITY_NONE  = 0,
+    XL1200_SERIAL_PARITY_EVEN  = 1,
+    XL1200_SERIAL_PARITY_ODD   = 2,
+    XL1200_SERIAL_PARITY_SPACE = 3,
+    XL1200_SERIAL_PARITY_MARK  = 4
+} Xl1200SerialParity;
+
+typedef enum Xl1200SerialProto {
+    XL1200_SERIAL_PROTO_ASYNC = 0,
+    XL1200_SERIAL_PROTO_BOP   = 1, /* HDLC / SDLC / BOP primary or secondary */
+    XL1200_SERIAL_PROTO_LOOP  = 2, /* BOP Loop mode                          */
+    XL1200_SERIAL_PROTO_COP   = 3  /* Monosync / Dual-sync / Bisync          */
+} Xl1200SerialProto;
+
+typedef struct Xl1200SerialLineParams {
+    uint32_t baud;         /* 50..38400 (0 = external/unspecified) */
+    uint8_t  data_bits;    /* 5, 6, 7, or 8                        */
+    uint8_t  parity;       /* Xl1200SerialParity                   */
+    uint8_t  stop_bits_x2; /* 2 = 1 stop, 3 = 1.5 stop, 4 = 2 stop */
+    uint8_t  proto;        /* Xl1200SerialProto                    */
+    bool     rts_cts;      /* Hardware CTS/RTS flow control        */
+} Xl1200SerialLineParams;
 
 typedef struct Xl1200SerialCallbacks {
     void *ctx;
@@ -345,11 +370,21 @@ typedef struct Xl1200SerialExtCallbacks {
     void    (*set_modem_ctrl)(void *ctx, uint8_t channel, bool dtr, bool rts);
     void    (*tx_frame)(void *ctx, uint8_t channel, const uint8_t *frame, size_t len);
     bool    (*rx_frame)(void *ctx, uint8_t channel, uint8_t *dst, size_t cap, size_t *out_len);
+    void    (*on_line_params)(void *ctx, uint8_t channel, const Xl1200SerialLineParams *params);
+    void    (*send_break)(void *ctx, uint8_t channel);
+    void    (*tx_abort)(void *ctx, uint8_t channel);
     uintptr_t board_cookie; /* Internal: guards against stale snapshot pointers */
 } Xl1200SerialExtCallbacks;
 
-_Static_assert(sizeof(Xl1200SerialExtCallbacks) == 40U,
-               "Xl1200SerialExtCallbacks must be exactly 40 bytes (5 uint64_t slots)");
+_Static_assert(sizeof(Xl1200SerialExtCallbacks) == 64U,
+               "Xl1200SerialExtCallbacks must be exactly 64 bytes (8 uint64_t slots)");
+
+/* Used internally by MerlinIoBoard (IO1/IO2) when XL1200_CONSOLE_FLAG_IO_BOARD_EXT is set. */
+typedef struct Xl1200ConsoleExtHost {
+    Xl1200SerialExtCallbacks *ext_cb;
+    void                    **ext_state_ptr;
+    uint8_t                   channel_base; /* 3 for IO1 (Ch.A=3, Ch.B=4), 5 for IO2 (Ch.A=5, Ch.B=6) */
+} Xl1200ConsoleExtHost;
 
 typedef struct Xl1200InputSink {
     void *ctx;
@@ -469,6 +504,11 @@ void        console_hw_push_mouse(Xl1200Console *con, int32_t dx, int32_t dy, ui
 bool        console_hw_push_ascii(Xl1200Console *con, int ch);
 bool        console_hw_push_named_key(Xl1200Console *con, const char *name, bool down, bool up);
 void        console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_sram_words);
+void        console_hw_tick(Xl1200Console *con, uint64_t delta_us);
+bool        console_hw_get_line_params(const Xl1200Console *con, uint8_t channel,
+                                       Xl1200SerialLineParams *out);
+size_t      console_hw_save_ext_state(const MerlinBoard *board, uint8_t *buf, size_t cap);
+IvoryStatus console_hw_load_ext_state(MerlinBoard *board, const uint8_t *buf, size_t len);
 void        console_hw_set_serial_callbacks(Xl1200Console *con, const Xl1200SerialCallbacks *cb);
 bool        console_hw_push_serial_rx(Xl1200Console *con, uint8_t channel, uint8_t byte_val);
 bool        console_hw_pop_serial_tx(Xl1200Console *con, uint8_t channel, uint8_t *out_byte);
@@ -733,9 +773,9 @@ struct MerlinBoard {
     Xl1200AudioCallback       audio_cb;         /* Host console audio transition hook (4 slots) */
     MerlinEsdi               *esdi;             /* Heap-allocated IO0 DP8466 ESDI ctrl (1 slot) */
     MerlinIoBoard            *extra_io[2];      /* Heap-allocated IO1 & IO2 boards (2 slots) */
-    Xl1200SerialExtCallbacks  serial_ext_cb;    /* Optional modem/HDLC serial hooks (5 slots) */
+    Xl1200SerialExtCallbacks  serial_ext_cb;    /* Optional modem/HDLC/line serial hooks (8 slots) */
     void                     *serial_ext;       /* Optional heap-allocated HDLC/SLB ext state (1 slot) */
-    uint64_t                  _reserved[1038];
+    uint64_t                  _reserved[1035];
 };
 
 _Static_assert(sizeof(MerlinBoard) == 278528U && (sizeof(MerlinBoard) % 4096U) == 0U,
@@ -766,11 +806,15 @@ static inline void merlin_set_serial_ext_callbacks(MerlinBoard *board,
         return;
     }
     if (cb != NULL &&
-        (cb->set_modem_ctrl != NULL || cb->tx_frame != NULL || cb->rx_frame != NULL)) {
+        (cb->set_modem_ctrl != NULL || cb->tx_frame != NULL || cb->rx_frame != NULL ||
+         cb->on_line_params != NULL || cb->send_break != NULL || cb->tx_abort != NULL)) {
         board->serial_ext_cb = *cb;
         uintptr_t fn_bits = (uintptr_t)cb->set_modem_ctrl ^
                             (uintptr_t)cb->tx_frame ^
-                            (uintptr_t)cb->rx_frame;
+                            (uintptr_t)cb->rx_frame ^
+                            (uintptr_t)cb->on_line_params ^
+                            (uintptr_t)cb->send_break ^
+                            (uintptr_t)cb->tx_abort;
         board->serial_ext_cb.board_cookie = (uintptr_t)board ^ fn_bits;
         board->console.audio_flags |= XL1200_CONSOLE_FLAG_SERIAL_EXT_CB;
     } else {
@@ -778,6 +822,9 @@ static inline void merlin_set_serial_ext_callbacks(MerlinBoard *board,
         board->serial_ext_cb.set_modem_ctrl = NULL;
         board->serial_ext_cb.tx_frame = NULL;
         board->serial_ext_cb.rx_frame = NULL;
+        board->serial_ext_cb.on_line_params = NULL;
+        board->serial_ext_cb.send_break = NULL;
+        board->serial_ext_cb.tx_abort = NULL;
         board->serial_ext_cb.board_cookie = 0U;
         board->console.audio_flags &= (uint8_t)~XL1200_CONSOLE_FLAG_SERIAL_EXT_CB;
     }
@@ -841,6 +888,11 @@ bool        merlin_io_slot_enabled(const MerlinBoard *board, uint8_t slot);
 void        merlin_io_set_mac(MerlinBoard *board, uint8_t slot, const uint8_t mac[6]);
 void        merlin_io_set_eth_callbacks(MerlinBoard *board, uint8_t slot,
                                         const EthHostCallbacks *cb, const char *label);
+void        merlin_io_set_serial_callbacks(MerlinBoard *board, uint8_t slot,
+                                           const Xl1200SerialCallbacks *cb,
+                                           const Xl1200SerialExtCallbacks *ext_cb);
+bool        merlin_io_get_serial_line_params(const MerlinBoard *board, uint8_t slot,
+                                             uint8_t local_ch, Xl1200SerialLineParams *out);
 IvoryStatus merlin_io_attach_scsi_disk(MerlinBoard *board, uint8_t slot, uint8_t target_id,
                                        const char *image_path, bool read_only);
 IvoryStatus merlin_io_attach_scsi_disk_overlay(MerlinBoard *board, uint8_t slot,
@@ -858,7 +910,13 @@ IvoryStatus merlin_esdi_attach_disk_overlay(MerlinBoard *board, uint8_t io_slot,
                                             uint8_t port, uint8_t drive_id,
                                             const char *base_path, const char *overlay_path);
 void        merlin_esdi_detach_disk(MerlinBoard *board, uint8_t io_slot, uint8_t drive_id);
+size_t      merlin_esdi_save_state(const MerlinBoard *board, uint8_t *buf, size_t cap);
+IvoryStatus merlin_esdi_load_state(MerlinBoard *board, const uint8_t *buf, size_t len);
+size_t      merlin_extra_io_save_state(const MerlinBoard *board, uint8_t *buf, size_t cap);
+IvoryStatus merlin_extra_io_load_state(MerlinBoard *board, const uint8_t *buf, size_t len);
 
+size_t      esdi_dp8466_save_state(const MerlinEsdi *esdi, uint8_t *buf, size_t cap);
+IvoryStatus esdi_dp8466_load_state(MerlinEsdi *esdi, const uint8_t *buf, size_t len);
 void        merlin_io_board_destroy(MerlinIoBoard *io);
 void        merlin_io_board_reset(MerlinIoBoard *io);
 void        merlin_io_board_tick(MerlinIoBoard *io, uint64_t delta_us);

@@ -91,6 +91,16 @@ typedef struct EmuCliConfig {
     const char      *serial_a;
     const char      *serial_b;
     const char      *serial_console;
+    const char      *serial_io1_a;
+    const char      *serial_io1_b;
+    const char      *serial_io2_a;
+    const char      *serial_io2_b;
+    const char      *eth1_spec;
+    const char      *eth2_spec;
+    bool             has_eth1_mac;
+    uint8_t          eth1_mac[6];
+    bool             has_eth2_mac;
+    uint8_t          eth2_mac[6];
     bool             has_io_boards;
     uint32_t         io_boards;
     bool             eth_user;
@@ -218,12 +228,13 @@ typedef struct HostInputEvent {
 } HostInputEvent;
 
 typedef struct MainEthBackends {
-    EthSlirpBackend *slirp;
-    EthTapBackend   *tap;
-    EthTapWin       *tap_win;
-    EthChaosUdp     *chaos;
-    EthMux          *mux;
-    EthPcap         *pcap;
+    EthSlirpBackend        *slirp;
+    EthTapBackend          *tap;
+    EthTapWin              *tap_win;
+    EthChaosUdp            *chaos;
+    EthMux                 *mux;
+    EthPcap                *pcap;
+    struct MainEthBackends *extra[2]; /* Optional IO1 (idx 0) & IO2 (idx 1) NIC backends */
 } MainEthBackends;
 
 
@@ -347,6 +358,8 @@ uint32_t main_enum_vme_displays(const IvoryCoreApi *api, const VmeBus *vme, Main
 void main_eth_close_all(MainEthBackends *eb);
 bool main_eth_has_rx(const MainEthBackends *eb);
 bool main_eth_open_from_cfg(const IvoryCoreApi *api, MerlinBoard *board, const EmuMachineConfig *mcfg, const EthSlirpHostFwd *cli_fwds, size_t num_cli_fwds, MainEthBackends *eb, char *err_buf, size_t err_cap);
+bool main_eth_parse_extra_spec(const char *spec, EmuMachineExtraNetCfg *out);
+void main_eth_format_extra_spec(const EmuMachineExtraNetCfg *cfg, char *out, size_t cap);
 uint32_t main_find_vme_head_by_kind(const IvoryCoreApi *api, const VmeBus *vme, VmeCardKind kind);
 bool main_pv_is_abs_mouse_active(void *ctx);
 void main_pv_on_abs_mouse(void *ctx, uint8_t screen_id, uint16_t x, uint16_t y, bool in_window, uint8_t buttons, int8_t wheel_delta);

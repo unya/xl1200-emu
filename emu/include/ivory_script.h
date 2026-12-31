@@ -54,6 +54,15 @@ typedef struct EmuMachineScsiCfg {
     bool           overlay_enabled;
 } EmuMachineScsiCfg;
 
+typedef struct EmuMachineExtraNetCfg {
+    EthBackendKind net_mode;
+    char           net_ifname[64];
+    char           net_cidr[64];
+    char           net_chaos_addr[128];
+    uint8_t        mac[6];
+    bool           has_custom_mac;
+} EmuMachineExtraNetCfg;
+
 typedef struct EmuMachineConfig {
     char                 name[128];
     MerlinIdentityConfig identity;
@@ -81,6 +90,11 @@ typedef struct EmuMachineConfig {
     char                 serial_a[256];
     char                 serial_b[256];
     char                 serial_console[256];
+    char                 serial_io1_a[256];
+    char                 serial_io1_b[256];
+    char                 serial_io2_a[256];
+    char                 serial_io2_b[256];
+    EmuMachineExtraNetCfg extra_net[2];     /* Secondary NICs: idx 0 = IO1, idx 1 = IO2 */
     uint32_t             io_boards;         /* 1..3 Merlin I/O boards (default 1 = IO0 only) */
     EmuMachineScsiCfg    esdi[EMU_MACHINE_MAX_ESDI];      /* IO0 ESDI drives 1..7 (idx id-1) */
     EmuMachineScsiCfg    io1_scsi[EMU_MACHINE_MAX_SCSI];  /* IO1 SCSI targets 0..6 */

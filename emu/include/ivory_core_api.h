@@ -18,7 +18,7 @@
 extern "C" {
 #endif
 
-#define IVORY_CORE_ABI_VERSION 7U
+#define IVORY_CORE_ABI_VERSION 8U
 
 #if defined(_WIN32)
 #  if defined(IVORY_BUILDING_CORE_DLL)
@@ -290,6 +290,22 @@ typedef struct IvoryCoreApi {
     bool        (*vme_bus_slave_read32)(const VmeBus *bus, uint32_t word_offset, uint32_t *out);
     bool        (*vme_bus_slave_write32)(VmeBus *bus, uint32_t word_offset, uint32_t val);
     void        (*vme_bus_raise_slave_irq)(VmeBus *bus);
+
+    /* ABI v8: DUSCC line params, secondary I/O serial & heap peripheral snapshots */
+    void        (*console_hw_tick)(Xl1200Console *con, uint64_t delta_us);
+    bool        (*console_hw_get_line_params)(const Xl1200Console *con, uint8_t channel,
+                                              Xl1200SerialLineParams *out);
+    size_t      (*console_hw_save_ext_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
+    IvoryStatus (*console_hw_load_ext_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
+    void        (*merlin_io_set_serial_callbacks)(MerlinBoard *board, uint8_t slot,
+                                                  const Xl1200SerialCallbacks *cb,
+                                                  const Xl1200SerialExtCallbacks *ext_cb);
+    bool        (*merlin_io_get_serial_line_params)(const MerlinBoard *board, uint8_t slot,
+                                                    uint8_t local_ch, Xl1200SerialLineParams *out);
+    size_t      (*merlin_esdi_save_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
+    IvoryStatus (*merlin_esdi_load_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
+    size_t      (*merlin_extra_io_save_state)(const MerlinBoard *board, uint8_t *buf, size_t cap);
+    IvoryStatus (*merlin_extra_io_load_state)(MerlinBoard *board, const uint8_t *buf, size_t len);
 } IvoryCoreApi;
 
 typedef const IvoryCoreApi *(*IvoryCoreGetApiFn)(void);

@@ -21,6 +21,9 @@
 #define IVORY_SNAP_MAX_OVERLAY_BLK  UINT32_C(65536)
 #define IVORY_SNAP_EBNK_MAGIC       UINT32_C(0x4B4E4245) /* "EBNK" little-endian */
 #define SNAP_CHUNK_VME_MAGIC        UINT32_C(0x30454D56) /* "VME0" little-endian */
+#define SNAP_CHUNK_ESDI_MAGIC       UINT32_C(0x49445345) /* "ESDI" little-endian */
+#define SNAP_CHUNK_XIO_MAGIC        UINT32_C(0x304F4958) /* "XIO0" little-endian */
+#define SNAP_CHUNK_SEXT_MAGIC       UINT32_C(0x54584553) /* "SEXT" little-endian */
 #define IVORY_SNAP_EXP_BANKS        (IVORY_MERLIN_NUM_MEM_BANKS - 1U)
 
 typedef struct IvorySnapExpSlot {
@@ -445,6 +448,12 @@ static void sanitize_board_copy(const MerlinBoard *src, MerlinBoard *dst) {
     *dst = *src;
     dst->io_sram = NULL;
     dst->vme = NULL;
+    dst->esdi = NULL;
+    dst->extra_io[0] = NULL;
+    dst->extra_io[1] = NULL;
+    dst->serial_ext = NULL;
+    memset(&dst->audio_cb, 0, sizeof(dst->audio_cb));
+    memset(&dst->serial_ext_cb, 0, sizeof(dst->serial_ext_cb));
 
     dst->console.sdl_handle = NULL;
     memset(&dst->console.serial_cb, 0, sizeof(dst->console.serial_cb));
@@ -504,6 +513,13 @@ typedef struct SavedTargetHostState {
 static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard *src) {
     IvoryWord *saved_io_sram = dst->io_sram;
     struct VmeBus *saved_vme = dst->vme;
+    MerlinEsdi *saved_esdi = dst->esdi;
+    MerlinIoBoard *saved_extra_io[2] = { dst->extra_io[0], dst->extra_io[1] };
+    void *saved_serial_ext = dst->serial_ext;
+    Xl1200AudioCallback saved_audio_cb = dst->audio_cb;
+    Xl1200SerialExtCallbacks saved_serial_ext_cb = dst->serial_ext_cb;
+    uint8_t saved_cb_flags = dst->console.audio_flags &
+                             (XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB | XL1200_CONSOLE_FLAG_SERIAL_EXT_CB);
 
     void                 *saved_sdl_handle = dst->console.sdl_handle;
     Xl1200SerialCallbacks saved_serial_cb = dst->console.serial_cb;
@@ -551,6 +567,16 @@ static void restore_board_preserving_handles(MerlinBoard *dst, const MerlinBoard
 
     dst->io_sram = saved_io_sram;
     dst->vme = saved_vme;
+    dst->esdi = saved_esdi;
+    dst->extra_io[0] = saved_extra_io[0];
+    dst->extra_io[1] = saved_extra_io[1];
+    dst->serial_ext = saved_serial_ext;
+    dst->audio_cb = saved_audio_cb;
+    dst->serial_ext_cb = saved_serial_ext_cb;
+    dst->console.audio_flags =
+        (uint8_t)((dst->console.audio_flags &
+                   (uint8_t)~(XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB | XL1200_CONSOLE_FLAG_SERIAL_EXT_CB)) |
+                  saved_cb_flags);
 
     dst->console.sdl_handle = saved_sdl_handle;
     dst->console.serial_cb = saved_serial_cb;
@@ -2430,6 +2456,40 @@ IvoryStatus ivory_snap_save_buf(uint8_t **out_data, size_t *out_len,
                  snap_buf_write_u32(&sb, 0U);
         }
     }
+
+    /* Forward-compatible optional heap peripheral chunks ("ESDI", "XIO0", "SEXT") */
+    if (ok && api != NULL) {
+        typedef size_t (*BoardSaveFn)(const MerlinBoard *, uint8_t *, size_t);
+        const struct {
+            uint32_t    tag;
+            BoardSaveFn fn;
+        } ext_savers[3] = {
+            { SNAP_CHUNK_ESDI_MAGIC, api->merlin_esdi_save_state },
+            { SNAP_CHUNK_XIO_MAGIC,  api->merlin_extra_io_save_state },
+            { SNAP_CHUNK_SEXT_MAGIC, api->console_hw_save_ext_state }
+        };
+        for (size_t ei = 0U; ei < 3U && ok; ei++) {
+            if (ext_savers[ei].fn == NULL) {
+                continue;
+            }
+            size_t need = ext_savers[ei].fn(board, NULL, 0U);
+            if (need == 0U || need > (size_t)UINT32_MAX) {
+                continue;
+            }
+            uint8_t *ebuf = (uint8_t *)malloc(need);
+            if (!ebuf) {
+                ok = false;
+                break;
+            }
+            size_t wrote = ext_savers[ei].fn(board, ebuf, need);
+            if (wrote > 0U && wrote <= need) {
+                ok = snap_buf_write_u32(&sb, ext_savers[ei].tag) &&
+                     snap_buf_write_u32(&sb, (uint32_t)wrote) &&
+                     snap_buf_write_bytes(&sb, ebuf, wrote);
+            }
+            free(ebuf);
+        }
+    }
     if (!ok) {
         free(sb.data);
         return IVORY_ERR_OOM;
@@ -2623,20 +2683,23 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
             }
         }
 
-        /* Forward-compatible optional trailing tagged chunks (e.g. "VME0") */
+        /* Forward-compatible optional trailing tagged chunks ("VME0", "ESDI", "XIO0", "SEXT") */
         vme_chunks_offset = sr.pos;
         while (sr.pos < sr.len) {
             uint32_t chunk_tag = 0U;
             uint32_t chunk_len = 0U;
             if (!snap_read_u32(&sr, &chunk_tag) ||
                 !snap_read_u32(&sr, &chunk_len) ||
-                chunk_tag != SNAP_CHUNK_VME_MAGIC ||
+                (chunk_tag != SNAP_CHUNK_VME_MAGIC &&
+                 chunk_tag != SNAP_CHUNK_ESDI_MAGIC &&
+                 chunk_tag != SNAP_CHUNK_XIO_MAGIC &&
+                 chunk_tag != SNAP_CHUNK_SEXT_MAGIC) ||
                 (size_t)chunk_len > (sr.len - sr.pos)) {
                 free(payload);
                 return IVORY_ERR_BAD_FORMAT;
             }
             const uint8_t *cdata = sr.data + sr.pos;
-            if (chunk_len >= 4U) {
+            if (chunk_tag == SNAP_CHUNK_VME_MAGIC && chunk_len >= 4U) {
                 uint32_t tag_kind = get_le32(cdata);
                 if (tag_kind == (uint32_t)VME_CARD_FRAMETHROWER &&
                     api != NULL && api->vme_framethrower_validate != NULL) {
@@ -2789,7 +2852,7 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
         free(blocks);
     }
 
-    /* Restore optional VME0 expansion card state chunks */
+    /* Restore optional VME0 & heap peripheral state chunks */
     if (vme_chunks_offset > 0U && api != NULL) {
         SnapReader vsr = { payload, (size_t)payload_size, vme_chunks_offset };
         while (vsr.pos < vsr.len) {
@@ -2797,12 +2860,11 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
             uint32_t chunk_len = 0U;
             if (!snap_read_u32(&vsr, &chunk_tag) ||
                 !snap_read_u32(&vsr, &chunk_len) ||
-                chunk_tag != SNAP_CHUNK_VME_MAGIC ||
                 (size_t)chunk_len > (vsr.len - vsr.pos)) {
                 break;
             }
-            if (chunk_len >= 4U) {
-                const uint8_t *cdata = vsr.data + vsr.pos;
+            const uint8_t *cdata = vsr.data + vsr.pos;
+            if (chunk_tag == SNAP_CHUNK_VME_MAGIC && chunk_len >= 4U) {
                 uint32_t tag_kind = get_le32(cdata);
                 IvoryStatus vst = IVORY_OK;
                 if (tag_kind == (uint32_t)VME_CARD_FRAMETHROWER &&
@@ -2820,6 +2882,24 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
                 }
                 if (vst != IVORY_OK && overlay_status == IVORY_OK) {
                     overlay_status = vst;
+                }
+            } else if (chunk_tag == SNAP_CHUNK_ESDI_MAGIC && chunk_len > 0U &&
+                       api->merlin_esdi_load_state != NULL) {
+                IvoryStatus est = api->merlin_esdi_load_state(board, cdata, (size_t)chunk_len);
+                if (est != IVORY_OK && overlay_status == IVORY_OK) {
+                    overlay_status = est;
+                }
+            } else if (chunk_tag == SNAP_CHUNK_XIO_MAGIC && chunk_len > 0U &&
+                       api->merlin_extra_io_load_state != NULL) {
+                IvoryStatus xst = api->merlin_extra_io_load_state(board, cdata, (size_t)chunk_len);
+                if (xst != IVORY_OK && overlay_status == IVORY_OK) {
+                    overlay_status = xst;
+                }
+            } else if (chunk_tag == SNAP_CHUNK_SEXT_MAGIC && chunk_len > 0U &&
+                       api->console_hw_load_ext_state != NULL) {
+                IvoryStatus sst = api->console_hw_load_ext_state(board, cdata, (size_t)chunk_len);
+                if (sst != IVORY_OK && overlay_status == IVORY_OK) {
+                    overlay_status = sst;
                 }
             }
             vsr.pos += (size_t)chunk_len;

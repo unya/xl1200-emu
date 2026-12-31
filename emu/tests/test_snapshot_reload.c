@@ -16,8 +16,8 @@
 #include "ivory_snapshot.h"
 #include "test_rom_fixture.h"
 
-_Static_assert(IVORY_CORE_ABI_VERSION == 7U,
-               "test_snapshot_reload requires IvoryCoreApi ABI v7");
+_Static_assert(IVORY_CORE_ABI_VERSION == 8U,
+               "test_snapshot_reload requires IvoryCoreApi ABI v8");
 
 #include <assert.h>
 #include <stdio.h>
@@ -1181,7 +1181,7 @@ static void test_dlopen_hot_reload(const char *so_path) {
     assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
     assert(loader.api != NULL);
     assert(loader.api->abi_version == IVORY_CORE_ABI_VERSION);
-    assert(loader.api->abi_version == 7U);
+    assert(loader.api->abi_version == 8U);
     assert(loader.api->struct_size == sizeof(IvoryCoreApi));
     assert(loader.api->cpu_size == sizeof(IvoryCpu));
     assert(loader.api->mem_size == sizeof(IvoryMem));
@@ -1740,7 +1740,7 @@ static void test_framethrower_abi7_reload_and_ctx_guard(const char *so_path) {
     char err[256] = {0};
 
     assert(ivory_core_loader_open(&loader, so_path, err, sizeof(err)) == IVORY_OK);
-    assert(loader.api != NULL && loader.api->abi_version == 7U);
+    assert(loader.api != NULL && loader.api->abi_version == 8U);
 
     MerlinBoard *board = (MerlinBoard *)alloc_page_aligned(sizeof(MerlinBoard));
     IvoryMem    *mem   = (IvoryMem *)alloc_page_aligned(sizeof(IvoryMem));

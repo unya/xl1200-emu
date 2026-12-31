@@ -9,6 +9,11 @@
 #include "emu_os.h"
 #include "ivory_serial_host.h"
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -284,7 +289,7 @@ static void test_file_capture_and_reconfigure(void) {
     char err[128] = {0};
     assert(!serial_host_configure(&sh, 0U, "bogus:foo", err, sizeof(err)));
     assert(err[0] != '\0');
-    assert(!serial_host_configure(&sh, 3U, "none", err, sizeof(err)));
+    assert(!serial_host_configure(&sh, XL1200_SERIAL_NUM_CHANNELS, "none", err, sizeof(err)));
 
     /* Configure file capture on Ch.B */
     assert(serial_host_configure(&sh, 1U, spec, err, sizeof(err)));
@@ -399,12 +404,90 @@ static void test_script_buffer_mode(void) {
     printf("PASS: test_script_buffer_mode\n");
 }
 
+static void test_pty_and_dev_backends(void) {
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+
+    Xl1200SerialCallbacks cb;
+    Xl1200SerialExtCallbacks ext_cb;
+    serial_host_fill_callbacks(&sh, &cb);
+    serial_host_fill_ext_callbacks(&sh, &ext_cb);
+
+    char err[128] = {0};
+    /* Invalid dev: path must fail cleanly */
+    assert(!serial_host_configure(&sh, 1U, "dev:/nonexistent/xl1200_tty_xyz,9600,8N1", err, sizeof(err)));
+    assert(err[0] != '\0');
+
+    /* Line parameter atomic propagation via ext callback */
+    Xl1200SerialLineParams lp = { 38400U, 8U, XL1200_SERIAL_PARITY_NONE, 2U, XL1200_SERIAL_PROTO_ASYNC, true };
+    ext_cb.on_line_params(ext_cb.ctx, XL1200_SERIAL_CH_IO1_A, &lp);
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(&sh, XL1200_SERIAL_CH_IO1_A, &st);
+    assert(st.has_line_params && st.line_params.baud == 38400U && st.line_params.rts_cts);
+
+#ifndef _WIN32
+    /* POSIX PTY backend with symlink + raw bidirectional loopback */
+    char link_path[128];
+    snprintf(link_path, sizeof(link_path), "/tmp/xl1200_test_pty_%u", (unsigned)emu_pid());
+    char spec[160];
+    snprintf(spec, sizeof(spec), "pty:%s", link_path);
+    assert(serial_host_configure(&sh, XL1200_SERIAL_CH_IO1_B, spec, err, sizeof(err)));
+    serial_host_get_status(&sh, XL1200_SERIAL_CH_IO1_B, &st);
+    assert(st.mode == SERIAL_MODE_PTY);
+    assert(st.connected);
+    assert(st.pty_path[0] != '\0');
+
+    int sfd = open(link_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    assert(sfd >= 0);
+
+    /* Guest TX -> slave PTY read */
+    const char *g2h = "XL1200-PTY-TX";
+    for (size_t i = 0U; i < strlen(g2h); i++) {
+        cb.on_tx_byte(cb.ctx, XL1200_SERIAL_CH_IO1_B, (uint8_t)g2h[i]);
+    }
+    serial_host_poll(&sh);
+    char rbuf[64] = {0};
+    size_t got = 0U;
+    for (int tries = 0; tries < 50 && got < strlen(g2h); tries++) {
+        ssize_t n = read(sfd, rbuf + got, sizeof(rbuf) - 1U - got);
+        if (n > 0) {
+            got += (size_t)n;
+        } else {
+            emu_sleep_us(2000U);
+        }
+    }
+    assert(got == strlen(g2h) && memcmp(rbuf, g2h, got) == 0);
+
+    /* Slave PTY write -> guest RX */
+    const char *h2g = "HOST-PTY-RX";
+    assert(write(sfd, h2g, strlen(h2g)) == (ssize_t)strlen(h2g));
+    char gbuf[64] = {0};
+    size_t ggot = 0U;
+    for (int tries = 0; tries < 50 && ggot < strlen(h2g); tries++) {
+        serial_host_poll(&sh);
+        uint8_t b = 0U;
+        while (ggot < sizeof(gbuf) - 1U && cb.poll_rx_byte(cb.ctx, XL1200_SERIAL_CH_IO1_B, &b)) {
+            gbuf[ggot++] = (char)b;
+        }
+        if (ggot < strlen(h2g)) {
+            emu_sleep_us(2000U);
+        }
+    }
+    assert(ggot == strlen(h2g) && memcmp(gbuf, h2g, ggot) == 0);
+    (void)close(sfd);
+#endif
+
+    serial_host_destroy(&sh);
+    printf("PASS: test_pty_and_dev_backends\n");
+}
+
 int main(void) {
     test_tcp_listen_ipv4_and_ipv6();
     test_tcp_connect_client_mode();
     test_pipe_backend();
     test_file_capture_and_reconfigure();
     test_script_buffer_mode();
+    test_pty_and_dev_backends();
     printf("ALL SERIAL HOST TESTS PASSED\n");
     return 0;
 }

@@ -62,9 +62,17 @@ void print_usage(const char *prog) {
             "  --eth-mac <xx:xx:xx:xx:xx:xx> (alias: --mac)\n"
             "                          Set 48-bit MAC in NVRAM, I/O ID ROM, and Intel 82586\n"
             "                          (FEP expects Symbolics OUI 08:00:05:xx:xx:xx; default 08:00:05:00:00:01)\n"
-            "  --serial-a <spec>       Attach Serial Ch.A (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
-            "  --serial-b <spec>       Attach Serial Ch.B (none|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>)\n"
-            "  --serial-console <spec> Attach Console SLB Serial Ch.2 (same specs as --serial-b)\n"
+            "  --serial-a <spec>       Attach Serial Ch.A (none|terminal|script|tcp-listen:<a:p>|tcp:<a:p>|pipe:<n>|file:<p>|dev:<path>[,baud[,8N1]]|pty:[link]|hdlc-tcp-listen:<a:p>|hdlc-tcp:<a:p>|hdlc-udp:<l:r>)\n"
+            "  --serial-b <spec>       Attach Serial Ch.B (same specs as --serial-a)\n"
+            "  --serial-console <spec> Attach Console SLB Serial Ch.2 (same specs as --serial-a)\n"
+            "  --serial-io1-a <spec>   Attach IO1 Serial Ch.A (implies --io-boards 2)\n"
+            "  --serial-io1-b <spec>   Attach IO1 Serial Ch.B (implies --io-boards 2)\n"
+            "  --serial-io2-a <spec>   Attach IO2 Serial Ch.A (implies --io-boards 3)\n"
+            "  --serial-io2-b <spec>   Attach IO2 Serial Ch.B (implies --io-boards 3)\n"
+            "  --eth1 <spec>           Attach IO1 Ethernet (none|user|tap:<if>|veth:<if>|pcap:<if>|chaos:<a:p>|user+chaos:<a:p>)\n"
+            "  --eth1-mac <mac>        Override IO1 Ethernet MAC address (xx:xx:xx:xx:xx:xx)\n"
+            "  --eth2 <spec>           Attach IO2 Ethernet (same specs as --eth1; implies --io-boards 3)\n"
+            "  --eth2-mac <mac>        Override IO2 Ethernet MAC address (xx:xx:xx:xx:xx:xx)\n"
             "  --color <none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]>\n"
             "                          Attach VMEbus color board (optional hex A32 base / FT board count)\n"
             "  --framethrower-boards <auto|1|4>\n"
@@ -807,6 +815,96 @@ bool parse_args(int argc, char **argv, EmuCliConfig *cfg, bool *show_help) {
                 return false;
             }
             cfg->serial_console = argv[++i];
+        } else if (strcmp(arg, "--serial-io1-a") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-io1-a requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_io1_a = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
+        } else if (strcmp(arg, "--serial-io1-b") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-io1-b requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_io1_b = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
+        } else if (strcmp(arg, "--serial-io2-a") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-io2-a requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_io2_a = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 3U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 3U;
+            }
+        } else if (strcmp(arg, "--serial-io2-b") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --serial-io2-b requires a backend spec\n");
+                return false;
+            }
+            cfg->serial_io2_b = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 3U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 3U;
+            }
+        } else if (strcmp(arg, "--eth1") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth1 requires a backend spec\n");
+                return false;
+            }
+            cfg->eth1_spec = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
+        } else if (strcmp(arg, "--eth1-mac") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth1-mac requires xx:xx:xx:xx:xx:xx\n");
+                return false;
+            }
+            const char *ms = argv[++i];
+            if (!parse_eth_mac(ms, cfg->eth1_mac)) {
+                fprintf(stderr, "error: invalid --eth1-mac '%s'\n", ms);
+                return false;
+            }
+            cfg->has_eth1_mac = true;
+            if (!cfg->has_io_boards || cfg->io_boards < 2U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 2U;
+            }
+        } else if (strcmp(arg, "--eth2") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth2 requires a backend spec\n");
+                return false;
+            }
+            cfg->eth2_spec = argv[++i];
+            if (!cfg->has_io_boards || cfg->io_boards < 3U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 3U;
+            }
+        } else if (strcmp(arg, "--eth2-mac") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --eth2-mac requires xx:xx:xx:xx:xx:xx\n");
+                return false;
+            }
+            const char *ms = argv[++i];
+            if (!parse_eth_mac(ms, cfg->eth2_mac)) {
+                fprintf(stderr, "error: invalid --eth2-mac '%s'\n", ms);
+                return false;
+            }
+            cfg->has_eth2_mac = true;
+            if (!cfg->has_io_boards || cfg->io_boards < 3U) {
+                cfg->has_io_boards = true;
+                cfg->io_boards = 3U;
+            }
         } else if (strcmp(arg, "--color") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "error: --color requires none|univision[:<hex>]|framethrower[:<hex>][:1b|:4b]\n");
@@ -1388,6 +1486,32 @@ void apply_cli_overrides_to_machine_cfg(EmuMachineConfig *mcfg, const EmuCliConf
     }
     if (cli->serial_console) {
         snprintf(mcfg->serial_console, sizeof(mcfg->serial_console), "%s", cli->serial_console);
+    }
+    if (cli->serial_io1_a) {
+        snprintf(mcfg->serial_io1_a, sizeof(mcfg->serial_io1_a), "%s", cli->serial_io1_a);
+    }
+    if (cli->serial_io1_b) {
+        snprintf(mcfg->serial_io1_b, sizeof(mcfg->serial_io1_b), "%s", cli->serial_io1_b);
+    }
+    if (cli->serial_io2_a) {
+        snprintf(mcfg->serial_io2_a, sizeof(mcfg->serial_io2_a), "%s", cli->serial_io2_a);
+    }
+    if (cli->serial_io2_b) {
+        snprintf(mcfg->serial_io2_b, sizeof(mcfg->serial_io2_b), "%s", cli->serial_io2_b);
+    }
+    if (cli->eth1_spec) {
+        (void)main_eth_parse_extra_spec(cli->eth1_spec, &mcfg->extra_net[0]);
+    }
+    if (cli->has_eth1_mac) {
+        memcpy(mcfg->extra_net[0].mac, cli->eth1_mac, 6U);
+        mcfg->extra_net[0].has_custom_mac = true;
+    }
+    if (cli->eth2_spec) {
+        (void)main_eth_parse_extra_spec(cli->eth2_spec, &mcfg->extra_net[1]);
+    }
+    if (cli->has_eth2_mac) {
+        memcpy(mcfg->extra_net[1].mac, cli->eth2_mac, 6U);
+        mcfg->extra_net[1].has_custom_mac = true;
     }
     if (cli->has_io_boards) {
         mcfg->io_boards = cli->io_boards;

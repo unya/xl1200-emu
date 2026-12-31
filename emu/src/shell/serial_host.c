@@ -11,9 +11,19 @@
  * lock-free SPSC rings.
  */
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#endif
+
 #include "emu_os.h"
 #include "ivory_serial_host.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,14 +35,17 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 typedef SOCKET SerialUdpSock;
 #define SERIAL_UDP_INVALID INVALID_SOCKET
 #else
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <termios.h>
 #include <unistd.h>
 typedef int SerialUdpSock;
 #define SERIAL_UDP_INVALID (-1)
@@ -437,10 +450,292 @@ static void channel_init_defaults(Xl1200SerialChannel *c) {
     emu_ipc_endpoint_init(&c->peer);
     atomic_store_explicit(&c->modem_bits, 0U, memory_order_relaxed);
     atomic_store_explicit(&c->dtr_rts, 0U, memory_order_relaxed);
+    atomic_store_explicit(&c->pending_baud, 0U, memory_order_relaxed);
+    atomic_store_explicit(&c->pending_line_cfg, 0U, memory_order_relaxed);
+    atomic_store_explicit(&c->line_params_dirty, false, memory_order_relaxed);
+    atomic_store_explicit(&c->break_pending, false, memory_order_relaxed);
     atomic_store_explicit(&c->active, false, memory_order_relaxed);
+    c->dev_handle = EMU_IPC_HANDLE_INVALID;
+    c->applied_dtr_rts = 0xFFU;
     ring_reset(&c->tx_ring);
     ring_reset(&c->rx_ring);
     c->hdlc = NULL;
+}
+
+static void serial_dev_close(Xl1200SerialChannel *c) {
+    if (!c) {
+        return;
+    }
+    if (c->dev_handle != EMU_IPC_HANDLE_INVALID) {
+#ifdef _WIN32
+        CloseHandle((HANDLE)c->dev_handle);
+#else
+        (void)close((int)c->dev_handle);
+#endif
+        c->dev_handle = EMU_IPC_HANDLE_INVALID;
+    }
+#ifndef _WIN32
+    if (c->pty_link_path[0] != '\0') {
+        (void)unlink(c->pty_link_path);
+        c->pty_link_path[0] = '\0';
+    }
+#endif
+    c->pty_slave_path[0] = '\0';
+    c->applied_dtr_rts = 0xFFU;
+}
+
+static bool serial_dev_apply_params(Xl1200SerialChannel *c,
+                                    const Xl1200SerialLineParams *lp) {
+    if (!c || !lp || c->dev_handle == EMU_IPC_HANDLE_INVALID || c->mode != SERIAL_MODE_DEVICE) {
+        return false;
+    }
+#ifdef _WIN32
+    HANDLE h = (HANDLE)c->dev_handle;
+    DCB dcb;
+    memset(&dcb, 0, sizeof(dcb));
+    dcb.DCBlength = (DWORD)sizeof(dcb);
+    if (!GetCommState(h, &dcb)) {
+        return false;
+    }
+    dcb.fBinary = TRUE;
+    if (lp->baud > 0U) {
+        dcb.BaudRate = (DWORD)lp->baud;
+    }
+    dcb.ByteSize = (lp->data_bits >= 5U && lp->data_bits <= 8U) ? lp->data_bits : 8U;
+    switch (lp->parity) {
+    case XL1200_SERIAL_PARITY_EVEN:  dcb.fParity = TRUE;  dcb.Parity = EVENPARITY;  break;
+    case XL1200_SERIAL_PARITY_ODD:   dcb.fParity = TRUE;  dcb.Parity = ODDPARITY;   break;
+    case XL1200_SERIAL_PARITY_MARK:  dcb.fParity = TRUE;  dcb.Parity = MARKPARITY;  break;
+    case XL1200_SERIAL_PARITY_SPACE: dcb.fParity = TRUE;  dcb.Parity = SPACEPARITY; break;
+    default:                         dcb.fParity = FALSE; dcb.Parity = NOPARITY;    break;
+    }
+    if (lp->stop_bits_x2 >= 4U) {
+        dcb.StopBits = TWOSTOPBITS;
+    } else if (lp->stop_bits_x2 == 3U) {
+        dcb.StopBits = ONE5STOPBITS;
+    } else {
+        dcb.StopBits = ONESTOPBIT;
+    }
+    dcb.fOutxCtsFlow = lp->rts_cts ? TRUE : FALSE;
+    dcb.fRtsControl  = lp->rts_cts ? RTS_CONTROL_HANDSHAKE : RTS_CONTROL_ENABLE;
+    dcb.fOutX = FALSE;
+    dcb.fInX  = FALSE;
+    return SetCommState(h, &dcb) != FALSE;
+#else
+    int fd = (int)c->dev_handle;
+    struct termios tio;
+    if (tcgetattr(fd, &tio) != 0) {
+        return false;
+    }
+    tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF | IXANY);
+    tio.c_oflag &= (tcflag_t)~OPOST;
+    tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB | PARODD | CSTOPB);
+    tio.c_cflag |= (CREAD | CLOCAL);
+    switch (lp->data_bits) {
+    case 5U: tio.c_cflag |= CS5; break;
+    case 6U: tio.c_cflag |= CS6; break;
+    case 7U: tio.c_cflag |= CS7; break;
+    default: tio.c_cflag |= CS8; break;
+    }
+    if (lp->parity == XL1200_SERIAL_PARITY_EVEN) {
+        tio.c_cflag |= PARENB;
+    } else if (lp->parity == XL1200_SERIAL_PARITY_ODD) {
+        tio.c_cflag |= (PARENB | PARODD);
+    }
+    if (lp->stop_bits_x2 >= 4U) {
+        tio.c_cflag |= CSTOPB;
+    }
+#ifdef CRTSCTS
+    if (lp->rts_cts) {
+        tio.c_cflag |= CRTSCTS;
+    } else {
+        tio.c_cflag &= (tcflag_t)~CRTSCTS;
+    }
+#endif
+    speed_t spd = B9600;
+    bool have_spd = true;
+    switch (lp->baud) {
+    case 50U:    spd = B50;    break;
+    case 75U:    spd = B75;    break;
+    case 110U:   spd = B110;   break;
+    case 134U:   spd = B134;   break;
+    case 150U:   spd = B150;   break;
+    case 200U:   spd = B200;   break;
+    case 300U:   spd = B300;   break;
+    case 600U:   spd = B600;   break;
+    case 1200U:  spd = B1200;  break;
+    case 1800U:  spd = B1800;  break;
+    case 2400U:  spd = B2400;  break;
+    case 4800U:  spd = B4800;  break;
+    case 9600U:  spd = B9600;  break;
+    case 19200U: spd = B19200; break;
+    case 38400U: spd = B38400; break;
+#ifdef B57600
+    case 57600U: spd = B57600; break;
+#endif
+#ifdef B115200
+    case 115200U: spd = B115200; break;
+#endif
+    default:     have_spd = false; break;
+    }
+    if (have_spd) {
+        (void)cfsetispeed(&tio, spd);
+        (void)cfsetospeed(&tio, spd);
+    }
+    tio.c_cc[VMIN]  = 0;
+    tio.c_cc[VTIME] = 0;
+    return tcsetattr(fd, TCSANOW, &tio) == 0;
+#endif
+}
+
+static bool serial_parse_dev_spec(const char *arg,
+                                  char *path_out, size_t path_cap,
+                                  Xl1200SerialLineParams *lp_out) {
+    memset(lp_out, 0, sizeof(*lp_out));
+    lp_out->baud = 9600U;
+    lp_out->data_bits = 8U;
+    lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_NONE;
+    lp_out->stop_bits_x2 = 2U;
+    lp_out->proto = (uint8_t)XL1200_SERIAL_PROTO_ASYNC;
+
+    if (!arg || arg[0] == '\0') {
+        return false;
+    }
+    const char *c1 = strchr(arg, ',');
+    if (!c1) {
+        copy_str(path_out, path_cap, arg);
+        return path_out[0] != '\0';
+    }
+    size_t plen = (size_t)(c1 - arg);
+    if (plen == 0U || plen >= path_cap) {
+        return false;
+    }
+    memcpy(path_out, arg, plen);
+    path_out[plen] = '\0';
+
+    const char *p = c1 + 1;
+    if (*p != '\0') {
+        char *endp = NULL;
+        unsigned long b = strtoul(p, &endp, 10);
+        if (endp != p && b >= 50UL && b <= 115200UL) {
+            lp_out->baud = (uint32_t)b;
+            p = endp;
+            if (*p == ',') {
+                p++;
+            }
+        }
+    }
+    if (p[0] >= '5' && p[0] <= '8') {
+        lp_out->data_bits = (uint8_t)(p[0] - '0');
+        char par = (char)toupper((unsigned char)p[1]);
+        if (par == 'E') lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_EVEN;
+        else if (par == 'O') lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_ODD;
+        else if (par == 'M') lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_MARK;
+        else if (par == 'S') lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_SPACE;
+        else lp_out->parity = (uint8_t)XL1200_SERIAL_PARITY_NONE;
+        if (p[1] != '\0' && p[2] == '2') {
+            lp_out->stop_bits_x2 = 4U;
+        }
+    }
+    return true;
+}
+
+static bool serial_dev_open(Xl1200SerialChannel *c, const char *arg,
+                            char *err_buf, size_t err_cap) {
+    char dev_path[256];
+    Xl1200SerialLineParams lp;
+    if (!serial_parse_dev_spec(arg, dev_path, sizeof(dev_path), &lp)) {
+        set_err(err_buf, err_cap, "dev requires <path>[,<baud>[,<8N1>]]");
+        return false;
+    }
+#ifdef _WIN32
+    char win_path[280];
+    if (strncmp(dev_path, "\\\\.\\", 4U) == 0) {
+        copy_str(win_path, sizeof(win_path), dev_path);
+    } else {
+        snprintf(win_path, sizeof(win_path), "\\\\.\\%s", dev_path);
+    }
+    HANDLE h = CreateFileA(win_path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                           OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        set_err(err_buf, err_cap, "cannot open COM port '%s' (err %lu)",
+                dev_path, (unsigned long)GetLastError());
+        return false;
+    }
+    COMMTIMEOUTS to;
+    memset(&to, 0, sizeof(to));
+    to.ReadIntervalTimeout = MAXDWORD;
+    (void)SetCommTimeouts(h, &to);
+    c->dev_handle = (intptr_t)h;
+#else
+    int fd = open(dev_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) {
+        set_err(err_buf, err_cap, "cannot open serial device '%s': %s",
+                dev_path, strerror(errno));
+        return false;
+    }
+    c->dev_handle = (intptr_t)fd;
+#endif
+    c->mode = SERIAL_MODE_DEVICE;
+    c->line_params = lp;
+    c->has_line_params = true;
+    (void)serial_dev_apply_params(c, &lp);
+    copy_str(c->target, sizeof(c->target), dev_path);
+    return true;
+}
+
+static bool serial_pty_open(Xl1200SerialChannel *c, const char *link_arg,
+                            char *err_buf, size_t err_cap) {
+#ifdef _WIN32
+    (void)c;
+    (void)link_arg;
+    set_err(err_buf, err_cap, "pty: backend is only supported on POSIX (Linux/macOS)");
+    return false;
+#else
+    int mfd = posix_openpt(O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (mfd < 0) {
+        set_err(err_buf, err_cap, "posix_openpt failed: %s", strerror(errno));
+        return false;
+    }
+    if (grantpt(mfd) != 0 || unlockpt(mfd) != 0) {
+        int e = errno;
+        (void)close(mfd);
+        set_err(err_buf, err_cap, "grantpt/unlockpt failed: %s", strerror(e));
+        return false;
+    }
+    const char *sname = ptsname(mfd);
+    if (!sname || sname[0] == '\0') {
+        (void)close(mfd);
+        set_err(err_buf, err_cap, "ptsname failed");
+        return false;
+    }
+    /* Configure slave side raw so host echo/CR-LF translation never corrupts data */
+    int sfd = open(sname, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (sfd >= 0) {
+        struct termios tio;
+        if (tcgetattr(sfd, &tio) == 0) {
+            tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF);
+            tio.c_oflag &= (tcflag_t)~OPOST;
+            tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+            tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+            tio.c_cflag |= (CS8 | CREAD | CLOCAL);
+            (void)tcsetattr(sfd, TCSANOW, &tio);
+        }
+        (void)close(sfd);
+    }
+    c->dev_handle = (intptr_t)mfd;
+    copy_str(c->pty_slave_path, sizeof(c->pty_slave_path), sname);
+    c->pty_link_path[0] = '\0';
+    if (link_arg && link_arg[0] != '\0') {
+        (void)unlink(link_arg);
+        if (symlink(sname, link_arg) == 0) {
+            copy_str(c->pty_link_path, sizeof(c->pty_link_path), link_arg);
+        }
+    }
+    copy_str(c->target, sizeof(c->target), sname);
+    return true;
+#endif
 }
 
 static void channel_close_transports(Xl1200SerialChannel *c) {
@@ -461,6 +756,7 @@ static void channel_close_transports(Xl1200SerialChannel *c) {
         (void)fclose(c->capture_fp);
         c->capture_fp = NULL;
     }
+    serial_dev_close(c);
     if (c->hdlc != NULL) {
         serial_udp_close(&c->hdlc->udp_sock);
         c->hdlc->udp_has_remote = false;
@@ -890,7 +1186,152 @@ static void channel_poll(Xl1200SerialHost *sh, uint8_t ch, Xl1200SerialChannel *
     case SERIAL_MODE_HDLC_UDP:
         channel_hdlc_poll_udp(sh, ch, c);
         return;
+
+    case SERIAL_MODE_DEVICE:
+    case SERIAL_MODE_PTY: {
+        if (c->dev_handle == EMU_IPC_HANDLE_INVALID) {
+            return;
+        }
+        if (c->mode == SERIAL_MODE_DEVICE) {
+            if (atomic_exchange_explicit(&c->line_params_dirty, false, memory_order_acq_rel)) {
+                uint32_t baud = (uint32_t)atomic_load_explicit(&c->pending_baud, memory_order_acquire);
+                uint32_t cfg  = (uint32_t)atomic_load_explicit(&c->pending_line_cfg, memory_order_acquire);
+                if ((cfg & UINT32_C(0x80000000)) != 0U) {
+                    Xl1200SerialLineParams lp;
+                    memset(&lp, 0, sizeof(lp));
+                    lp.baud         = baud;
+                    lp.data_bits    = (uint8_t)(cfg & 0x0FU);
+                    lp.parity       = (uint8_t)((cfg >> 4) & 0x0FU);
+                    lp.stop_bits_x2 = (uint8_t)((cfg >> 8) & 0x0FU);
+                    lp.proto        = (uint8_t)((cfg >> 12) & 0x0FU);
+                    lp.rts_cts      = ((cfg >> 16) & 1U) != 0U;
+                    c->line_params = lp;
+                    c->has_line_params = true;
+                    (void)serial_dev_apply_params(c, &lp);
+                }
+            }
+            uint8_t dr = (uint8_t)atomic_load_explicit(&c->dtr_rts, memory_order_acquire);
+            if (dr != c->applied_dtr_rts) {
+                c->applied_dtr_rts = dr;
+#ifdef _WIN32
+                HANDLE h = (HANDLE)c->dev_handle;
+                (void)EscapeCommFunction(h, (dr & 0x01U) ? SETDTR : CLRDTR);
+                (void)EscapeCommFunction(h, (dr & 0x02U) ? SETRTS : CLRRTS);
+#elif defined(TIOCMGET) && defined(TIOCMSET)
+                int m = 0;
+                if (ioctl((int)c->dev_handle, TIOCMGET, &m) == 0) {
+                    if (dr & 0x01U) m |= TIOCM_DTR; else m &= ~TIOCM_DTR;
+                    if (dr & 0x02U) m |= TIOCM_RTS; else m &= ~TIOCM_RTS;
+                    (void)ioctl((int)c->dev_handle, TIOCMSET, &m);
+                }
+#endif
+            }
+            if (atomic_exchange_explicit(&c->break_pending, false, memory_order_acq_rel)) {
+#ifdef _WIN32
+                HANDLE h = (HANDLE)c->dev_handle;
+                (void)SetCommBreak(h);
+                Sleep(50);
+                (void)ClearCommBreak(h);
+#else
+                (void)tcsendbreak((int)c->dev_handle, 0);
+#endif
+            }
+            uint8_t mb = 0U;
+#ifdef _WIN32
+            DWORD mst = 0;
+            if (GetCommModemStatus((HANDLE)c->dev_handle, &mst)) {
+                if (mst & MS_RLSD_ON) mb |= XL1200_SERIAL_MODEM_DCD;
+                if (mst & MS_CTS_ON)  mb |= XL1200_SERIAL_MODEM_CTS;
+                if (mst & MS_DSR_ON)  mb |= XL1200_SERIAL_MODEM_DSR;
+                if (mst & MS_RING_ON) mb |= XL1200_SERIAL_MODEM_RI;
+            }
+#elif defined(TIOCMGET)
+            int m = 0;
+            if (ioctl((int)c->dev_handle, TIOCMGET, &m) == 0) {
+                if (m & TIOCM_CD)  mb |= XL1200_SERIAL_MODEM_DCD;
+                if (m & TIOCM_CTS) mb |= XL1200_SERIAL_MODEM_CTS;
+                if (m & TIOCM_DSR) mb |= XL1200_SERIAL_MODEM_DSR;
+                if (m & TIOCM_RNG) mb |= XL1200_SERIAL_MODEM_RI;
+            } else {
+                mb = XL1200_SERIAL_MODEM_ONLINE;
+            }
+#else
+            mb = XL1200_SERIAL_MODEM_ONLINE;
+#endif
+            atomic_store_explicit(&c->modem_bits, mb, memory_order_release);
+        }
+        uint8_t tx_buf[512];
+        size_t n_tx = 0U;
+        while (n_tx < sizeof(tx_buf)) {
+            uint8_t b = 0U;
+            if (!ring_pop(&c->tx_ring, &b)) {
+                break;
+            }
+            tx_buf[n_tx++] = b;
+        }
+        if (n_tx > 0U) {
+            c->tx_bytes += (uint64_t)n_tx;
+            serial_host_emit_tap(sh, ch, true, tx_buf, n_tx);
+#ifdef _WIN32
+            DWORD written = 0;
+            (void)WriteFile((HANDLE)c->dev_handle, tx_buf, (DWORD)n_tx, &written, NULL);
+#else
+            ssize_t wr = write((int)c->dev_handle, tx_buf, n_tx);
+            (void)wr;
+#endif
+        }
+        uint32_t free_sp = ring_free_space(&c->rx_ring);
+        if (free_sp > 0U) {
+            uint8_t rx_buf[512];
+            size_t want = (free_sp < sizeof(rx_buf)) ? (size_t)free_sp : sizeof(rx_buf);
+            size_t got = 0U;
+#ifdef _WIN32
+            DWORD nread = 0;
+            if (ReadFile((HANDLE)c->dev_handle, rx_buf, (DWORD)want, &nread, NULL) && nread > 0U) {
+                got = (size_t)nread;
+            }
+#else
+            ssize_t rd = read((int)c->dev_handle, rx_buf, want);
+            if (rd > 0) {
+                got = (size_t)rd;
+            }
+#endif
+            if (got > 0U) {
+                for (size_t i = 0U; i < got; i++) {
+                    (void)ring_push(&c->rx_ring, rx_buf[i]);
+                }
+                c->rx_bytes += (uint64_t)got;
+                serial_host_emit_tap(sh, ch, false, rx_buf, got);
+            }
+        }
+        return;
     }
+    }
+}
+
+static void serial_cb_on_line_params(void *ctx, uint8_t ch, const Xl1200SerialLineParams *params) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)ctx;
+    if (!sh || !params || ch >= XL1200_SERIAL_NUM_CHANNELS) {
+        return;
+    }
+    Xl1200SerialChannel *c = &sh->ch[ch];
+    uint32_t packed = ((uint32_t)(params->data_bits & 0x0FU)) |
+                      (((uint32_t)(params->parity & 0x0FU)) << 4) |
+                      (((uint32_t)(params->stop_bits_x2 & 0x0FU)) << 8) |
+                      (((uint32_t)(params->proto & 0x0FU)) << 12) |
+                      ((params->rts_cts ? 1U : 0U) << 16) |
+                      UINT32_C(0x80000000);
+    atomic_store_explicit(&c->pending_baud, params->baud, memory_order_relaxed);
+    atomic_store_explicit(&c->pending_line_cfg, packed, memory_order_release);
+    atomic_store_explicit(&c->line_params_dirty, true, memory_order_release);
+}
+
+static void serial_cb_send_break(void *ctx, uint8_t ch) {
+    Xl1200SerialHost *sh = (Xl1200SerialHost *)ctx;
+    if (!sh || ch >= XL1200_SERIAL_NUM_CHANNELS) {
+        return;
+    }
+    atomic_store_explicit(&sh->ch[ch].break_pending, true, memory_order_release);
 }
 
 /* -------------------------------------------------------------------------- *
@@ -1237,6 +1678,39 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
         return true;
     }
 
+    if (strncmp(spec, "dev:", 4U) == 0) {
+        const char *arg = spec + 4U;
+        char derr[128] = {0};
+        if (!serial_dev_open(c, arg, derr, sizeof(derr))) {
+            set_err(err_buf, err_cap, "serial dev '%s': %s", arg,
+                    derr[0] ? derr : "open failed");
+            copy_str(c->last_error, sizeof(c->last_error),
+                     derr[0] ? derr : "open failed");
+            return false;
+        }
+        c->connected = true;
+        copy_str(c->spec, sizeof(c->spec), spec);
+        atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
+    if (strncmp(spec, "pty:", 4U) == 0 || strcmp(spec, "pty") == 0) {
+        const char *link_arg = (spec[3] == ':') ? (spec + 4U) : "";
+        char perr[128] = {0};
+        if (!serial_pty_open(c, link_arg, perr, sizeof(perr))) {
+            set_err(err_buf, err_cap, "serial pty: %s", perr[0] ? perr : "open failed");
+            copy_str(c->last_error, sizeof(c->last_error), perr[0] ? perr : "open failed");
+            return false;
+        }
+        c->mode = SERIAL_MODE_PTY;
+        c->connected = true;
+        copy_str(c->spec, sizeof(c->spec), spec);
+        atomic_store_explicit(&c->modem_bits, XL1200_SERIAL_MODEM_ONLINE, memory_order_release);
+        atomic_store_explicit(&c->active, true, memory_order_release);
+        return true;
+    }
+
     if (strcmp(spec, "terminal") == 0) {
         c->mode = SERIAL_MODE_TERMINAL;
         c->connected = true;
@@ -1248,8 +1722,8 @@ bool serial_host_configure(Xl1200SerialHost *sh, uint8_t ch, const char *spec,
     }
 
     set_err(err_buf, err_cap,
-            "unknown serial backend '%s' (expected none, terminal, script, tcp-listen:, tcp:, "
-            "hdlc-tcp-listen:, hdlc-tcp:, hdlc-udp:, pipe:, or file:)",
+            "unknown serial backend '%s' (expected none, terminal, script, dev:<path>[,baud[,8N1]], "
+            "pty:[link], tcp-listen:, tcp:, hdlc-tcp-listen:, hdlc-tcp:, hdlc-udp:, pipe:, or file:)",
             spec);
     copy_str(c->last_error, sizeof(c->last_error), "unknown serial backend");
     return false;
@@ -1299,6 +1773,8 @@ void serial_host_fill_ext_callbacks(Xl1200SerialHost *sh, Xl1200SerialExtCallbac
     out_cb->set_modem_ctrl = serial_cb_set_modem_ctrl;
     out_cb->tx_frame       = serial_cb_tx_frame;
     out_cb->rx_frame       = serial_cb_rx_frame;
+    out_cb->on_line_params = serial_cb_on_line_params;
+    out_cb->send_break     = serial_cb_send_break;
 }
 
 void serial_host_set_modem_bits(Xl1200SerialHost *sh, uint8_t ch, uint8_t bits) {
@@ -1432,5 +1908,21 @@ void serial_host_get_status(const Xl1200SerialHost *sh, uint8_t ch,
     out->rx_bytes    = c->rx_bytes;
     out->tx_frames   = c->tx_frames;
     out->rx_frames   = c->rx_frames;
+    {
+        uint32_t cfg = (uint32_t)atomic_load_explicit(&c->pending_line_cfg, memory_order_acquire);
+        if ((cfg & UINT32_C(0x80000000)) != 0U) {
+            out->line_params.baud         = (uint32_t)atomic_load_explicit(&c->pending_baud, memory_order_acquire);
+            out->line_params.data_bits    = (uint8_t)(cfg & 0x0FU);
+            out->line_params.parity       = (uint8_t)((cfg >> 4) & 0x0FU);
+            out->line_params.stop_bits_x2 = (uint8_t)((cfg >> 8) & 0x0FU);
+            out->line_params.proto        = (uint8_t)((cfg >> 12) & 0x0FU);
+            out->line_params.rts_cts      = ((cfg >> 16) & 1U) != 0U;
+            out->has_line_params          = true;
+        } else if (c->has_line_params) {
+            out->line_params     = c->line_params;
+            out->has_line_params = true;
+        }
+    }
+    copy_str(out->pty_path, sizeof(out->pty_path), c->pty_slave_path);
     copy_str(out->last_error, sizeof(out->last_error), c->last_error);
 }

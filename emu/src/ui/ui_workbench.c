@@ -297,8 +297,6 @@ void wb_sync_setup_from_cfg(UiWorkbench *wb) {
     wb->chk_color_primary = (c->vme_framethrower && c->color_primary) ? 1 : 0;
     wb->setup_ft_boards = (c->framethrower_boards == 1U) ? 1
                           : (c->framethrower_boards == 4U) ? 4 : 0;
-    wb->setup_ft_mode = (c->framethrower_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
-                                                                   : (int)FT_MODE_AUTO;
     wb->chk_ft_strict = c->framethrower_strict ? 1 : 0;
     wb->chk_ft_fpu = c->framethrower_fpu ? 1 : 0;
     wb->setup_ft_avp_mask = c->framethrower_avp_mask;
@@ -326,6 +324,57 @@ void wb_sync_setup_from_cfg(UiWorkbench *wb) {
         wb->setup_esdi[i] = c->esdi[i];
         wb->setup_io1_esdi[i] = c->io1_esdi[i];
     }
+    wb->setup_net_mode = (int)c->net_mode;
+    snprintf(wb->buf_net_ifname, sizeof(wb->buf_net_ifname), "%s", c->net_ifname);
+    snprintf(wb->buf_net_cidr, sizeof(wb->buf_net_cidr), "%s",
+             c->net_cidr[0] ? c->net_cidr : "10.0.2.0/24");
+    snprintf(wb->buf_net_chaos, sizeof(wb->buf_net_chaos), "%s", c->net_chaos_addr);
+    for (size_t ei = 0U; ei < 2U; ei++) {
+        char *sp = (ei == 0U) ? wb->buf_eth1_spec : wb->buf_eth2_spec;
+        size_t sp_cap = (ei == 0U) ? sizeof(wb->buf_eth1_spec) : sizeof(wb->buf_eth2_spec);
+        char *mp = (ei == 0U) ? wb->buf_eth1_mac : wb->buf_eth2_mac;
+        size_t mp_cap = (ei == 0U) ? sizeof(wb->buf_eth1_mac) : sizeof(wb->buf_eth2_mac);
+        const EmuMachineExtraNetCfg *en = &c->extra_net[ei];
+        if (en->net_mode == ETH_BACKEND_USER) {
+            if (en->net_chaos_addr[0]) {
+                snprintf(sp, sp_cap, "user+chaos:%.127s", en->net_chaos_addr);
+            } else {
+                snprintf(sp, sp_cap, "user");
+            }
+        } else if (en->net_mode == ETH_BACKEND_TAP) {
+            snprintf(sp, sp_cap, "tap:%.63s", en->net_ifname);
+        } else if (en->net_mode == ETH_BACKEND_PACKET) {
+            snprintf(sp, sp_cap, "veth:%.63s", en->net_ifname);
+        } else if (en->net_mode == ETH_BACKEND_PCAP) {
+            snprintf(sp, sp_cap, "pcap:%.63s", en->net_ifname);
+        } else if (en->net_mode == ETH_BACKEND_CHAOS) {
+            snprintf(sp, sp_cap, "chaos:%.127s",
+                     en->net_chaos_addr[0] ? en->net_chaos_addr : "127.0.0.1:42042");
+        } else {
+            snprintf(sp, sp_cap, "none");
+        }
+        if (en->has_custom_mac) {
+            snprintf(mp, mp_cap, "%02X:%02X:%02X:%02X:%02X:%02X",
+                     (unsigned)en->mac[0], (unsigned)en->mac[1], (unsigned)en->mac[2],
+                     (unsigned)en->mac[3], (unsigned)en->mac[4], (unsigned)en->mac[5]);
+        } else {
+            mp[0] = '\0';
+        }
+    }
+    snprintf(wb->buf_serial_a, sizeof(wb->buf_serial_a), "%s",
+             c->serial_a[0] ? c->serial_a : "none");
+    snprintf(wb->buf_serial_b, sizeof(wb->buf_serial_b), "%s",
+             c->serial_b[0] ? c->serial_b : "none");
+    snprintf(wb->buf_serial_console, sizeof(wb->buf_serial_console), "%s",
+             c->serial_console[0] ? c->serial_console : "none");
+    snprintf(wb->buf_serial_io1_a, sizeof(wb->buf_serial_io1_a), "%s",
+             c->serial_io1_a[0] ? c->serial_io1_a : "none");
+    snprintf(wb->buf_serial_io1_b, sizeof(wb->buf_serial_io1_b), "%s",
+             c->serial_io1_b[0] ? c->serial_io1_b : "none");
+    snprintf(wb->buf_serial_io2_a, sizeof(wb->buf_serial_io2_a), "%s",
+             c->serial_io2_a[0] ? c->serial_io2_a : "none");
+    snprintf(wb->buf_serial_io2_b, sizeof(wb->buf_serial_io2_b), "%s",
+             c->serial_io2_b[0] ? c->serial_io2_b : "none");
     wb->setup_staged = true;
 }
 
@@ -405,8 +454,7 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
     c->color_primary = (c->vme_framethrower && wb->chk_color_primary != 0);
     c->framethrower_boards = (wb->setup_ft_boards == 1) ? 1U
                              : (wb->setup_ft_boards == 4) ? 4U : 0U;
-    c->framethrower_mode = (wb->setup_ft_mode == (int)FT_MODE_LLE) ? (int)FT_MODE_LLE
-                                                                   : (int)FT_MODE_AUTO;
+    c->framethrower_mode = (int)FT_MODE_AUTO;
     c->framethrower_strict = (wb->chk_ft_strict != 0);
     c->framethrower_fpu = (wb->chk_ft_fpu != 0);
     c->framethrower_avp_mask = wb->setup_ft_avp_mask;
@@ -489,6 +537,58 @@ void wb_stage_setup_to_cfg(UiWorkbench *wb) {
         c->io_boards = 2U;
         wb->setup_io_boards = 2;
     }
+    c->net_mode = (EthBackendKind)wb->setup_net_mode;
+    snprintf(c->net_ifname, sizeof(c->net_ifname), "%s", wb->buf_net_ifname);
+    snprintf(c->net_cidr, sizeof(c->net_cidr), "%s", wb->buf_net_cidr);
+    snprintf(c->net_chaos_addr, sizeof(c->net_chaos_addr), "%s", wb->buf_net_chaos);
+    for (size_t ei = 0U; ei < 2U; ei++) {
+        const char *es = (ei == 0U) ? wb->buf_eth1_spec : wb->buf_eth2_spec;
+        const char *ms = (ei == 0U) ? wb->buf_eth1_mac : wb->buf_eth2_mac;
+        EmuMachineExtraNetCfg *en = &c->extra_net[ei];
+        en->net_ifname[0] = '\0';
+        en->net_chaos_addr[0] = '\0';
+        if (!es || es[0] == '\0' || strcmp(es, "none") == 0) {
+            en->net_mode = ETH_BACKEND_NONE;
+        } else if (strcmp(es, "user") == 0 || strcmp(es, "slirp") == 0) {
+            en->net_mode = ETH_BACKEND_USER;
+        } else if (strncmp(es, "user+chaos:", 11) == 0 && es[11] != '\0') {
+            en->net_mode = ETH_BACKEND_USER;
+            snprintf(en->net_chaos_addr, sizeof(en->net_chaos_addr), "%.127s", es + 11);
+        } else if (strncmp(es, "tap:", 4) == 0 && es[4] != '\0') {
+            en->net_mode = ETH_BACKEND_TAP;
+            snprintf(en->net_ifname, sizeof(en->net_ifname), "%.63s", es + 4);
+        } else if (strncmp(es, "veth:", 5) == 0 && es[5] != '\0') {
+            en->net_mode = ETH_BACKEND_PACKET;
+            snprintf(en->net_ifname, sizeof(en->net_ifname), "%.63s", es + 5);
+        } else if (strncmp(es, "pcap:", 5) == 0 && es[5] != '\0') {
+            en->net_mode = ETH_BACKEND_PCAP;
+            snprintf(en->net_ifname, sizeof(en->net_ifname), "%.63s", es + 5);
+        } else if (strncmp(es, "chaos:", 6) == 0 && es[6] != '\0') {
+            en->net_mode = ETH_BACKEND_CHAOS;
+            snprintf(en->net_chaos_addr, sizeof(en->net_chaos_addr), "%.127s", es + 6);
+        } else {
+            en->net_mode = ETH_BACKEND_NONE;
+        }
+        uint8_t pm[6];
+        if (ms && ms[0] != '\0' && parse_mac_str(ms, pm)) {
+            memcpy(en->mac, pm, 6U);
+            en->has_custom_mac = true;
+        } else {
+            en->has_custom_mac = false;
+        }
+    }
+    snprintf(c->serial_a, sizeof(c->serial_a), "%s", wb->buf_serial_a[0] ? wb->buf_serial_a : "none");
+    snprintf(c->serial_b, sizeof(c->serial_b), "%s", wb->buf_serial_b[0] ? wb->buf_serial_b : "none");
+    snprintf(c->serial_console, sizeof(c->serial_console), "%s",
+             wb->buf_serial_console[0] ? wb->buf_serial_console : "none");
+    snprintf(c->serial_io1_a, sizeof(c->serial_io1_a), "%s",
+             wb->buf_serial_io1_a[0] ? wb->buf_serial_io1_a : "none");
+    snprintf(c->serial_io1_b, sizeof(c->serial_io1_b), "%s",
+             wb->buf_serial_io1_b[0] ? wb->buf_serial_io1_b : "none");
+    snprintf(c->serial_io2_a, sizeof(c->serial_io2_a), "%s",
+             wb->buf_serial_io2_a[0] ? wb->buf_serial_io2_a : "none");
+    snprintf(c->serial_io2_b, sizeof(c->serial_io2_b), "%s",
+             wb->buf_serial_io2_b[0] ? wb->buf_serial_io2_b : "none");
     c->has_machine_def = true;
 }
 
@@ -858,6 +958,14 @@ static bool wb_serial_term_attach(void *ctx, uint8_t ch, char *err_buf, size_t e
             snprintf(wb->host.cfg->serial_b, sizeof(wb->host.cfg->serial_b), "terminal");
         } else if (ch == XL1200_SERIAL_CH_CONSOLE) {
             snprintf(wb->host.cfg->serial_console, sizeof(wb->host.cfg->serial_console), "terminal");
+        } else if (ch == XL1200_SERIAL_CH_IO1_A) {
+            snprintf(wb->host.cfg->serial_io1_a, sizeof(wb->host.cfg->serial_io1_a), "terminal");
+        } else if (ch == XL1200_SERIAL_CH_IO1_B) {
+            snprintf(wb->host.cfg->serial_io1_b, sizeof(wb->host.cfg->serial_io1_b), "terminal");
+        } else if (ch == XL1200_SERIAL_CH_IO2_A) {
+            snprintf(wb->host.cfg->serial_io2_a, sizeof(wb->host.cfg->serial_io2_a), "terminal");
+        } else if (ch == XL1200_SERIAL_CH_IO2_B) {
+            snprintf(wb->host.cfg->serial_io2_b, sizeof(wb->host.cfg->serial_io2_b), "terminal");
         }
     }
     return ok;

@@ -1127,16 +1127,23 @@ bool handle_cmd_serial(const DebugCtlSink *sink, DebugCtlServer *srv, const char
         p++;
     }
 
+    static const char *const k_ch_names[XL1200_SERIAL_NUM_CHANNELS] = {
+        "a", "b", "console", "io1-a", "io1-b", "io2-a", "io2-b"
+    };
+
     if (schan[0] == '\0' || strcmp(schan, "status") == 0) {
         for (uint8_t ch = 0U; ch < XL1200_SERIAL_NUM_CHANNELS; ch++) {
             Xl1200SerialChannelStatus st;
             serial_host_get_status(sh, ch, &st);
             if (!send_fmt(sink,
-                          "  ch=%c mode=%u connected=%s port=%u modem=0x%02X tx=%" PRIu64 " rx=%" PRIu64 " spec=%s\n",
-                          ch == 0U ? 'a' : 'b', (unsigned)st.mode,
+                          "  ch=%s mode=%u connected=%s port=%u modem=0x%02X baud=%u tx=%" PRIu64 " rx=%" PRIu64 " spec=%s%s%s\n",
+                          k_ch_names[ch], (unsigned)st.mode,
                           st.connected ? "true" : "false", (unsigned)st.bound_port,
-                          (unsigned)st.dcd_cts_dsr, st.tx_bytes, st.rx_bytes,
-                          st.spec[0] != '\0' ? st.spec : "none")) {
+                          (unsigned)st.dcd_cts_dsr, (unsigned)st.line_params.baud,
+                          st.tx_bytes, st.rx_bytes,
+                          st.spec[0] != '\0' ? st.spec : "none",
+                          st.pty_path[0] != '\0' ? " pty=" : "",
+                          st.pty_path[0] != '\0' ? st.pty_path : "")) {
                 return false;
             }
         }
@@ -1148,19 +1155,32 @@ bool handle_cmd_serial(const DebugCtlSink *sink, DebugCtlServer *srv, const char
         ch = 0U;
     } else if (strcmp(schan, "b") == 0 || strcmp(schan, "B") == 0 || strcmp(schan, "1") == 0) {
         ch = 1U;
+    } else if (strcmp(schan, "console") == 0 || strcmp(schan, "c") == 0 || strcmp(schan, "2") == 0) {
+        ch = 2U;
+    } else if (strcmp(schan, "io1-a") == 0 || strcmp(schan, "3") == 0) {
+        ch = 3U;
+    } else if (strcmp(schan, "io1-b") == 0 || strcmp(schan, "4") == 0) {
+        ch = 4U;
+    } else if (strcmp(schan, "io2-a") == 0 || strcmp(schan, "5") == 0) {
+        ch = 5U;
+    } else if (strcmp(schan, "io2-b") == 0 || strcmp(schan, "6") == 0) {
+        ch = 6U;
     } else {
-        return send_fmt(sink, "ERR serial channel must be a|b|status\n");
+        return send_fmt(sink, "ERR serial channel must be a|b|console|io1-a|io1-b|io2-a|io2-b|status\n");
     }
 
     if (*p == '\0') {
         Xl1200SerialChannelStatus st;
         serial_host_get_status(sh, ch, &st);
         return send_fmt(sink,
-                        "OK serial ch=%c mode=%u connected=%s port=%u modem=0x%02X tx=%" PRIu64 " rx=%" PRIu64 " spec=%s\n",
-                        ch == 0U ? 'a' : 'b', (unsigned)st.mode,
+                        "OK serial ch=%s mode=%u connected=%s port=%u modem=0x%02X baud=%u tx=%" PRIu64 " rx=%" PRIu64 " spec=%s%s%s\n",
+                        k_ch_names[ch], (unsigned)st.mode,
                         st.connected ? "true" : "false", (unsigned)st.bound_port,
-                        (unsigned)st.dcd_cts_dsr, st.tx_bytes, st.rx_bytes,
-                        st.spec[0] != '\0' ? st.spec : "none");
+                        (unsigned)st.dcd_cts_dsr, (unsigned)st.line_params.baud,
+                        st.tx_bytes, st.rx_bytes,
+                        st.spec[0] != '\0' ? st.spec : "none",
+                        st.pty_path[0] != '\0' ? " pty=" : "",
+                        st.pty_path[0] != '\0' ? st.pty_path : "");
     }
 
     char err_buf[256] = {0};
@@ -1169,9 +1189,11 @@ bool handle_cmd_serial(const DebugCtlSink *sink, DebugCtlServer *srv, const char
     }
     Xl1200SerialChannelStatus st;
     serial_host_get_status(sh, ch, &st);
-    return send_fmt(sink, "OK serial ch=%c mode=%u port=%u spec=%s\n",
-                    ch == 0U ? 'a' : 'b', (unsigned)st.mode,
-                    (unsigned)st.bound_port, st.spec[0] != '\0' ? st.spec : "none");
+    return send_fmt(sink, "OK serial ch=%s mode=%u port=%u spec=%s%s%s\n",
+                    k_ch_names[ch], (unsigned)st.mode,
+                    (unsigned)st.bound_port, st.spec[0] != '\0' ? st.spec : "none",
+                    st.pty_path[0] != '\0' ? " pty=" : "",
+                    st.pty_path[0] != '\0' ? st.pty_path : "");
 }
 
 bool handle_cmd_keymap(const DebugCtlSink *sink, MerlinBoard *board, const char *rest) {

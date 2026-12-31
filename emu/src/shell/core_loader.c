@@ -13,7 +13,7 @@
 #include "emu_os.h"
 #include "ivory_core_api.h"
 
-_Static_assert(IVORY_CORE_ABI_VERSION == 7U, "core_loader expects Ivory Core ABI v7");
+_Static_assert(IVORY_CORE_ABI_VERSION == 8U, "core_loader expects Ivory Core ABI v8");
 
 #include <errno.h>
 #include <stdarg.h>

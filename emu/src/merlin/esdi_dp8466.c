@@ -1089,3 +1089,206 @@ void esdi_dp8466_write(MerlinEsdi *esdi, uint32_t board_off, uint32_t value,
         break;
     }
 }
+
+#define ESDI_SNAP_MAGIC   UINT32_C(0x49445345) /* "ESDI" LE */
+#define ESDI_SNAP_VERSION 1U
+
+typedef struct EsdiDriveWireState {
+    uint16_t cur_cyl;
+    uint16_t status_reg;
+    uint8_t  track_offset;
+    uint8_t  flags; /* bit0=ready,1=attention,2=cmd_complete,3=status_pending,4=xfer_ack,5=status_line */
+    uint8_t  cmd_bits_rx;
+    uint8_t  status_bits_left;
+    uint32_t cmd_shift;
+    uint32_t status_shift;
+} EsdiDriveWireState;
+
+size_t esdi_dp8466_save_state(const MerlinEsdi *esdi, uint8_t *buf, size_t cap) {
+    if (!esdi) {
+        return 0U;
+    }
+    /* Compute size: header(8) + regs(64) + 8*u32(32) + irqs(4) + 7*EsdiDriveWireState + overlays */
+    size_t hdr_size = 8U + MERLIN_ESDI_DP8466_REGS + 32U + 4U +
+                      (size_t)MERLIN_ESDI_MAX_DRIVES * sizeof(EsdiDriveWireState);
+    size_t total = hdr_size;
+    for (uint32_t id = 1U; id <= MERLIN_ESDI_MAX_DRIVES; id++) {
+        const EsdiDrive *d = &esdi->drives[id];
+        total += 4U; /* overlay block count */
+        if (d->attached && d->overlay.enabled && d->overlay.count > 0U && d->overlay.table != NULL) {
+            for (uint32_t i = 0U; i < d->overlay.cap; i++) {
+                if (d->overlay.table[i].state == 1U && d->overlay.table[i].data != NULL) {
+                    total += 12U + (size_t)d->overlay.block_size;
+                }
+            }
+        }
+    }
+    if (!buf) {
+        return total;
+    }
+    if (cap < total) {
+        return 0U;
+    }
+    size_t pos = 0U;
+    merlin_ovl_put_le32(buf + pos, ESDI_SNAP_MAGIC); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, ESDI_SNAP_VERSION); pos += 4U;
+    memcpy(buf + pos, esdi->dp8466, MERLIN_ESDI_DP8466_REGS); pos += MERLIN_ESDI_DP8466_REGS;
+    merlin_ovl_put_le32(buf + pos, esdi->ctrl_reg); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->iface_reg); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->head_sel); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->start_wrap); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->overrun_reg); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->trigger_reg); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->dma_ptr); pos += 4U;
+    merlin_ovl_put_le32(buf + pos, esdi->index_pulse_div); pos += 4U;
+    buf[pos++] = esdi->irq_controller ? 1U : 0U;
+    buf[pos++] = esdi->irq_trigger ? 1U : 0U;
+    buf[pos++] = esdi->irq_overrun ? 1U : 0U;
+    buf[pos++] = esdi->irq_cable ? 1U : 0U;
+
+    for (uint32_t id = 1U; id <= MERLIN_ESDI_MAX_DRIVES; id++) {
+        const EsdiDrive *d = &esdi->drives[id];
+        EsdiDriveWireState ws;
+        memset(&ws, 0, sizeof(ws));
+        ws.cur_cyl = d->cur_cyl;
+        ws.status_reg = d->status_reg;
+        ws.track_offset = d->track_offset;
+        ws.flags = (uint8_t)((d->ready ? 1U : 0U) |
+                             (d->attention ? 2U : 0U) |
+                             (d->command_complete ? 4U : 0U) |
+                             (d->status_pending ? 8U : 0U) |
+                             (d->xfer_ack ? 16U : 0U) |
+                             (d->status_line ? 32U : 0U));
+        ws.cmd_bits_rx = d->cmd_bits_rx;
+        ws.status_bits_left = d->status_bits_left;
+        ws.cmd_shift = d->cmd_shift;
+        ws.status_shift = d->status_shift;
+        memcpy(buf + pos, &ws, sizeof(ws));
+        pos += sizeof(ws);
+    }
+
+    for (uint32_t id = 1U; id <= MERLIN_ESDI_MAX_DRIVES; id++) {
+        const EsdiDrive *d = &esdi->drives[id];
+        uint32_t cnt = (d->attached && d->overlay.enabled && d->overlay.table != NULL)
+                           ? d->overlay.count : 0U;
+        merlin_ovl_put_le32(buf + pos, cnt); pos += 4U;
+        if (cnt > 0U) {
+            for (uint32_t i = 0U; i < d->overlay.cap; i++) {
+                if (d->overlay.table[i].state == 1U && d->overlay.table[i].data != NULL) {
+                    merlin_ovl_put_le64(buf + pos, d->overlay.table[i].lba); pos += 8U;
+                    merlin_ovl_put_le32(buf + pos, d->overlay.block_size); pos += 4U;
+                    memcpy(buf + pos, d->overlay.table[i].data, d->overlay.block_size);
+                    pos += d->overlay.block_size;
+                }
+            }
+        }
+    }
+    return pos;
+}
+
+IvoryStatus esdi_dp8466_load_state(MerlinEsdi *esdi, const uint8_t *buf, size_t len) {
+    if (!esdi || !buf) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    size_t hdr_size = 8U + MERLIN_ESDI_DP8466_REGS + 32U + 4U +
+                      (size_t)MERLIN_ESDI_MAX_DRIVES * sizeof(EsdiDriveWireState);
+    if (len < hdr_size) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (merlin_ovl_get_le32(buf) != ESDI_SNAP_MAGIC ||
+        merlin_ovl_get_le32(buf + 4U) != ESDI_SNAP_VERSION) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    size_t pos = 8U;
+    memcpy(esdi->dp8466, buf + pos, MERLIN_ESDI_DP8466_REGS); pos += MERLIN_ESDI_DP8466_REGS;
+    esdi->ctrl_reg        = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->iface_reg       = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->head_sel        = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->start_wrap      = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->overrun_reg     = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->trigger_reg     = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->dma_ptr         = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->index_pulse_div = merlin_ovl_get_le32(buf + pos); pos += 4U;
+    esdi->irq_controller  = buf[pos++] != 0U;
+    esdi->irq_trigger     = buf[pos++] != 0U;
+    esdi->irq_overrun     = buf[pos++] != 0U;
+    esdi->irq_cable       = buf[pos++] != 0U;
+
+    for (uint32_t id = 1U; id <= MERLIN_ESDI_MAX_DRIVES; id++) {
+        EsdiDrive *d = &esdi->drives[id];
+        EsdiDriveWireState ws;
+        memcpy(&ws, buf + pos, sizeof(ws));
+        pos += sizeof(ws);
+        d->cur_cyl          = ws.cur_cyl;
+        d->status_reg       = ws.status_reg;
+        d->track_offset     = ws.track_offset;
+        d->ready            = (ws.flags & 1U) != 0U;
+        d->attention        = (ws.flags & 2U) != 0U;
+        d->command_complete = (ws.flags & 4U) != 0U;
+        d->status_pending   = (ws.flags & 8U) != 0U;
+        d->xfer_ack         = (ws.flags & 16U) != 0U;
+        d->status_line      = (ws.flags & 32U) != 0U;
+        d->cmd_bits_rx      = ws.cmd_bits_rx;
+        d->status_bits_left = ws.status_bits_left;
+        d->cmd_shift        = ws.cmd_shift;
+        d->status_shift     = ws.status_shift;
+    }
+
+    for (uint32_t id = 1U; id <= MERLIN_ESDI_MAX_DRIVES; id++) {
+        if (pos + 4U > len) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        uint32_t cnt = merlin_ovl_get_le32(buf + pos); pos += 4U;
+        EsdiDrive *d = &esdi->drives[id];
+        if (cnt > 65536U) {
+            return IVORY_ERR_INVALID_ARG;
+        }
+        if (d->attached && d->overlay.enabled) {
+            ScsiOverlayBlock *blocks = NULL;
+            if (cnt > 0U) {
+                blocks = (ScsiOverlayBlock *)calloc(cnt, sizeof(ScsiOverlayBlock));
+                if (!blocks) {
+                    return IVORY_ERR_OOM;
+                }
+            }
+            for (uint32_t b = 0U; b < cnt; b++) {
+                if (pos + 12U > len) {
+                    free(blocks);
+                    return IVORY_ERR_INVALID_ARG;
+                }
+                uint64_t lba = 0U;
+                for (uint32_t k = 0U; k < 8U; k++) {
+                    lba |= ((uint64_t)buf[pos + k] << (k * 8U));
+                }
+                pos += 8U;
+                uint32_t bsz = merlin_ovl_get_le32(buf + pos); pos += 4U;
+                if (bsz == 0U || bsz > 65536U || pos + bsz > len) {
+                    free(blocks);
+                    return IVORY_ERR_INVALID_ARG;
+                }
+                blocks[b].lba = lba;
+                blocks[b].block_size = bsz;
+                blocks[b].data = (uint8_t *)(buf + pos);
+                pos += bsz;
+            }
+            IvoryStatus st = merlin_overlay_import(&d->overlay, blocks, cnt, &k_esdi_ovl_fmt);
+            free(blocks);
+            if (st != IVORY_OK) {
+                return st;
+            }
+        } else {
+            for (uint32_t b = 0U; b < cnt; b++) {
+                if (pos + 12U > len) {
+                    return IVORY_ERR_INVALID_ARG;
+                }
+                pos += 8U;
+                uint32_t bsz = merlin_ovl_get_le32(buf + pos); pos += 4U;
+                if (bsz == 0U || bsz > 65536U || pos + bsz > len) {
+                    return IVORY_ERR_INVALID_ARG;
+                }
+                pos += bsz;
+            }
+        }
+    }
+    return IVORY_OK;
+}

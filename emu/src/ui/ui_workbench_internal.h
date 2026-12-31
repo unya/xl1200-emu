@@ -115,7 +115,7 @@ struct UiWorkbench {
     uint32_t         frame_counter;
 
     /* Machine Setup staging buffers */
-    int              setup_tab; /* 0 = Identity & NVRAM, 1 = Firmware & Memory, 2 = Disks & Storage */
+    int              setup_tab; /* 0 = Identity & NVRAM, 1 = Firmware & Memory, 2 = Disks & Storage, 3 = Net & Serial */
     bool             setup_staged;
     char             buf_machine_name[128];
     char             buf_main_serial[32];
@@ -144,7 +144,6 @@ struct UiWorkbench {
     int              chk_vme_framethrower;
     int              chk_color_primary;
     int              setup_ft_boards;
-    int              setup_ft_mode;
     int              chk_ft_strict;
     int              chk_ft_fpu;
     uint8_t          setup_ft_avp_mask;
@@ -165,6 +164,23 @@ struct UiWorkbench {
     EmuMachineScsiCfg setup_esdi[EMU_MACHINE_MAX_ESDI];
     EmuMachineScsiCfg setup_io1_scsi[EMU_MACHINE_MAX_SCSI];
     EmuMachineScsiCfg setup_io1_esdi[EMU_MACHINE_MAX_ESDI];
+
+    /* Net & Serial tab staging buffers */
+    int              setup_net_mode; /* EthBackendKind */
+    char             buf_net_ifname[64];
+    char             buf_net_cidr[64];
+    char             buf_net_chaos[128];
+    char             buf_eth1_spec[192];
+    char             buf_eth1_mac[32];
+    char             buf_eth2_spec[192];
+    char             buf_eth2_mac[32];
+    char             buf_serial_a[256];
+    char             buf_serial_b[256];
+    char             buf_serial_console[256];
+    char             buf_serial_io1_a[256];
+    char             buf_serial_io1_b[256];
+    char             buf_serial_io2_a[256];
+    char             buf_serial_io2_b[256];
 
     /* Overflow queue for long clipboard pastes / IME text (>31B microui input_text limit) */
     char             pending_text[512];

@@ -44,13 +44,19 @@
 
 #define DUSCC_REG_CMR1            0x00U /* Channel Mode Register 1            */
 #define DUSCC_REG_CMR2            0x01U /* Channel Mode Register 2            */
+#define DUSCC_REG_S1R             0x02U /* SYN 1 / Secondary Address 1        */
+#define DUSCC_REG_S2R             0x03U /* SYN 2 / Secondary Address 2        */
 #define DUSCC_REG_TPR             0x04U /* Transmitter Parameter Register     */
+#define DUSCC_REG_TTR             0x05U /* Transmitter Timing Register        */
 #define DUSCC_REG_RPR             0x06U /* Receiver Parameter Register        */
+#define DUSCC_REG_RTR             0x07U /* Receiver Timing Register           */
 #define DUSCC_REG_CTPRH           0x08U /* Counter/Timer Preset High          */
 #define DUSCC_REG_CTPRL           0x09U /* Counter/Timer Preset Low           */
+#define DUSCC_REG_CTCR            0x0AU /* Counter/Timer Control Register     */
 #define DUSCC_REG_OMR             0x0BU /* Output and Miscellaneous Register  */
 #define DUSCC_REG_CTH             0x0CU /* Counter/Timer High                 */
 #define DUSCC_REG_CTL             0x0DU /* Counter/Timer Low                  */
+#define DUSCC_REG_PCR             0x0EU /* Pin Configuration Register         */
 #define DUSCC_REG_CCR             0x0FU /* Channel Command Register           */
 #define DUSCC_REG_TXFIFO          0x10U /* Transmitter FIFO (0x10..0x13)      */
 #define DUSCC_REG_RXFIFO          0x14U /* Receiver FIFO (0x14..0x17)         */
@@ -64,6 +70,12 @@
 #define DUSCC_REG_IVRM            0x3EU /* Interrupt Vector Modified (shared) */
 
 #define DUSCC_TPR_TEOM_ON_DONE    0x10U /* TPR<4> :teom-on-zero-done          */
+#define DUSCC_TPR_TX_RTS_CTRL     0x08U /* TPR<3> :tx-rts-control             */
+#define DUSCC_TPR_CTS_ENABLE_TX   0x04U /* TPR<2> :cts-enable-tx              */
+#define DUSCC_RPR_SYN_STRIP       0x80U /* RPR<7> :syn-strip (COP)            */
+#define DUSCC_RPR_FCS_TO_FIFO     0x40U /* RPR<6> :fcs-to-fifo (BOP/COP)      */
+#define DUSCC_RPR_ALL_PARTY       0x08U /* RPR<3> :all-party-address (BOP)    */
+#define DUSCC_RPR_DCD_ENABLE_RX   0x04U /* RPR<2> :dcd-enable-rx              */
 #define DUSCC_OMR_RTS             0x01U /* OMR<0> :rts                        */
 
 #define DUSCC_GSR_RXRDY_A         0x01U
@@ -75,12 +87,17 @@
 #define DUSCC_GSR_STATUS_B        0x40U
 #define DUSCC_GSR_EXT_CT_B        0x80U
 
-#define DUSCC_RSR_EOM_DETECT      0x80U /* RSR<7> :eom-detect (sync/BOP)      */
+#define DUSCC_RSR_EOM_DETECT      0x80U /* RSR<7> :eom-detect (sync/BOP/COP)  */
 #define DUSCC_RSR_ABORT_DETECT    0x40U /* RSR<6> :abort-detect (BOP)         */
+#define DUSCC_RSR_OVERRUN         0x20U /* RSR<5> :overrun-error              */
+#define DUSCC_RSR_SYN_FLAG_DETECT 0x04U /* RSR<2> :syn-detect / :flag-detect  */
+#define DUSCC_RSR_CRC_ERROR       0x02U /* RSR<1> :crc-error (sync)           */
 #define DUSCC_TRSR_TX_EMPTY       0x80U
+#define DUSCC_TRSR_LOOP_SENDING   0x40U /* TRSR<6> :loop-sending (BOP loop)   */
 #define DUSCC_TRSR_FRAME_COMPLETE 0x20U /* TRSR<5> :frame-complete (sync/BOP) */
-#define DUSCC_TRSR_SEND_SOM_ACK   0x10U /* TRSR<4> :send-som-abort-ack        */
+#define DUSCC_TRSR_SEND_SOM_ACK   0x10U /* TRSR<4> :send-som-abort-ack / brk  */
 #define DUSCC_ICTSR_CT_RUNNING    0x80U
+#define DUSCC_ICTSR_CT_ZERO       0x40U /* ICTSR<6> :c-t-zero-count (W1C)     */
 #define DUSCC_ICTSR_DELTA_DCD     0x20U /* ICTSR<5> :delta-dcd (W1C)          */
 #define DUSCC_ICTSR_DELTA_CTS     0x10U /* ICTSR<4> :delta-cts-lc (W1C)       */
 #define DUSCC_ICTSR_EVENT_MASK    0x70U /* C/T zero count + delta DCD/CTS     */
@@ -103,12 +120,15 @@
 
 /* DUSCC CCR commands (channel-defs.lisp:466-494) */
 #define DUSCC_CMD_XMIT_RESET      0x00U
+#define DUSCC_CMD_XMIT_RESET_CRC  0x01U
 #define DUSCC_CMD_XMIT_ENABLE     0x02U
 #define DUSCC_CMD_XMIT_DISABLE    0x03U
 #define DUSCC_CMD_XMIT_SOM        0x04U
 #define DUSCC_CMD_XMIT_SOM_PAD    0x05U
 #define DUSCC_CMD_XMIT_EOM        0x06U
 #define DUSCC_CMD_XMIT_ABORT      0x07U
+#define DUSCC_CMD_XMIT_GO_ON_LOOP 0x0BU
+#define DUSCC_CMD_XMIT_GO_OFF_LOOP 0x0CU
 #define DUSCC_CMD_RECV_RESET      0x40U
 #define DUSCC_CMD_RECV_ENABLE     0x42U
 #define DUSCC_CMD_RECV_DISABLE    0x43U
@@ -160,8 +180,11 @@
 #define CONSOLE_FLAG_CMR1_WRITTEN_A 0x08U
 #define CONSOLE_FLAG_CMR1_WRITTEN_B 0x10U
 
-/* Heap-allocated HDLC/SLB extended state (stored in MerlinBoard.serial_ext) */
+/* Heap-allocated HDLC/COP/SLB/C-T extended state (stored in MerlinBoard.serial_ext
+ * or MerlinIoBoard.serial_ext). */
 #define DUSCC_HDLC_MAX_FRAME      4096U
+#define DUSCC_SEXT_SNAP_MAGIC     UINT32_C(0x54584553) /* "SEXT" LE */
+#define DUSCC_SEXT_SNAP_VERSION   1U
 
 typedef struct ConsoleSerialExt {
     uint8_t  hdlc_tx_buf[2][DUSCC_HDLC_MAX_FRAME];
@@ -172,6 +195,12 @@ typedef struct ConsoleSerialExt {
     bool     hdlc_rx_pending[2];
     uint8_t  slb_serial_params[4]; /* 0xC0..0xC3 param bytes */
     uint8_t  slb_modem_ctrl;       /* 0xA0..0xA3 bit0=DTR, bit1=RTS */
+    bool     tx_disabled[2];       /* Explicit CCR XMIT_DISABLE latch */
+    bool     rx_disabled[2];       /* Explicit CCR RECV_DISABLE latch */
+    bool     hdlc_loop_on[2];      /* BOP Loop mode active-on-loop */
+    uint64_t ct_accum_ns[2];       /* Sub-tick accumulator for DUSCC Counter/Timer */
+    Xl1200SerialLineParams last_params[3];
+    bool     last_params_valid[3];
 } ConsoleSerialExt;
 
 /* SLB 16-bit console input packet types (wired-console.lisp:275-283) */
@@ -446,26 +475,84 @@ static void slb_set_cmd_state(Xl1200Console *con, uint8_t st) {
                                    (st & SLB_CMD_STATE_MASK));
 }
 
-static bool duscc_is_bop_mode(const Xl1200Console *con, uint8_t ch) {
+static bool console_is_io_board_ext(const Xl1200Console *con) {
+    return (con != NULL && (con->audio_flags & XL1200_CONSOLE_FLAG_IO_BOARD_EXT) != 0U &&
+            con->sdl_handle != NULL);
+}
+
+static uint8_t console_host_ch(const Xl1200Console *con, uint8_t local_ch) {
+    if (console_is_io_board_ext(con)) {
+        const Xl1200ConsoleExtHost *host = (const Xl1200ConsoleExtHost *)con->sdl_handle;
+        return (uint8_t)(host->channel_base + (local_ch & 1U));
+    }
+    return local_ch;
+}
+
+static Xl1200SerialProto duscc_proto_mode(const Xl1200Console *con, uint8_t ch) {
     uint8_t idx = ch & 1U;
     uint8_t written_bit = (idx == 0U) ? CONSOLE_FLAG_CMR1_WRITTEN_A : CONSOLE_FLAG_CMR1_WRITTEN_B;
     if ((con->audio_flags & written_bit) == 0U) {
-        return false;
+        return XL1200_SERIAL_PROTO_ASYNC;
     }
     uint32_t ch_base = (idx == 0U) ? 0U : DUSCC_CHAN_BIT;
     uint8_t proto = con->duscc_regs[ch_base | DUSCC_REG_CMR1] & 0x07U;
-    return (proto == 0U || proto == 1U);
+    switch (proto) {
+    case 0U:
+    case 1U:
+        return XL1200_SERIAL_PROTO_BOP;
+    case 2U:
+    case 3U:
+        return XL1200_SERIAL_PROTO_LOOP;
+    case 4U:
+    case 5U:
+    case 6U:
+        return XL1200_SERIAL_PROTO_COP;
+    default:
+        return XL1200_SERIAL_PROTO_ASYNC;
+    }
+}
+
+static bool duscc_is_frame_mode(const Xl1200Console *con, uint8_t ch) {
+    return duscc_proto_mode(con, ch) != XL1200_SERIAL_PROTO_ASYNC;
+}
+
+static uint16_t duscc_compute_fcs(uint8_t fcs_sel, const uint8_t *data, size_t len) {
+    /* CMR2<2:0>: 4/5 = CRC-16 (poly 0xA001), 6/7 = CRC-CCITT (poly 0x8408) */
+    uint16_t init = ((fcs_sel & 1U) != 0U) ? 0xFFFFU : 0x0000U;
+    uint16_t poly = (fcs_sel >= 6U) ? 0x8408U : 0xA001U;
+    uint16_t crc = init;
+    for (size_t i = 0U; i < len; i++) {
+        crc ^= (uint16_t)data[i];
+        for (uint32_t b = 0U; b < 8U; b++) {
+            if ((crc & 1U) != 0U) {
+                crc = (uint16_t)((crc >> 1) ^ poly);
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    return ((fcs_sel & 1U) != 0U) ? (uint16_t)(~crc) : crc;
 }
 
 static const Xl1200SerialExtCallbacks *console_get_ext_cb(const Xl1200Console *con) {
-    if (!con || (con->audio_flags & XL1200_CONSOLE_FLAG_SERIAL_EXT_CB) == 0U) {
+    if (!con) {
+        return NULL;
+    }
+    if (console_is_io_board_ext(con)) {
+        const Xl1200ConsoleExtHost *host = (const Xl1200ConsoleExtHost *)con->sdl_handle;
+        return host->ext_cb;
+    }
+    if ((con->audio_flags & XL1200_CONSOLE_FLAG_SERIAL_EXT_CB) == 0U) {
         return NULL;
     }
     const MerlinBoard *board = (const MerlinBoard *)((const uint8_t *)con - offsetof(MerlinBoard, console));
     const Xl1200SerialExtCallbacks *cb = &board->serial_ext_cb;
     uintptr_t fn_bits = (uintptr_t)cb->set_modem_ctrl ^
                         (uintptr_t)cb->tx_frame ^
-                        (uintptr_t)cb->rx_frame;
+                        (uintptr_t)cb->rx_frame ^
+                        (uintptr_t)cb->on_line_params ^
+                        (uintptr_t)cb->send_break ^
+                        (uintptr_t)cb->tx_abort;
     if (cb->board_cookie != ((uintptr_t)board ^ fn_bits)) {
         return NULL;
     }
@@ -473,8 +560,21 @@ static const Xl1200SerialExtCallbacks *console_get_ext_cb(const Xl1200Console *c
 }
 
 static ConsoleSerialExt *console_get_ext_state(Xl1200Console *con, bool allocate) {
-    if (!con || (con->audio_flags & (XL1200_CONSOLE_FLAG_SERIAL_EXT_CB |
-                                     XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB)) == 0U) {
+    if (!con) {
+        return NULL;
+    }
+    if (console_is_io_board_ext(con)) {
+        Xl1200ConsoleExtHost *host = (Xl1200ConsoleExtHost *)con->sdl_handle;
+        if (host->ext_state_ptr == NULL) {
+            return NULL;
+        }
+        if (*host->ext_state_ptr == NULL && allocate) {
+            *host->ext_state_ptr = calloc(1U, sizeof(ConsoleSerialExt));
+        }
+        return (ConsoleSerialExt *)(*host->ext_state_ptr);
+    }
+    if ((con->audio_flags & (XL1200_CONSOLE_FLAG_SERIAL_EXT_CB |
+                             XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB)) == 0U) {
         return NULL;
     }
     MerlinBoard *board = (MerlinBoard *)((uint8_t *)con - offsetof(MerlinBoard, console));
@@ -482,6 +582,129 @@ static ConsoleSerialExt *console_get_ext_state(Xl1200Console *con, bool allocate
         board->serial_ext = calloc(1U, sizeof(ConsoleSerialExt));
     }
     return (ConsoleSerialExt *)board->serial_ext;
+}
+
+static const ConsoleSerialExt *console_get_ext_state_const(const Xl1200Console *con) {
+    if (!con) {
+        return NULL;
+    }
+    if (console_is_io_board_ext(con)) {
+        const Xl1200ConsoleExtHost *host = (const Xl1200ConsoleExtHost *)con->sdl_handle;
+        return (host->ext_state_ptr != NULL) ? (const ConsoleSerialExt *)(*host->ext_state_ptr) : NULL;
+    }
+    if ((con->audio_flags & (XL1200_CONSOLE_FLAG_SERIAL_EXT_CB |
+                             XL1200_CONSOLE_AUDIO_FLAG_BOARD_CB)) == 0U) {
+        return NULL;
+    }
+    const MerlinBoard *board = (const MerlinBoard *)((const uint8_t *)con - offsetof(MerlinBoard, console));
+    return (const ConsoleSerialExt *)board->serial_ext;
+}
+
+static void duscc_decode_line_params(const Xl1200Console *con, uint8_t ch,
+                                     Xl1200SerialLineParams *out) {
+    static const uint32_t k_baud_table[16] = {
+        50U, 75U, 110U, 134U, 150U, 200U, 300U, 600U,
+        1050U, 1200U, 2000U, 2400U, 4800U, 9600U, 19200U, 38400U
+    };
+    uint8_t idx = ch & 1U;
+    uint32_t ch_base = (idx == 0U) ? 0U : DUSCC_CHAN_BIT;
+    uint8_t cmr1 = con->duscc_regs[ch_base | DUSCC_REG_CMR1];
+    uint8_t tpr  = con->duscc_regs[ch_base | DUSCC_REG_TPR];
+    uint8_t ttr  = con->duscc_regs[ch_base | DUSCC_REG_TTR];
+    uint8_t rtr  = con->duscc_regs[ch_base | DUSCC_REG_RTR];
+
+    memset(out, 0, sizeof(*out));
+    out->proto = (uint8_t)duscc_proto_mode(con, idx);
+    /* BRG clock select: TTR<6:4> == 3 (:brg) or RTR<6:4> == 2 (:brg) */
+    uint8_t tclk = (uint8_t)((ttr >> 4) & 0x07U);
+    uint8_t rclk = (uint8_t)((rtr >> 4) & 0x07U);
+    if (tclk == 3U) {
+        out->baud = k_baud_table[ttr & 0x0FU];
+    } else if (rclk == 2U) {
+        out->baud = k_baud_table[rtr & 0x0FU];
+    } else {
+        out->baud = k_baud_table[ttr & 0x0FU];
+    }
+    out->data_bits = (uint8_t)(5U + (tpr & 0x03U));
+    if (out->proto == XL1200_SERIAL_PROTO_ASYNC || out->proto == XL1200_SERIAL_PROTO_COP) {
+        uint8_t pmode = (uint8_t)((cmr1 >> 3) & 0x03U);
+        bool podd = ((cmr1 & 0x20U) != 0U);
+        if (pmode == 2U) {
+            out->parity = podd ? (uint8_t)XL1200_SERIAL_PARITY_ODD : (uint8_t)XL1200_SERIAL_PARITY_EVEN;
+        } else if (pmode == 3U) {
+            out->parity = podd ? (uint8_t)XL1200_SERIAL_PARITY_MARK : (uint8_t)XL1200_SERIAL_PARITY_SPACE;
+        } else {
+            out->parity = (uint8_t)XL1200_SERIAL_PARITY_NONE;
+        }
+    } else {
+        out->parity = (uint8_t)XL1200_SERIAL_PARITY_NONE;
+    }
+    uint8_t sb_nib = (uint8_t)((tpr >> 4) & 0x0FU);
+    if (sb_nib >= 0x0FU) {
+        out->stop_bits_x2 = 4U; /* 2 stop bits */
+    } else if (sb_nib >= 0x08U) {
+        out->stop_bits_x2 = 3U; /* 1.5 stop bits */
+    } else {
+        out->stop_bits_x2 = 2U; /* 1 stop bit */
+    }
+    out->rts_cts = ((tpr & (DUSCC_TPR_CTS_ENABLE_TX | DUSCC_TPR_TX_RTS_CTRL)) != 0U);
+}
+
+static void slb_decode_line_params(const ConsoleSerialExt *ext, Xl1200SerialLineParams *out) {
+    static const uint32_t k_slb_baud[16] = {
+        0U, 50U, 75U, 110U, 134U, 150U, 300U, 600U,
+        1200U, 1800U, 2400U, 3600U, 4800U, 7200U, 9600U, 19200U
+    };
+    static const uint8_t k_slb_dbits[4] = { 5U, 7U, 6U, 8U };
+    memset(out, 0, sizeof(*out));
+    out->proto = (uint8_t)XL1200_SERIAL_PROTO_ASYNC;
+    out->baud = 9600U;
+    out->data_bits = 8U;
+    out->parity = (uint8_t)XL1200_SERIAL_PARITY_NONE;
+    out->stop_bits_x2 = 2U;
+    if (!ext) {
+        return;
+    }
+    uint8_t bcode = ext->slb_serial_params[0] & 0x0FU;
+    if (bcode != 0U) {
+        out->baud = k_slb_baud[bcode];
+    }
+    uint8_t async = ext->slb_serial_params[1];
+    if (async != 0U) {
+        bool pen = (async & 0x01U) != 0U;
+        bool podd = (async & 0x02U) != 0U;
+        out->parity = !pen ? (uint8_t)XL1200_SERIAL_PARITY_NONE
+                           : (podd ? (uint8_t)XL1200_SERIAL_PARITY_ODD
+                                   : (uint8_t)XL1200_SERIAL_PARITY_EVEN);
+        uint8_t sb = (uint8_t)((async >> 2) & 0x03U);
+        out->stop_bits_x2 = (sb == 3U) ? 4U : ((sb == 2U) ? 3U : 2U);
+        out->data_bits = k_slb_dbits[(async >> 5) & 0x03U];
+    }
+}
+
+static void console_notify_line_params(Xl1200Console *con, uint8_t local_ch) {
+    const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
+    if (!ext_cb || ext_cb->on_line_params == NULL) {
+        return;
+    }
+    Xl1200SerialLineParams lp;
+    if (local_ch == 2U) {
+        const ConsoleSerialExt *ext = console_get_ext_state_const(con);
+        slb_decode_line_params(ext, &lp);
+    } else {
+        duscc_decode_line_params(con, local_ch & 1U, &lp);
+    }
+    ConsoleSerialExt *ext = console_get_ext_state(con, true);
+    if (ext != NULL && local_ch < 3U) {
+        if (ext->last_params_valid[local_ch] &&
+            memcmp(&ext->last_params[local_ch], &lp, sizeof(lp)) == 0) {
+            return;
+        }
+        ext->last_params[local_ch] = lp;
+        ext->last_params_valid[local_ch] = true;
+    }
+    uint8_t host_ch = (local_ch == 2U) ? 2U : console_host_ch(con, local_ch);
+    ext_cb->on_line_params(ext_cb->ctx, host_ch, &lp);
 }
 
 static void console_notify_modem_ctrl(Xl1200Console *con, uint8_t ch) {
@@ -494,7 +717,7 @@ static void console_notify_modem_ctrl(Xl1200Console *con, uint8_t ch) {
     /* Ch.B DTR comes from active-low MERLIN_SERIAL_CTRL_PMA<3>; Ch.A has no DTR pin */
     bool dtr = (idx == 1U) ? ((con->serial_ctrl & SERIAL_CTRL_DTR_L) == 0U) : true;
     bool rts = (con->duscc_regs[ch_base | DUSCC_REG_OMR] & DUSCC_OMR_RTS) != 0U;
-    ext_cb->set_modem_ctrl(ext_cb->ctx, idx, dtr, rts);
+    ext_cb->set_modem_ctrl(ext_cb->ctx, console_host_ch(con, idx), dtr, rts);
 }
 
 static bool duscc_refresh_modem_status(Xl1200Console *con, uint8_t ch) {
@@ -504,7 +727,7 @@ static bool duscc_refresh_modem_status(Xl1200Console *con, uint8_t ch) {
     uint8_t idx = ch & 1U;
     uint32_t ch_base = (idx == 0U) ? 0U : DUSCC_CHAN_BIT;
     uint8_t prev = con->duscc_regs[ch_base | DUSCC_REG_ICTSR];
-    uint8_t live = con->serial_cb.modem_status(con->serial_cb.ctx, idx) & 0x0FU;
+    uint8_t live = con->serial_cb.modem_status(con->serial_cb.ctx, console_host_ch(con, idx)) & 0x0FU;
     uint8_t delta = (uint8_t)((prev ^ live) & 0x0CU);
     uint8_t next = (uint8_t)((prev & 0xF0U) | live);
     if ((delta & 0x04U) != 0U) {
@@ -626,9 +849,19 @@ static void slb_handle_tx_byte(Xl1200Console *con, uint8_t val) {
         /* Replenish console serial TX window (SERIAL-WINDOW = 4 -> 0xE4). */
         (void)rx_ch_push(con, 0U, 0xE4U);
     } else if (st >= SLB_CMD_SERIAL_PARAM_0 && st <= SLB_CMD_SERIAL_PARAM_3) {
+        uint8_t pidx = (uint8_t)(st - SLB_CMD_SERIAL_PARAM_0);
         ConsoleSerialExt *ext = console_get_ext_state(con, true);
         if (ext != NULL) {
-            ext->slb_serial_params[st - SLB_CMD_SERIAL_PARAM_0] = (uint8_t)(val & 0x7FU);
+            ext->slb_serial_params[pidx] = (uint8_t)(val & 0x7FU);
+        }
+        if (pidx == 0U || pidx == 1U) {
+            console_notify_line_params(con, 2U);
+        } else if (pidx == 3U && (val & 0x01U) == 0U) {
+            /* SLB command 0xC3 val=0 asserts break (val=1 clears break). */
+            const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
+            if (ext_cb != NULL && ext_cb->send_break != NULL) {
+                ext_cb->send_break(ext_cb->ctx, 2U);
+            }
         }
     }
 }
@@ -701,7 +934,8 @@ static void duscc_hdlc_finish_tx_frame(Xl1200Console *con, uint8_t ch) {
             } else {
                 const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
                 if (ext_cb != NULL && ext_cb->tx_frame != NULL) {
-                    ext_cb->tx_frame(ext_cb->ctx, idx, ext->hdlc_tx_buf[idx], (size_t)flen);
+                    ext_cb->tx_frame(ext_cb->ctx, console_host_ch(con, idx),
+                                     ext->hdlc_tx_buf[idx], (size_t)flen);
                 }
             }
         }
@@ -735,9 +969,26 @@ static void duscc_tx_byte(Xl1200Console *con, uint8_t ch, uint8_t val) {
 
     con->duscc_regs[ch_base | DUSCC_REG_TXFIFO] = val;
     con->duscc_regs[ch_base | DUSCC_REG_TRSR] |= DUSCC_TRSR_TX_EMPTY;
+
+    const ConsoleSerialExt *ext_c = console_get_ext_state_const(con);
+    if (ext_c != NULL && ext_c->tx_disabled[idx]) {
+        duscc_update_irqs(con);
+        return;
+    }
+
+    /* CTS-gated transmit (TPR<2>) when a live modem status callback is attached */
+    if ((con->duscc_regs[ch_base | DUSCC_REG_TPR] & DUSCC_TPR_CTS_ENABLE_TX) != 0U &&
+        con->serial_cb.modem_status != NULL) {
+        uint8_t mstat = con->serial_cb.modem_status(con->serial_cb.ctx, console_host_ch(con, idx));
+        if ((mstat & 0x04U) == 0U) {
+            duscc_update_irqs(con);
+            return;
+        }
+    }
+
     con->serial_tx_count[idx]++;
 
-    if (duscc_is_bop_mode(con, idx)) {
+    if (duscc_is_frame_mode(con, idx)) {
         ConsoleSerialExt *ext = console_get_ext_state(con, true);
         if (ext != NULL) {
             if (ext->hdlc_tx_len[idx] < DUSCC_HDLC_MAX_FRAME) {
@@ -750,22 +1001,30 @@ static void duscc_tx_byte(Xl1200Console *con, uint8_t ch, uint8_t val) {
         return;
     }
 
+    /* Mask async character to programmed data width (5..8 bits) when CMR1 was written */
+    uint8_t written_bit = (idx == 0U) ? CONSOLE_FLAG_CMR1_WRITTEN_A : CONSOLE_FLAG_CMR1_WRITTEN_B;
+    if ((con->audio_flags & written_bit) != 0U) {
+        uint8_t dbits = (uint8_t)(5U + (con->duscc_regs[ch_base | DUSCC_REG_TPR] & 0x03U));
+        uint8_t mask = (uint8_t)((1U << dbits) - 1U);
+        val &= mask;
+    }
+
     (void)tx_ch_push(con, idx, val);
 
     if (con->serial_cb.on_tx_byte != NULL) {
-        con->serial_cb.on_tx_byte(con->serial_cb.ctx, idx, val);
+        con->serial_cb.on_tx_byte(con->serial_cb.ctx, console_host_ch(con, idx), val);
     }
 
     /*
      * CMR2<7:6> (:channel-conn, channel-defs.lisp:311):
      *   0 = :normal, 1 = :auto-echo, 2 = :local loopback.
      * In local loopback mode, transmitted bytes loop straight back into RX FIFO.
-     * Otherwise on Ch. A, feed the SLB host->console command responder.
+     * Otherwise on IO0 Ch. A, feed the SLB host->console command responder.
      */
     uint8_t conn_mode = (uint8_t)((con->duscc_regs[ch_base | DUSCC_REG_CMR2] >> 6) & 3U);
     if (conn_mode == 2U) {
         (void)rx_ch_push(con, idx, val);
-    } else if (idx == 0U) {
+    } else if (idx == 0U && !console_is_io_board_ext(con)) {
         slb_handle_tx_byte(con, val);
     }
 
@@ -810,6 +1069,20 @@ static void console_reset_serial_chips(Xl1200Console *con) {
     con->dmac_irq_pending = false;
     con->audio_flags &= (uint8_t)~(CONSOLE_FLAG_SLB_PREV_CD | CONSOLE_FLAG_SLB_PREV_CTS |
                                    CONSOLE_FLAG_CMR1_WRITTEN_A | CONSOLE_FLAG_CMR1_WRITTEN_B);
+    ConsoleSerialExt *ext = console_get_ext_state(con, false);
+    if (ext != NULL) {
+        ext->tx_disabled[0] = false;
+        ext->tx_disabled[1] = false;
+        ext->rx_disabled[0] = false;
+        ext->rx_disabled[1] = false;
+        ext->hdlc_loop_on[0] = false;
+        ext->hdlc_loop_on[1] = false;
+        ext->ct_accum_ns[0] = 0U;
+        ext->ct_accum_ns[1] = 0U;
+        ext->last_params_valid[0] = false;
+        ext->last_params_valid[1] = false;
+        ext->last_params_valid[2] = false;
+    }
     duscc_hdlc_reset_tx(con, 0U);
     duscc_hdlc_reset_tx(con, 1U);
     duscc_hdlc_reset_rx(con, 0U);
@@ -909,12 +1182,32 @@ static void duscc_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
         switch (val) {
         case DUSCC_CMD_XMIT_RESET:
             duscc_hdlc_reset_tx(con, ch);
+            {
+                ConsoleSerialExt *ext = console_get_ext_state(con, false);
+                if (ext != NULL) {
+                    ext->tx_disabled[ch] = false;
+                }
+            }
             con->duscc_regs[ch_base | DUSCC_REG_TRSR] = DUSCC_TRSR_TX_EMPTY;
             break;
+        case DUSCC_CMD_XMIT_ENABLE: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, false);
+            if (ext != NULL) {
+                ext->tx_disabled[ch] = false;
+            }
+            break;
+        }
+        case DUSCC_CMD_XMIT_DISABLE: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, true);
+            if (ext != NULL) {
+                ext->tx_disabled[ch] = true;
+            }
+            break;
+        }
         case DUSCC_CMD_XMIT_SOM:
         case DUSCC_CMD_XMIT_SOM_PAD:
             duscc_hdlc_reset_tx(con, ch);
-            if (duscc_is_bop_mode(con, ch)) {
+            if (duscc_is_frame_mode(con, ch)) {
                 ConsoleSerialExt *ext = console_get_ext_state(con, true);
                 if (ext != NULL) {
                     ext->hdlc_tx_som[ch] = true;
@@ -924,18 +1217,59 @@ static void duscc_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
                 (uint8_t)(DUSCC_TRSR_TX_EMPTY | DUSCC_TRSR_SEND_SOM_ACK);
             break;
         case DUSCC_CMD_XMIT_EOM:
-            if (duscc_is_bop_mode(con, ch)) {
+            if (duscc_is_frame_mode(con, ch)) {
                 duscc_hdlc_finish_tx_frame(con, ch);
                 return;
             }
             break;
         case DUSCC_CMD_XMIT_ABORT:
-            duscc_hdlc_reset_tx(con, ch);
+            if (duscc_is_frame_mode(con, ch)) {
+                uint8_t conn_mode = (uint8_t)((con->duscc_regs[ch_base | DUSCC_REG_CMR2] >> 6) & 3U);
+                duscc_hdlc_reset_tx(con, ch);
+                if (conn_mode == 2U) {
+                    con->duscc_regs[ch_base | DUSCC_REG_RSR] |= DUSCC_RSR_ABORT_DETECT;
+                } else {
+                    const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
+                    if (ext_cb != NULL && ext_cb->tx_abort != NULL) {
+                        ext_cb->tx_abort(ext_cb->ctx, console_host_ch(con, ch));
+                    }
+                }
+            } else {
+                /* Async mode: 0x07 is :xmit-transmit-abort/break -> send line break */
+                const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
+                if (ext_cb != NULL && ext_cb->send_break != NULL) {
+                    ext_cb->send_break(ext_cb->ctx, console_host_ch(con, ch));
+                }
+            }
             con->duscc_regs[ch_base | DUSCC_REG_TRSR] |=
                 (uint8_t)(DUSCC_TRSR_TX_EMPTY | DUSCC_TRSR_SEND_SOM_ACK);
             break;
+        case DUSCC_CMD_XMIT_GO_ON_LOOP: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, true);
+            if (ext != NULL) {
+                ext->hdlc_loop_on[ch] = true;
+            }
+            if (duscc_proto_mode(con, ch) == XL1200_SERIAL_PROTO_LOOP) {
+                con->duscc_regs[ch_base | DUSCC_REG_TRSR] |= DUSCC_TRSR_LOOP_SENDING;
+            }
+            break;
+        }
+        case DUSCC_CMD_XMIT_GO_OFF_LOOP: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, false);
+            if (ext != NULL) {
+                ext->hdlc_loop_on[ch] = false;
+            }
+            con->duscc_regs[ch_base | DUSCC_REG_TRSR] &= (uint8_t)~DUSCC_TRSR_LOOP_SENDING;
+            break;
+        }
         case DUSCC_CMD_RECV_RESET:
             duscc_hdlc_reset_rx(con, ch);
+            {
+                ConsoleSerialExt *ext = console_get_ext_state(con, false);
+                if (ext != NULL) {
+                    ext->rx_disabled[ch] = false;
+                }
+            }
             con->duscc_regs[ch_base | DUSCC_REG_RSR] = 0U;
             con->duscc_regs[ch_base | DUSCC_REG_RXFIFO] = 0U;
             if (ch == 0U) {
@@ -946,6 +1280,20 @@ static void duscc_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
                 con->ch_b_rx_tail = 0U;
             }
             break;
+        case DUSCC_CMD_RECV_ENABLE: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, false);
+            if (ext != NULL) {
+                ext->rx_disabled[ch] = false;
+            }
+            break;
+        }
+        case DUSCC_CMD_RECV_DISABLE: {
+            ConsoleSerialExt *ext = console_get_ext_state(con, true);
+            if (ext != NULL) {
+                ext->rx_disabled[ch] = true;
+            }
+            break;
+        }
         case DUSCC_CMD_CT_START:
             con->duscc_regs[ch_base | DUSCC_REG_ICTSR] |= DUSCC_ICTSR_CT_RUNNING;
             break;
@@ -993,6 +1341,10 @@ static void duscc_write_reg(Xl1200Console *con, uint32_t reg, uint8_t val) {
     con->duscc_regs[r] = val;
     if (local == DUSCC_REG_CMR1) {
         con->audio_flags |= (ch == 0U) ? CONSOLE_FLAG_CMR1_WRITTEN_A : CONSOLE_FLAG_CMR1_WRITTEN_B;
+        console_notify_line_params(con, ch);
+    } else if (local == DUSCC_REG_TPR || local == DUSCC_REG_TTR ||
+               local == DUSCC_REG_RPR || local == DUSCC_REG_RTR) {
+        console_notify_line_params(con, ch);
     } else if (local == DUSCC_REG_OMR) {
         console_notify_modem_ctrl(con, ch);
     } else if (local == DUSCC_REG_IER) {
@@ -1199,7 +1551,7 @@ static void dmac_step_channel_tx(Xl1200Console *con, uint8_t dmac_ch, uint8_t sc
                 con->dmac_regs[DMAC_REG_WRITE_ALL_MASK] = con->dmac_mask;
             }
             uint32_t ch_base = ((scc_ch & 1U) == 0U) ? 0U : DUSCC_CHAN_BIT;
-            if (duscc_is_bop_mode(con, scc_ch) &&
+            if (duscc_is_frame_mode(con, scc_ch) &&
                 (con->duscc_regs[ch_base | DUSCC_REG_TPR] & DUSCC_TPR_TEOM_ON_DONE) != 0U) {
                 duscc_hdlc_finish_tx_frame(con, scc_ch);
             }
@@ -1274,14 +1626,15 @@ static void dmac_step_hdlc_rx(Xl1200Console *con, uint8_t dmac_ch, uint8_t scc_c
 
     ConsoleSerialExt *ext = console_get_ext_state(con, true);
     if (ext != NULL) {
-        if (!rx_ch_empty(con, idx)) {
+        if (ext->rx_disabled[idx] || !rx_ch_empty(con, idx)) {
             return;
         }
         if (!ext->hdlc_rx_pending[idx]) {
             const Xl1200SerialExtCallbacks *ext_cb = console_get_ext_cb(con);
             if (ext_cb != NULL && ext_cb->rx_frame != NULL) {
                 size_t flen = 0U;
-                if (ext_cb->rx_frame(ext_cb->ctx, idx, ext->hdlc_rx_buf[idx],
+                if (ext_cb->rx_frame(ext_cb->ctx, console_host_ch(con, idx),
+                                     ext->hdlc_rx_buf[idx],
                                      DUSCC_HDLC_MAX_FRAME, &flen) &&
                     flen > 0U && flen <= DUSCC_HDLC_MAX_FRAME) {
                     ext->hdlc_rx_len[idx] = (uint16_t)flen;
@@ -1292,9 +1645,54 @@ static void dmac_step_hdlc_rx(Xl1200Console *con, uint8_t dmac_ch, uint8_t scc_c
         if (!ext->hdlc_rx_pending[idx] || ext->hdlc_rx_len[idx] == 0U) {
             return;
         }
+
+        uint8_t cmr1 = con->duscc_regs[ch_base | DUSCC_REG_CMR1];
+        uint8_t cmr2 = con->duscc_regs[ch_base | DUSCC_REG_CMR2];
+        uint8_t rpr  = con->duscc_regs[ch_base | DUSCC_REG_RPR];
+        uint8_t s1r  = con->duscc_regs[ch_base | DUSCC_REG_S1R];
+        uint8_t s2r  = con->duscc_regs[ch_base | DUSCC_REG_S2R];
+        uint8_t proto_raw = cmr1 & 0x07U;
+        uint16_t start_off = 0U;
         uint16_t flen = ext->hdlc_rx_len[idx];
+
+        /* BOP Secondary address filter (CMR1<2:0> == 1, unless RPR<3> all-party is set) */
+        if (proto_raw == 1U && (rpr & DUSCC_RPR_ALL_PARTY) == 0U) {
+            uint8_t addr = ext->hdlc_rx_buf[idx][0];
+            bool match = (addr == 0xFFU) || (addr == s1r) || (s2r != 0U && addr == s2r);
+            if (!match) {
+                ext->hdlc_rx_pending[idx] = false;
+                ext->hdlc_rx_len[idx] = 0U;
+                return;
+            }
+        }
+
+        /* COP SYN stripping (RPR<7>) & SYN-detect status */
+        if (duscc_proto_mode(con, idx) == XL1200_SERIAL_PROTO_COP) {
+            con->duscc_regs[ch_base | DUSCC_REG_RSR] |= DUSCC_RSR_SYN_FLAG_DETECT;
+            if ((rpr & DUSCC_RPR_SYN_STRIP) != 0U) {
+                while (start_off + 1U < flen) {
+                    uint8_t b = ext->hdlc_rx_buf[idx][start_off];
+                    if (b == s1r || (proto_raw != 6U && b == s2r)) {
+                        start_off++;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        /* Optional FCS-to-FIFO append (RPR<6>) when CRC-16/CRC-CCITT is selected in CMR2<2:0> */
+        uint8_t fcs_sel = cmr2 & 0x07U;
+        if ((rpr & DUSCC_RPR_FCS_TO_FIFO) != 0U && fcs_sel >= 4U &&
+            (uint32_t)flen + 2U <= DUSCC_HDLC_MAX_FRAME) {
+            uint16_t fcs = duscc_compute_fcs(fcs_sel, &ext->hdlc_rx_buf[idx][start_off],
+                                             (size_t)(flen - start_off));
+            ext->hdlc_rx_buf[idx][flen++] = (uint8_t)(fcs & 0xFFU);
+            ext->hdlc_rx_buf[idx][flen++] = (uint8_t)((fcs >> 8) & 0xFFU);
+        }
+
         bool stopped_tc = false;
-        for (uint16_t i = 0U; i + 1U < flen && !stopped_tc; i++) {
+        for (uint16_t i = start_off; i + 1U < flen && !stopped_tc; i++) {
             dmac_write_single_rx_byte(con, dmac_ch, bank_byte_base, io_sram, io_sram_words,
                                       ext->hdlc_rx_buf[idx][i], &stopped_tc);
         }
@@ -1625,7 +2023,8 @@ uint32_t console_hw_read(Xl1200Console *con, uint32_t pma) {
          */
         uint32_t ro_bits = SERIAL_CTRL_RO_MASK;
         if (con->serial_cb.modem_status != NULL) {
-            uint8_t mstat = con->serial_cb.modem_status(con->serial_cb.ctx, 1U);
+            uint8_t mstat = con->serial_cb.modem_status(con->serial_cb.ctx,
+                                                        console_host_ch(con, 1U));
             if ((mstat & 0x02U) != 0U) {
                 ro_bits &= ~UINT32_C(0x0200); /* <9> DSR asserted (active-low) */
             }
@@ -2007,19 +2406,39 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
 
     bool irq_dirty = false;
 
+    bool is_io_ext = console_is_io_board_ext(con);
+    const ConsoleSerialExt *ext_c = console_get_ext_state_const(con);
+
     /* Poll host serial RX callbacks into channel A (0) and channel B (1) FIFOs (async mode),
-     * plus Console SLB multiplexed serial port (channel 2 -> 2-byte SERIAL-IN on Ch. A RX). */
+     * plus Console SLB multiplexed serial port (channel 2 -> 2-byte SERIAL-IN on IO0 Ch. A RX). */
     if (con->serial_cb.poll_rx_byte != NULL) {
         for (uint8_t ch = 0U; ch < 2U; ch++) {
-            if (duscc_is_bop_mode(con, ch)) {
+            if (duscc_is_frame_mode(con, ch)) {
                 continue;
             }
+            if (ext_c != NULL && ext_c->rx_disabled[ch]) {
+                continue;
+            }
+            uint32_t ch_base = (ch == 0U) ? 0U : DUSCC_CHAN_BIT;
+            uint8_t hch = console_host_ch(con, ch);
+            if ((con->duscc_regs[ch_base | DUSCC_REG_RPR] & DUSCC_RPR_DCD_ENABLE_RX) != 0U &&
+                con->serial_cb.modem_status != NULL) {
+                uint8_t mstat = con->serial_cb.modem_status(con->serial_cb.ctx, hch);
+                if ((mstat & 0x08U) == 0U) {
+                    continue;
+                }
+            }
+            bool auto_echo = (((con->duscc_regs[ch_base | DUSCC_REG_CMR2] >> 6) & 3U) == 1U);
             uint8_t b = 0U;
             uint32_t polled = 0U;
             while (polled < (XL1200_RX_FIFO_CAP - 1U) &&
-                   con->serial_cb.poll_rx_byte(con->serial_cb.ctx, ch, &b)) {
+                   con->serial_cb.poll_rx_byte(con->serial_cb.ctx, hch, &b)) {
                 if (!rx_ch_push(con, ch, b)) {
+                    con->duscc_regs[ch_base | DUSCC_REG_RSR] |= DUSCC_RSR_OVERRUN;
                     break;
+                }
+                if (auto_echo && con->serial_cb.on_tx_byte != NULL) {
+                    con->serial_cb.on_tx_byte(con->serial_cb.ctx, hch, b);
                 }
                 polled++;
             }
@@ -2028,8 +2447,8 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
             }
         }
 
-        /* Console SLB Serial (channel 2) -> 2-byte SERIAL-IN [0xF0|(b>>7), b&0x7F] on Ch. A RX */
-        if (!duscc_is_bop_mode(con, 0U)) {
+        /* Console SLB Serial (channel 2) -> 2-byte SERIAL-IN [0xF0|(b>>7), b&0x7F] on IO0 Ch. A RX */
+        if (!is_io_ext && !duscc_is_frame_mode(con, 0U)) {
             uint8_t b = 0U;
             uint32_t polled = 0U;
             while (polled < 64U && rx_ch_free(con, 0U) >= 2U &&
@@ -2052,7 +2471,7 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
         if (duscc_refresh_modem_status(con, 1U)) {
             irq_dirty = true;
         }
-        if (!duscc_is_bop_mode(con, 0U) && rx_ch_free(con, 0U) >= 2U) {
+        if (!is_io_ext && !duscc_is_frame_mode(con, 0U) && rx_ch_free(con, 0U) >= 2U) {
             uint8_t m2 = con->serial_cb.modem_status(con->serial_cb.ctx, 2U);
             uint8_t next_flags = (uint8_t)(((m2 & 0x08U) != 0U ? CONSOLE_FLAG_SLB_PREV_CD : 0U) |
                                            ((m2 & 0x04U) != 0U ? CONSOLE_FLAG_SLB_PREV_CTS : 0U));
@@ -2082,7 +2501,7 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
     }
 
     /*
-     * Merlin I/O Board 0 8237 maps its 16-bit byte address plus bit 16 from
+     * Merlin I/O Board 8237 maps its 16-bit byte address plus bit 16 from
      * %merlin-serial-control-register bit <5> (0x20U -> +0x10000 byte offset =
      * word 0x4000 in io_sram). Standard little-endian byte lanes:
      *   shift = (byte_addr & 3U) * 8U (serial/channels.lisp:426-430).
@@ -2095,8 +2514,8 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
      * Service TX channels (1, 3) before RX channels (0, 2) so local-loopback and SLB
      * TX->RX transfers complete cleanly in a single DMA tick.
      */
-    bool bop_a = duscc_is_bop_mode(con, 0U);
-    bool bop_b = duscc_is_bop_mode(con, 1U);
+    bool bop_a = duscc_is_frame_mode(con, 0U);
+    bool bop_b = duscc_is_frame_mode(con, 1U);
     bool tx_a = (mask & 0x02U) == 0U;
     bool tx_b = (mask & 0x08U) == 0U;
     bool rx_a = ((mask & 0x01U) == 0U) && (bop_a || con->rx_head != con->rx_tail);
@@ -2133,4 +2552,223 @@ void console_hw_service_dma(Xl1200Console *con, IvoryWord *io_sram, uint32_t io_
             dmac_step_channel_rx(con, 2U, 1U, bank_byte_base, io_sram, io_sram_words);
         }
     }
+}
+
+void console_hw_tick(Xl1200Console *con, uint64_t delta_us) {
+    static const uint32_t k_prescalers[4] = { 1U, 16U, 32U, 64U };
+    if (!con || delta_us == 0U) {
+        return;
+    }
+
+    bool irq_dirty = false;
+    for (uint8_t ch = 0U; ch < 2U; ch++) {
+        uint32_t ch_base = (ch == 0U) ? 0U : DUSCC_CHAN_BIT;
+        uint8_t ictsr = con->duscc_regs[ch_base | DUSCC_REG_ICTSR];
+        if ((ictsr & DUSCC_ICTSR_CT_RUNNING) == 0U) {
+            continue;
+        }
+        uint8_t ctcr = con->duscc_regs[ch_base | DUSCC_REG_CTCR];
+        uint32_t prescale = k_prescalers[(ctcr >> 3) & 0x03U];
+        uint8_t clk_src = ctcr & 0x07U;
+        uint64_t clk_hz = UINT64_C(921600); /* 3.6864 MHz X1/CLK / 4 */
+        if (clk_src == 4U || clk_src == 5U) {
+            Xl1200SerialLineParams lp;
+            duscc_decode_line_params(con, ch, &lp);
+            if (lp.baud > 0U) {
+                clk_hz = (uint64_t)lp.baud * 16U;
+            }
+        }
+        uint64_t eff_hz = clk_hz / prescale;
+        if (eff_hz == 0U) {
+            eff_hz = 1U;
+        }
+
+        ConsoleSerialExt *ext = console_get_ext_state(con, true);
+        uint64_t accum = (ext != NULL) ? ext->ct_accum_ns[ch] : 0U;
+        /* Convert delta_us into scaled ticks: (delta_us * eff_hz) / 1,000,000 */
+        uint64_t numer = accum + delta_us * eff_hz;
+        uint64_t ticks = numer / UINT64_C(1000000);
+        if (ext != NULL) {
+            ext->ct_accum_ns[ch] = numer % UINT64_C(1000000);
+        }
+        if (ticks == 0U) {
+            continue;
+        }
+
+        uint32_t cur = ((uint32_t)con->duscc_regs[ch_base | DUSCC_REG_CTH] << 8) |
+                       (uint32_t)con->duscc_regs[ch_base | DUSCC_REG_CTL];
+        uint32_t preset = ((uint32_t)con->duscc_regs[ch_base | DUSCC_REG_CTPRH] << 8) |
+                          (uint32_t)con->duscc_regs[ch_base | DUSCC_REG_CTPRL];
+        if (ticks > cur) {
+            con->duscc_regs[ch_base | DUSCC_REG_ICTSR] |= DUSCC_ICTSR_CT_ZERO;
+            irq_dirty = true;
+            uint64_t rem = ticks - (uint64_t)cur - 1U;
+            if ((ctcr & 0x40U) == 0U) {
+                /* :preset reload mode */
+                uint32_t period = preset + 1U;
+                cur = preset - (uint32_t)(rem % (uint64_t)period);
+            } else {
+                /* :continue wrap-around mode */
+                cur = (uint32_t)((UINT64_C(0xFFFF) - (rem & UINT64_C(0xFFFF))) & UINT64_C(0xFFFF));
+            }
+        } else {
+            cur -= (uint32_t)ticks;
+        }
+        con->duscc_regs[ch_base | DUSCC_REG_CTH] = (uint8_t)((cur >> 8) & 0xFFU);
+        con->duscc_regs[ch_base | DUSCC_REG_CTL] = (uint8_t)(cur & 0xFFU);
+    }
+
+    if (irq_dirty) {
+        duscc_update_irqs(con);
+    }
+}
+
+bool console_hw_get_line_params(const Xl1200Console *con, uint8_t channel,
+                                Xl1200SerialLineParams *out) {
+    if (!con || !out || channel > 2U) {
+        return false;
+    }
+    if (channel == 2U) {
+        slb_decode_line_params(console_get_ext_state_const(con), out);
+        return true;
+    }
+    duscc_decode_line_params(con, channel, out);
+    return true;
+}
+
+static void sext_put_u16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void sext_put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static uint16_t sext_get_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t sext_get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static size_t console_ext_serialize(const ConsoleSerialExt *ext, uint8_t *buf, size_t cap) {
+    if (!ext) {
+        return 0U;
+    }
+    uint16_t tx0 = (ext->hdlc_tx_len[0] <= DUSCC_HDLC_MAX_FRAME) ? ext->hdlc_tx_len[0] : 0U;
+    uint16_t tx1 = (ext->hdlc_tx_len[1] <= DUSCC_HDLC_MAX_FRAME) ? ext->hdlc_tx_len[1] : 0U;
+    uint16_t rx0 = (ext->hdlc_rx_pending[0] && ext->hdlc_rx_len[0] <= DUSCC_HDLC_MAX_FRAME) ? ext->hdlc_rx_len[0] : 0U;
+    uint16_t rx1 = (ext->hdlc_rx_pending[1] && ext->hdlc_rx_len[1] <= DUSCC_HDLC_MAX_FRAME) ? ext->hdlc_rx_len[1] : 0U;
+    size_t needed = 8U + 12U + 8U + (size_t)tx0 + (size_t)tx1 + (size_t)rx0 + (size_t)rx1;
+    if (!buf) {
+        return needed;
+    }
+    if (cap < needed) {
+        return 0U;
+    }
+    size_t pos = 0U;
+    sext_put_u32(buf + pos, DUSCC_SEXT_SNAP_MAGIC); pos += 4U;
+    sext_put_u32(buf + pos, DUSCC_SEXT_SNAP_VERSION); pos += 4U;
+    memcpy(buf + pos, ext->slb_serial_params, 4U); pos += 4U;
+    buf[pos++] = ext->slb_modem_ctrl;
+    uint8_t flags = 0U;
+    if (ext->hdlc_tx_som[0])  flags |= 0x01U;
+    if (ext->hdlc_tx_som[1])  flags |= 0x02U;
+    if (ext->hdlc_rx_pending[0]) flags |= 0x04U;
+    if (ext->hdlc_rx_pending[1]) flags |= 0x08U;
+    if (ext->tx_disabled[0])  flags |= 0x10U;
+    if (ext->tx_disabled[1])  flags |= 0x20U;
+    if (ext->rx_disabled[0])  flags |= 0x40U;
+    if (ext->rx_disabled[1])  flags |= 0x80U;
+    buf[pos++] = flags;
+    buf[pos++] = (uint8_t)((ext->hdlc_loop_on[0] ? 1U : 0U) | (ext->hdlc_loop_on[1] ? 2U : 0U));
+    buf[pos++] = 0U;
+    sext_put_u32(buf + pos, (uint32_t)ext->ct_accum_ns[0]); pos += 4U;
+    sext_put_u16(buf + pos, tx0); pos += 2U;
+    sext_put_u16(buf + pos, tx1); pos += 2U;
+    sext_put_u16(buf + pos, rx0); pos += 2U;
+    sext_put_u16(buf + pos, rx1); pos += 2U;
+    if (tx0 > 0U) { memcpy(buf + pos, ext->hdlc_tx_buf[0], tx0); pos += tx0; }
+    if (tx1 > 0U) { memcpy(buf + pos, ext->hdlc_tx_buf[1], tx1); pos += tx1; }
+    if (rx0 > 0U) { memcpy(buf + pos, ext->hdlc_rx_buf[0], rx0); pos += rx0; }
+    if (rx1 > 0U) { memcpy(buf + pos, ext->hdlc_rx_buf[1], rx1); pos += rx1; }
+    return pos;
+}
+
+static IvoryStatus console_ext_deserialize(ConsoleSerialExt *ext, const uint8_t *buf, size_t len) {
+    if (!ext || !buf || len < 28U) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (sext_get_u32(buf) != DUSCC_SEXT_SNAP_MAGIC ||
+        sext_get_u32(buf + 4U) != DUSCC_SEXT_SNAP_VERSION) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    uint16_t tx0 = sext_get_u16(buf + 20U);
+    uint16_t tx1 = sext_get_u16(buf + 22U);
+    uint16_t rx0 = sext_get_u16(buf + 24U);
+    uint16_t rx1 = sext_get_u16(buf + 26U);
+    if (tx0 > DUSCC_HDLC_MAX_FRAME || tx1 > DUSCC_HDLC_MAX_FRAME ||
+        rx0 > DUSCC_HDLC_MAX_FRAME || rx1 > DUSCC_HDLC_MAX_FRAME) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    size_t needed = 28U + (size_t)tx0 + (size_t)tx1 + (size_t)rx0 + (size_t)rx1;
+    if (len < needed) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    memset(ext, 0, sizeof(*ext));
+    memcpy(ext->slb_serial_params, buf + 8U, 4U);
+    ext->slb_modem_ctrl = buf[12U];
+    uint8_t flags = buf[13U];
+    ext->hdlc_tx_som[0]     = (flags & 0x01U) != 0U;
+    ext->hdlc_tx_som[1]     = (flags & 0x02U) != 0U;
+    ext->hdlc_rx_pending[0] = (flags & 0x04U) != 0U && rx0 > 0U;
+    ext->hdlc_rx_pending[1] = (flags & 0x08U) != 0U && rx1 > 0U;
+    ext->tx_disabled[0]     = (flags & 0x10U) != 0U;
+    ext->tx_disabled[1]     = (flags & 0x20U) != 0U;
+    ext->rx_disabled[0]     = (flags & 0x40U) != 0U;
+    ext->rx_disabled[1]     = (flags & 0x80U) != 0U;
+    ext->hdlc_loop_on[0]    = (buf[14U] & 0x01U) != 0U;
+    ext->hdlc_loop_on[1]    = (buf[14U] & 0x02U) != 0U;
+    ext->ct_accum_ns[0]     = (uint64_t)sext_get_u32(buf + 16U);
+    ext->hdlc_tx_len[0]     = tx0;
+    ext->hdlc_tx_len[1]     = tx1;
+    ext->hdlc_rx_len[0]     = rx0;
+    ext->hdlc_rx_len[1]     = rx1;
+    size_t pos = 28U;
+    if (tx0 > 0U) { memcpy(ext->hdlc_tx_buf[0], buf + pos, tx0); pos += tx0; }
+    if (tx1 > 0U) { memcpy(ext->hdlc_tx_buf[1], buf + pos, tx1); pos += tx1; }
+    if (rx0 > 0U) { memcpy(ext->hdlc_rx_buf[0], buf + pos, rx0); pos += rx0; }
+    if (rx1 > 0U) { memcpy(ext->hdlc_rx_buf[1], buf + pos, rx1); pos += rx1; }
+    return IVORY_OK;
+}
+
+size_t console_hw_save_ext_state(const MerlinBoard *board, uint8_t *buf, size_t cap) {
+    if (!board || !board->serial_ext) {
+        return 0U;
+    }
+    return console_ext_serialize((const ConsoleSerialExt *)board->serial_ext, buf, cap);
+}
+
+IvoryStatus console_hw_load_ext_state(MerlinBoard *board, const uint8_t *buf, size_t len) {
+    if (!board) {
+        return IVORY_ERR_INVALID_ARG;
+    }
+    if (!buf || len == 0U) {
+        free(board->serial_ext);
+        board->serial_ext = NULL;
+        return IVORY_OK;
+    }
+    if (!board->serial_ext) {
+        board->serial_ext = calloc(1U, sizeof(ConsoleSerialExt));
+        if (!board->serial_ext) {
+            return IVORY_ERR_OOM;
+        }
+    }
+    return console_ext_deserialize((ConsoleSerialExt *)board->serial_ext, buf, len);
 }

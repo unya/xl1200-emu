@@ -197,6 +197,30 @@ int main(void) {
     assert((mem_rd(mem, MERLIN_IRQ_REG_PMA) & (UINT32_C(1) << 19)) != 0U);
     assert(merlin_high_prio_irq_asserted(board));
 
+    /* 3b. IO1 & IO2 DUSCC serial local loopback (Ch.B) + snapshot save/load round-trip */
+    for (uint32_t s = 1U; s <= 2U; s++) {
+        uint32_t base = (s == 1U) ? MERLIN_IO_BOARD1_BASE_PMA : MERLIN_IO_BOARD2_BASE_PMA;
+        /* Set CMR2<7:6> = 2 (local loopback) on Ch.B (reg 0x21), write TXFIFO (0x30), read RXFIFO (0x34) */
+        mem_wr(mem, base + UINT32_C(0x04017000) + 0x21U, 0x80U);
+        mem_wr(mem, base + UINT32_C(0x04017000) + 0x30U, (s == 1U) ? 0x5AU : 0xA5U);
+        mem_wr(mem, base + UINT32_C(0x04017100) + 0x34U, 0U); /* polled read trigger */
+        uint32_t rx = mem_rd(mem, base + UINT32_C(0x04017000)) & 0xFFU;
+        assert(rx == ((s == 1U) ? 0x5AU : 0xA5U));
+    }
+
+    /* Extra-IO snapshot serialize -> mutate -> restore */
+    size_t xio_need = merlin_extra_io_save_state(board, NULL, 0U);
+    assert(xio_need > 0U);
+    uint8_t *xio_buf = (uint8_t *)malloc(xio_need);
+    assert(xio_buf != NULL);
+    assert(merlin_extra_io_save_state(board, xio_buf, xio_need) == xio_need);
+    mem_wr(mem, MERLIN_IO_BOARD1_BASE_PMA + 0x10U, UINT32_C(0x11111111));
+    mem_wr(mem, MERLIN_IO_BOARD2_BASE_PMA + 0x10U, UINT32_C(0x22222222));
+    assert(merlin_extra_io_load_state(board, xio_buf, xio_need) == IVORY_OK);
+    assert(mem_rd(mem, MERLIN_IO_BOARD1_BASE_PMA + 0x10U) == UINT32_C(0x55555555));
+    assert(mem_rd(mem, MERLIN_IO_BOARD2_BASE_PMA + 0x10U) == UINT32_C(0x66666666));
+    free(xio_buf);
+
     /* 4. Disable IO1 & IO2 -> bus-fault returns cleanly */
     assert(merlin_io_enable_slot(board, 1U, false) == IVORY_OK);
     assert(merlin_io_enable_slot(board, 2U, false) == IVORY_OK);

@@ -172,7 +172,19 @@ static const IvoryCoreApi k_ivory_core_api = {
     .merlin_esdi_detach_disk            = merlin_esdi_detach_disk,
     .vme_bus_slave_read32               = vme_bus_slave_read32,
     .vme_bus_slave_write32              = vme_bus_slave_write32,
-    .vme_bus_raise_slave_irq            = vme_bus_raise_slave_irq
+    .vme_bus_raise_slave_irq            = vme_bus_raise_slave_irq,
+
+    /* ABI v8: DUSCC line params, secondary I/O serial & heap peripheral snapshots */
+    .console_hw_tick                    = console_hw_tick,
+    .console_hw_get_line_params         = console_hw_get_line_params,
+    .console_hw_save_ext_state          = console_hw_save_ext_state,
+    .console_hw_load_ext_state          = console_hw_load_ext_state,
+    .merlin_io_set_serial_callbacks     = merlin_io_set_serial_callbacks,
+    .merlin_io_get_serial_line_params   = merlin_io_get_serial_line_params,
+    .merlin_esdi_save_state             = merlin_esdi_save_state,
+    .merlin_esdi_load_state             = merlin_esdi_load_state,
+    .merlin_extra_io_save_state         = merlin_extra_io_save_state,
+    .merlin_extra_io_load_state         = merlin_extra_io_load_state
 };
 
 IVORY_CORE_EXPORT const IvoryCoreApi *ivory_core_get_api(void) {

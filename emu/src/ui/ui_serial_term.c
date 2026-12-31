@@ -202,13 +202,16 @@ static void term_push_raw_byte(UiSerialTermBuf *b, uint8_t byte) {
 }
 
 static const char *serial_ch_short_name(uint8_t ch) {
-    if (ch == 0U) {
-        return "Ch.A";
+    switch (ch) {
+    case 0U: return "Ch.A";
+    case 1U: return "Ch.B";
+    case 2U: return "Console";
+    case 3U: return "IO1-A";
+    case 4U: return "IO1-B";
+    case 5U: return "IO2-A";
+    case 6U: return "IO2-B";
+    default: return "Ch.?";
     }
-    if (ch == 1U) {
-        return "Ch.B";
-    }
-    return "Console";
 }
 
 static const char *serial_mode_badge(const Xl1200SerialChannelStatus *cs,
@@ -246,6 +249,14 @@ static const char *serial_mode_badge(const Xl1200SerialChannelStatus *cs,
             return buf;
         }
         return "HDLC-UDP";
+    case SERIAL_MODE_DEVICE:
+        return "DEV";
+    case SERIAL_MODE_PTY:
+        if (cs->pty_path[0] != '\0') {
+            snprintf(buf, cap, "PTY %.36s", cs->pty_path);
+            return buf;
+        }
+        return "PTY";
     }
     return "NONE";
 }
@@ -436,18 +447,30 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
     }
 
     /* Row 1: Channel tabs & view controls */
-    mu_layout_row(ctx, 7, (int[]){ 118, 124, 108, 92, 112, 68, -1 }, rh_btn);
-    if (mu_button(ctx, (st->active_ch == 0U) ? "[Ch.A (Diag)]" : "Ch.A (Diag)")) {
+    mu_layout_row(ctx, 8, (int[]){ 98, 108, 96, 86, 86, 104, 62, -1 }, rh_btn);
+    if (mu_button(ctx, (st->active_ch == 0U) ? "[Ch.A]" : "Ch.A")) {
         st->active_ch = 0U;
         b = term_ensure_buf(st, st->active_ch);
     }
-    if (mu_button(ctx, (st->active_ch == 1U) ? "[Ch.B (RS-232)]" : "Ch.B (RS-232)")) {
+    if (mu_button(ctx, (st->active_ch == 1U) ? "[Ch.B]" : "Ch.B")) {
         st->active_ch = 1U;
         b = term_ensure_buf(st, st->active_ch);
     }
-    if (mu_button(ctx, (st->active_ch == XL1200_SERIAL_CH_CONSOLE) ? "[Console (SLB)]" : "Console (SLB)")) {
+    if (mu_button(ctx, (st->active_ch == XL1200_SERIAL_CH_CONSOLE) ? "[Console]" : "Console")) {
         st->active_ch = XL1200_SERIAL_CH_CONSOLE;
         b = term_ensure_buf(st, st->active_ch);
+    }
+    {
+        char ext_lbl[24];
+        snprintf(ext_lbl, sizeof(ext_lbl),
+                 (st->active_ch >= 3U) ? "[%s]" : "IO1/2..",
+                 serial_ch_short_name(st->active_ch));
+        if (mu_button(ctx, ext_lbl)) {
+            st->active_ch = (st->active_ch < 3U || st->active_ch >= 6U)
+                                ? 3U
+                                : (uint8_t)(st->active_ch + 1U);
+            b = term_ensure_buf(st, st->active_ch);
+        }
     }
     if (mu_button(ctx, st->hex_view ? "View: Hex" : "View: Text")) {
         st->hex_view = !st->hex_view;
@@ -468,7 +491,7 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
         }
     }
 
-    /* Row 2: Live mode badge, connection state, TX/RX counters & quick attach */
+    /* Row 2: Live mode badge, line params, connection state, TX/RX counters & quick attach */
     char badge_buf[48];
     const char *badge = serial_mode_badge(&cs, badge_buf, sizeof(badge_buf));
     const char *conn_str = cs.connected
@@ -478,16 +501,28 @@ bool ui_serial_term_draw(UiSerialTermState *st, mu_Context *ctx,
                                    cs.mode == SERIAL_MODE_PIPE)
                                       ? "Listening"
                                       : "Offline");
-    char info_buf[220];
+    char lp_buf[48] = "";
+    if (cs.has_line_params) {
+        static const char k_par_ch[5] = { 'N', 'E', 'O', 'S', 'M' };
+        static const char *const k_proto_nm[4] = { "ASYNC", "BOP", "LOOP", "COP" };
+        char pc = (cs.line_params.parity < 5U) ? k_par_ch[cs.line_params.parity] : 'N';
+        const char *pn = (cs.line_params.proto < 4U) ? k_proto_nm[cs.line_params.proto] : "ASYNC";
+        const char *sb = (cs.line_params.stop_bits_x2 >= 4U) ? "2"
+                         : (cs.line_params.stop_bits_x2 == 3U) ? "1.5" : "1";
+        snprintf(lp_buf, sizeof(lp_buf), " [%u %u%c%s %s]",
+                 (unsigned)cs.line_params.baud, (unsigned)cs.line_params.data_bits,
+                 pc, sb, pn);
+    }
+    char info_buf[256];
     if (cs.mode == SERIAL_MODE_HDLC_TCP_LISTEN ||
         cs.mode == SERIAL_MODE_HDLC_TCP_CONNECT ||
         cs.mode == SERIAL_MODE_HDLC_UDP) {
         snprintf(info_buf, sizeof(info_buf),
-                 "Mode: %.32s (%s)  TX: %" PRIu64 " F (%" PRIu64 " B)  RX: %" PRIu64 " F (%" PRIu64 " B)",
-                 badge, conn_str, cs.tx_frames, cs.tx_bytes, cs.rx_frames, cs.rx_bytes);
+                 "Mode: %.42s (%s)%s  TX: %" PRIu64 " F (%" PRIu64 " B)  RX: %" PRIu64 " F (%" PRIu64 " B)",
+                 badge, conn_str, lp_buf, cs.tx_frames, cs.tx_bytes, cs.rx_frames, cs.rx_bytes);
     } else {
-        snprintf(info_buf, sizeof(info_buf), "Mode: %.32s (%s)  TX: %" PRIu64 " B  RX: %" PRIu64 " B",
-                 badge, conn_str, cs.tx_bytes, cs.rx_bytes);
+        snprintf(info_buf, sizeof(info_buf), "Mode: %.42s (%s)%s  TX: %" PRIu64 " B  RX: %" PRIu64 " B",
+                 badge, conn_str, lp_buf, cs.tx_bytes, cs.rx_bytes);
     }
 
     if (cs.mode == SERIAL_MODE_NONE && host && host->serial_host) {

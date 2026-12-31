@@ -250,6 +250,10 @@ void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     safe_copy(cfg->serial_a, sizeof(cfg->serial_a), "none");
     safe_copy(cfg->serial_b, sizeof(cfg->serial_b), "none");
     safe_copy(cfg->serial_console, sizeof(cfg->serial_console), "none");
+    safe_copy(cfg->serial_io1_a, sizeof(cfg->serial_io1_a), "none");
+    safe_copy(cfg->serial_io1_b, sizeof(cfg->serial_io1_b), "none");
+    safe_copy(cfg->serial_io2_a, sizeof(cfg->serial_io2_a), "none");
+    safe_copy(cfg->serial_io2_b, sizeof(cfg->serial_io2_b), "none");
     cfg->io_boards = 1U;
     cfg->debug_local = true;
     cfg->ckpt_interval = 0U;
@@ -1184,6 +1188,70 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
                 return s7_wrong_type_arg_error(sc, "define-machine :serial-console", 0, v,
                                                "serial spec");
             }
+        } else if (kw_eq(sc, k, "serial-io1-a")) {
+            if (!parse_serial_spec(sc, ctx, v, tmp.serial_io1_a, sizeof(tmp.serial_io1_a))) {
+                return s7_wrong_type_arg_error(sc, "define-machine :serial-io1-a", 0, v, "serial spec");
+            }
+            if (tmp.io_boards < 2U) tmp.io_boards = 2U;
+        } else if (kw_eq(sc, k, "serial-io1-b")) {
+            if (!parse_serial_spec(sc, ctx, v, tmp.serial_io1_b, sizeof(tmp.serial_io1_b))) {
+                return s7_wrong_type_arg_error(sc, "define-machine :serial-io1-b", 0, v, "serial spec");
+            }
+            if (tmp.io_boards < 2U) tmp.io_boards = 2U;
+        } else if (kw_eq(sc, k, "serial-io2-a")) {
+            if (!parse_serial_spec(sc, ctx, v, tmp.serial_io2_a, sizeof(tmp.serial_io2_a))) {
+                return s7_wrong_type_arg_error(sc, "define-machine :serial-io2-a", 0, v, "serial spec");
+            }
+            if (tmp.io_boards < 3U) tmp.io_boards = 3U;
+        } else if (kw_eq(sc, k, "serial-io2-b")) {
+            if (!parse_serial_spec(sc, ctx, v, tmp.serial_io2_b, sizeof(tmp.serial_io2_b))) {
+                return s7_wrong_type_arg_error(sc, "define-machine :serial-io2-b", 0, v, "serial spec");
+            }
+            if (tmp.io_boards < 3U) tmp.io_boards = 3U;
+        } else if (kw_eq(sc, k, "eth1") || kw_eq(sc, k, "eth2")) {
+            size_t eidx = kw_eq(sc, k, "eth1") ? 0U : 1U;
+            if (!s7_is_string(v)) {
+                return s7_wrong_type_arg_error(sc, "define-machine :eth1/:eth2", 0, v, "string spec");
+            }
+            const char *es = s7_string(v);
+            EmuMachineExtraNetCfg *en = &tmp.extra_net[eidx];
+            if (strcmp(es, "none") == 0) {
+                en->net_mode = ETH_BACKEND_NONE;
+            } else if (strcmp(es, "user") == 0 || strcmp(es, "slirp") == 0) {
+                en->net_mode = ETH_BACKEND_USER;
+                en->net_chaos_addr[0] = '\0';
+            } else if (strncmp(es, "user+chaos:", 11) == 0 && es[11] != '\0') {
+                en->net_mode = ETH_BACKEND_USER;
+                safe_copy(en->net_chaos_addr, sizeof(en->net_chaos_addr), es + 11);
+            } else if (strncmp(es, "tap:", 4) == 0 && es[4] != '\0') {
+                en->net_mode = ETH_BACKEND_TAP;
+                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 4);
+            } else if (strncmp(es, "veth:", 5) == 0 && es[5] != '\0') {
+                en->net_mode = ETH_BACKEND_PACKET;
+                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 5);
+            } else if (strncmp(es, "pcap:", 5) == 0 && es[5] != '\0') {
+                en->net_mode = ETH_BACKEND_PCAP;
+                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 5);
+            } else if (strncmp(es, "chaos:", 6) == 0 && es[6] != '\0') {
+                en->net_mode = ETH_BACKEND_CHAOS;
+                safe_copy(en->net_chaos_addr, sizeof(en->net_chaos_addr), es + 6);
+            } else {
+                return s7_wrong_type_arg_error(sc, "define-machine :eth1/:eth2", 0, v,
+                                               "none|user|tap:..|veth:..|pcap:..|chaos:..");
+            }
+            if (tmp.io_boards < (uint32_t)(eidx + 2U)) {
+                tmp.io_boards = (uint32_t)(eidx + 2U);
+            }
+        } else if (kw_eq(sc, k, "eth1-mac") || kw_eq(sc, k, "eth2-mac")) {
+            size_t eidx = kw_eq(sc, k, "eth1-mac") ? 0U : 1U;
+            if (!s7_is_string(v) || !parse_mac_str(s7_string(v), tmp.extra_net[eidx].mac)) {
+                return s7_wrong_type_arg_error(sc, "define-machine :eth1-mac/:eth2-mac", 0, v,
+                                               "xx:xx:xx:xx:xx:xx");
+            }
+            tmp.extra_net[eidx].has_custom_mac = true;
+            if (tmp.io_boards < (uint32_t)(eidx + 2U)) {
+                tmp.io_boards = (uint32_t)(eidx + 2U);
+            }
         } else if (kw_eq(sc, k, "debug-local")) {
             tmp.debug_local = s7_boolean(sc, v);
         } else if (kw_eq(sc, k, "debug-tcp")) {
@@ -1579,6 +1647,59 @@ static void format_define_machine_sexpr(EmuStrBuf *sb, const EmuMachineConfig *c
         esb_puts(sb, "  :serial-console ");
         esb_append_escaped_str(sb, cfg->serial_console);
         esb_putc(sb, '\n');
+    }
+    if (cfg->serial_io1_a[0] != '\0' && strcmp(cfg->serial_io1_a, "none") != 0) {
+        esb_puts(sb, "  :serial-io1-a ");
+        esb_append_escaped_str(sb, cfg->serial_io1_a);
+        esb_putc(sb, '\n');
+    }
+    if (cfg->serial_io1_b[0] != '\0' && strcmp(cfg->serial_io1_b, "none") != 0) {
+        esb_puts(sb, "  :serial-io1-b ");
+        esb_append_escaped_str(sb, cfg->serial_io1_b);
+        esb_putc(sb, '\n');
+    }
+    if (cfg->serial_io2_a[0] != '\0' && strcmp(cfg->serial_io2_a, "none") != 0) {
+        esb_puts(sb, "  :serial-io2-a ");
+        esb_append_escaped_str(sb, cfg->serial_io2_a);
+        esb_putc(sb, '\n');
+    }
+    if (cfg->serial_io2_b[0] != '\0' && strcmp(cfg->serial_io2_b, "none") != 0) {
+        esb_puts(sb, "  :serial-io2-b ");
+        esb_append_escaped_str(sb, cfg->serial_io2_b);
+        esb_putc(sb, '\n');
+    }
+    for (size_t ei = 0U; ei < 2U; ei++) {
+        const EmuMachineExtraNetCfg *en = &cfg->extra_net[ei];
+        if (en->net_mode != ETH_BACKEND_NONE) {
+            char espec[192];
+            if (en->net_mode == ETH_BACKEND_USER) {
+                if (en->net_chaos_addr[0] != '\0') {
+                    snprintf(espec, sizeof(espec), "user+chaos:%.127s", en->net_chaos_addr);
+                } else {
+                    snprintf(espec, sizeof(espec), "user");
+                }
+            } else if (en->net_mode == ETH_BACKEND_TAP) {
+                snprintf(espec, sizeof(espec), "tap:%.63s", en->net_ifname);
+            } else if (en->net_mode == ETH_BACKEND_PACKET) {
+                snprintf(espec, sizeof(espec), "veth:%.63s", en->net_ifname);
+            } else if (en->net_mode == ETH_BACKEND_PCAP) {
+                snprintf(espec, sizeof(espec), "pcap:%.63s", en->net_ifname);
+            } else if (en->net_mode == ETH_BACKEND_CHAOS) {
+                snprintf(espec, sizeof(espec), "chaos:%.127s",
+                         en->net_chaos_addr[0] ? en->net_chaos_addr : "127.0.0.1:42042");
+            } else {
+                snprintf(espec, sizeof(espec), "none");
+            }
+            esb_printf(sb, "  :eth%u         ", (unsigned)(ei + 1U));
+            esb_append_escaped_str(sb, espec);
+            esb_putc(sb, '\n');
+        }
+        if (en->has_custom_mac) {
+            esb_printf(sb, "  :eth%u-mac     \"%02x:%02x:%02x:%02x:%02x:%02x\"\n",
+                       (unsigned)(ei + 1U),
+                       (unsigned)en->mac[0], (unsigned)en->mac[1], (unsigned)en->mac[2],
+                       (unsigned)en->mac[3], (unsigned)en->mac[4], (unsigned)en->mac[5]);
+        }
     }
     if (cfg->io_boards > 1U && cfg->io_boards <= EMU_MACHINE_MAX_IO_BOARDS) {
         esb_printf(sb, "  :io-boards    %u\n", (unsigned)cfg->io_boards);

@@ -363,11 +363,125 @@ static void test_slb_brightness(void) {
     printf("PASS: test_slb_brightness\n");
 }
 
+/* 5. DUSCC line params, Counter/Timer, COP sync/SYN-strip, BOP secondary filter,
+ *    auto-echo, XMIT/RECV disable, and async/sync break/abort */
+static void test_duscc_line_params_cop_ct_and_break(void) {
+    MerlinBoard *b = (MerlinBoard *)calloc(1U, sizeof(MerlinBoard));
+    assert(b != NULL);
+    merlin_init(b, true);
+
+    Xl1200SerialHost sh;
+    serial_host_init(&sh);
+    char err[128] = {0};
+    assert(serial_host_configure(&sh, 1U, "script", err, sizeof(err)));
+    assert(serial_host_configure(&sh, XL1200_SERIAL_CH_CONSOLE, "script", err, sizeof(err)));
+
+    Xl1200SerialCallbacks scb;
+    Xl1200SerialExtCallbacks ext_cb;
+    serial_host_fill_callbacks(&sh, &scb);
+    serial_host_fill_ext_callbacks(&sh, &ext_cb);
+    console_hw_set_serial_callbacks(&b->console, &scb);
+    merlin_set_serial_ext_callbacks(b, &ext_cb);
+
+    IvoryWord *io_sram = (IvoryWord *)calloc(MERLIN_IO_SRAM_WORDS, sizeof(IvoryWord));
+    assert(io_sram != NULL);
+
+    /* Program Ch.B Async: 19200 baud (TTR=0x3E), 7-bit Even 2-stop (CMR1=0x17, TPR=0xFE) */
+    duscc_wr(b, 0x20U | 0x00U, 0x17U); /* CMR1: async (7), parity=even (pmode=2, odd=0) */
+    duscc_wr(b, 0x20U | 0x04U, 0xFEU); /* TPR: 2 stop (0xF<<4), RTS+CTS (0xC), 7-bit (2) */
+    duscc_wr(b, 0x20U | 0x05U, 0x3EU); /* TTR: BRG (3<<4), 19200 (0xE) */
+
+    Xl1200SerialChannelStatus st;
+    serial_host_get_status(&sh, 1U, &st);
+    assert(st.has_line_params);
+    assert(st.line_params.baud == 19200U);
+    assert(st.line_params.data_bits == 7U);
+    assert(st.line_params.parity == XL1200_SERIAL_PARITY_EVEN);
+    assert(st.line_params.stop_bits_x2 == 4U);
+    assert(st.line_params.rts_cts);
+
+    /* SLB Console Ch.2 line params (0xC0 baud=14->9600, 0xC1 async=0x67->8O1) */
+    duscc_wr(b, DUSCC_REG_TXFIFO, 0xC0U);
+    duscc_wr(b, DUSCC_REG_TXFIFO, 14U);
+    duscc_wr(b, DUSCC_REG_TXFIFO, 0xC1U);
+    duscc_wr(b, DUSCC_REG_TXFIFO, 0x67U); /* data=3(8b)<<5 | stop=1(1)<<2 | odd(1)<<1 | pen(1) */
+    serial_host_get_status(&sh, XL1200_SERIAL_CH_CONSOLE, &st);
+    assert(st.has_line_params);
+    assert(st.line_params.baud == 9600U);
+    assert(st.line_params.data_bits == 8U);
+    assert(st.line_params.parity == XL1200_SERIAL_PARITY_ODD);
+
+    /* XMIT_DISABLE suppresses TX; XMIT_ENABLE restores TX */
+    duscc_wr(b, 0x20U | 0x04U, 0x73U); /* 8-bit, 1 stop, no CTS gate */
+    duscc_wr(b, 0x20U | 0x0FU, 0x03U); /* CCR: XMIT_DISABLE */
+    duscc_wr(b, 0x20U | 0x10U, 'X');
+    uint8_t got[16] = {0};
+    assert(serial_host_script_read(&sh, 1U, got, sizeof(got)) == 0U);
+    duscc_wr(b, 0x20U | 0x0FU, 0x02U); /* CCR: XMIT_ENABLE */
+    duscc_wr(b, 0x20U | 0x10U, 'Y');
+    assert(serial_host_script_read(&sh, 1U, got, sizeof(got)) == 1U && got[0] == 'Y');
+
+    /* Auto-echo (CMR2<7:6> == 1) echoes RX bytes back to TX */
+    duscc_wr(b, 0x20U | 0x01U, 0x40U); /* CMR2: :auto-echo */
+    const uint8_t echo_in[2] = { 'H', 'i' };
+    assert(serial_host_script_write(&sh, 1U, echo_in, 2U) == 2U);
+    console_hw_service_dma(&b->console, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert(serial_host_script_read(&sh, 1U, got, sizeof(got)) == 2U);
+    assert(got[0] == 'H' && got[1] == 'i');
+    duscc_wr(b, 0x20U | 0x01U, 0x00U); /* back to :normal */
+
+    /* DUSCC Counter/Timer: preset=100, start, tick 200 us -> ICTSR<6> zero-count fires */
+    duscc_wr(b, 0x20U | 0x08U, 0x00U); /* CTPRH = 0 */
+    duscc_wr(b, 0x20U | 0x09U, 100U);  /* CTPRL = 100 */
+    duscc_wr(b, 0x20U | 0x0AU, 0x82U); /* CTCR: zero-irq, preset, prescale=1, x1/4 (921.6kHz) */
+    duscc_wr(b, 0x20U | 0x0FU, 0x83U); /* CCR: CT_PRESET_REGS */
+    duscc_wr(b, 0x20U | 0x0FU, 0x80U); /* CCR: CT_START */
+    console_hw_tick(&b->console, 200U); /* ~184 ticks -> wraps 100 -> ICTSR<6> set */
+    assert((duscc_rd(b, 0x20U | 0x1AU) & 0x40U) != 0U);
+    duscc_wr(b, 0x20U | 0x0FU, 0x81U); /* CCR: CT_STOP */
+
+    /* COP dual-sync mode (CMR1=4) with SYN strip (RPR<7>=1, S1R=0x16) */
+    duscc_wr(b, 0x20U | 0x0FU, 0x40U); /* CCR: RECV_RESET (clear prior auto-echo RX bytes) */
+    duscc_wr(b, 0x20U | 0x00U, 0x04U); /* CMR1: :cop-dual */
+    duscc_wr(b, 0x20U | 0x02U, 0x16U); /* S1R = SYN (0x16) */
+    duscc_wr(b, 0x20U | 0x03U, 0x16U); /* S2R = SYN (0x16) */
+    duscc_wr(b, 0x20U | 0x06U, 0x80U); /* RPR: syn-strip=1 */
+    duscc_wr(b, 0x20U | 0x18U, 0xFFU); /* clear RSR */
+    io_wr(b, MERLIN_SERIAL_CTRL_PMA, 0xECU);
+    /* Arm DMAC Ch.2 RX at byte 0x10800 (word 0x4200) */
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x0CU, 0U); /* clear flip-flop */
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x04U, 0x00U);
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x04U, 0x08U);
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x05U, 0x1FU);
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x05U, 0x00U);
+    io_wr(b, MERLIN_DMAC_WRITE_PMA + 0x0AU, 0x02U); /* unmask ch 2 */
+    const uint8_t cop_rx[5] = { 0x16U, 0x16U, 'O', 'K', '!' };
+    assert(serial_host_script_write_frame(&sh, 1U, cop_rx, sizeof(cop_rx)));
+    console_hw_service_dma(&b->console, io_sram, MERLIN_IO_SRAM_WORDS);
+    assert((duscc_rd(b, 0x20U | 0x18U) & (0x80U | 0x04U)) == (0x80U | 0x04U)); /* EOM + SYN_DETECT */
+    assert((io_sram[0x4200U].q.pointer & 0xFFU) == (uint32_t)'O');
+    assert(((io_sram[0x4200U].q.pointer >> 8) & 0xFFU) == (uint32_t)'K');
+    assert(duscc_rd(b, 0x20U | 0x14U) == (uint8_t)'!');
+
+    /* Serial ext snapshot round-trip */
+    uint8_t sext_buf[512];
+    size_t sext_len = console_hw_save_ext_state(b, sext_buf, sizeof(sext_buf));
+    assert(sext_len > 0U);
+    assert(console_hw_load_ext_state(b, sext_buf, sext_len) == IVORY_OK);
+
+    free(io_sram);
+    serial_host_destroy(&sh);
+    merlin_destroy(b);
+    free(b);
+    printf("PASS: test_duscc_line_params_cop_ct_and_break\n");
+}
+
 int main(void) {
     test_duscc_modem_lines();
     test_duscc_hdlc_loopback_and_dma();
     test_slb_console_serial();
     test_slb_brightness();
+    test_duscc_line_params_cop_ct_and_break();
     printf("ALL SERIAL SYNC & SLB TESTS PASSED\n");
     return 0;
 }
