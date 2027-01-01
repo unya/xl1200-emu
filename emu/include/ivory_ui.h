@@ -27,6 +27,7 @@ extern "C" {
 #endif
 
 #define XL1200_TOP_MENUBAR_HEIGHT 28
+#define XL1200_TABBAR_HEIGHT      26
 
 /* Forward declarations so sdl_console.c stays free of script/serial/snapshot headers */
 struct EmuMachineConfig;

@@ -374,6 +374,149 @@ void ui_draw_top_menubar(UiWorkbench *wb, int out_w) {
     ctx->style->spacing = old_spc;
 }
 
+void ui_draw_display_tabbar(UiWorkbench *wb, int out_w) {
+    if (!wb) {
+        return;
+    }
+    mu_Context *ctx = &wb->mu;
+    Xl1200Console *con = wb->host.con;
+    bool has_tabs = (con != NULL) && sdl_console_has_tabbed_displays(con);
+    mu_Container *bar = mu_get_container(ctx, "##tabbar");
+    if (!has_tabs) {
+        if (bar) {
+            bar->open = 0;
+        }
+        return;
+    }
+    if (bar) {
+        bar->rect = mu_rect(0, XL1200_TOP_MENUBAR_HEIGHT, out_w, XL1200_TABBAR_HEIGHT);
+        bar->open = 1;
+    }
+
+    char head_labels[SDL_CONSOLE_MAX_COLOR_HEADS][48];
+    uint32_t nheads = wb_enum_color_heads(wb, head_labels);
+    bool color_prim = sdl_console_is_color_primary(con);
+    int active_tab = sdl_console_get_active_tab(con);
+
+    typedef struct {
+        int  tab_id;
+        char label[56];
+    } TabEntry;
+    TabEntry tabs[SDL_CONSOLE_MAX_COLOR_HEADS + 2U];
+    int ntabs = 0;
+
+    /* Primary display is always the first tab */
+    tabs[ntabs].tab_id = -1;
+    if (color_prim) {
+        snprintf(tabs[ntabs].label, sizeof(tabs[ntabs].label), "%.48s",
+                 (nheads > 0U && head_labels[0][0] != '\0') ? head_labels[0] : "FrameThrower CCU");
+    } else {
+        snprintf(tabs[ntabs].label, sizeof(tabs[ntabs].label), "B&W Console");
+    }
+    ntabs++;
+
+    /* Docked B&W display when in color-primary mode */
+    if (color_prim && sdl_console_is_bw_visible(con) && sdl_console_is_bw_tabbed(con)) {
+        tabs[ntabs].tab_id = -2;
+        snprintf(tabs[ntabs].label, sizeof(tabs[ntabs].label), "B&W Console");
+        ntabs++;
+    }
+
+    /* Docked non-primary color heads */
+    for (uint32_t hi = 0U; hi < nheads; hi++) {
+        if (hi == 0U && color_prim) {
+            continue;
+        }
+        if (sdl_console_is_color_head_visible(con, hi) &&
+            sdl_console_is_color_head_tabbed(con, hi)) {
+            tabs[ntabs].tab_id = (int)hi;
+            snprintf(tabs[ntabs].label, sizeof(tabs[ntabs].label), "%.48s", head_labels[hi]);
+            ntabs++;
+        }
+    }
+
+    int old_pad = ctx->style->padding;
+    int old_spc = ctx->style->spacing;
+    ctx->style->padding = 2;
+    ctx->style->spacing = 4;
+
+    int opt = MU_OPT_NOTITLE | MU_OPT_NORESIZE | MU_OPT_NOSCROLL | MU_OPT_NOCLOSE;
+    if (mu_begin_window_ex(ctx, "##tabbar",
+                           mu_rect(0, XL1200_TOP_MENUBAR_HEIGHT, out_w, XL1200_TABBAR_HEIGHT),
+                           opt)) {
+        int widths[SDL_CONSOLE_MAX_COLOR_HEADS + 4U];
+        int n_cols = 0;
+        int used_w = 4;
+        for (int i = 0; i < ntabs; i++) {
+            int bw = ui_btn_w(ctx, tabs[i].label, 84);
+            widths[n_cols++] = bw;
+            used_w += bw + 4;
+        }
+        bool show_popout = (active_tab != -1);
+        int pop_w = show_popout ? ui_btn_w(ctx, "Pop Out", 74) : 0;
+        int right_w = show_popout ? (pop_w + 8) : 4;
+        int spacer_w = out_w - used_w - right_w;
+        if (spacer_w < 4) {
+            spacer_w = 4;
+        }
+        widths[n_cols++] = spacer_w;
+        if (show_popout) {
+            widths[n_cols++] = pop_w;
+        }
+
+        int row_h = XL1200_TABBAR_HEIGHT - 4;
+        mu_layout_row(ctx, n_cols, widths, row_h);
+
+        mu_Color old_btn = ctx->style->colors[MU_COLOR_BUTTON];
+        mu_Color old_hov = ctx->style->colors[MU_COLOR_BUTTONHOVER];
+        mu_Color old_foc = ctx->style->colors[MU_COLOR_BUTTONFOCUS];
+
+        for (int i = 0; i < ntabs; i++) {
+            bool is_active = (tabs[i].tab_id == active_tab);
+            if (is_active) {
+                ctx->style->colors[MU_COLOR_BUTTON]      = mu_color(62, 92, 138, 255);
+                ctx->style->colors[MU_COLOR_BUTTONHOVER] = mu_color(76, 110, 162, 255);
+                ctx->style->colors[MU_COLOR_BUTTONFOCUS] = mu_color(92, 128, 184, 255);
+            } else {
+                ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
+                ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
+                ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
+            }
+            mu_push_id(ctx, &tabs[i].tab_id, (int)sizeof(tabs[i].tab_id));
+            if (mu_button(ctx, tabs[i].label)) {
+                sdl_console_set_active_tab(con, tabs[i].tab_id);
+            }
+            mu_pop_id(ctx);
+        }
+        ctx->style->colors[MU_COLOR_BUTTON]      = old_btn;
+        ctx->style->colors[MU_COLOR_BUTTONHOVER] = old_hov;
+        ctx->style->colors[MU_COLOR_BUTTONFOCUS] = old_foc;
+
+        mu_label(ctx, "");
+
+        if (show_popout) {
+            if (mu_button(ctx, "Pop Out")) {
+                if (active_tab == -2) {
+                    sdl_console_set_bw_tabbed(con, false);
+                    wb_set_status(wb, "Popped out B&W Console");
+                } else if (active_tab >= 0 && active_tab < (int)SDL_CONSOLE_MAX_COLOR_HEADS) {
+                    sdl_console_set_color_head_tabbed(con, (uint32_t)active_tab, false);
+                    char st_msg[96];
+                    snprintf(st_msg, sizeof(st_msg), "Popped out %.48s",
+                             ((uint32_t)active_tab < nheads && head_labels[active_tab][0] != '\0')
+                                 ? head_labels[active_tab]
+                                 : "Color Monitor");
+                    wb_set_status(wb, st_msg);
+                }
+            }
+        }
+        mu_end_window(ctx);
+    }
+
+    ctx->style->padding = old_pad;
+    ctx->style->spacing = old_spc;
+}
+
 void ui_open_window(bool *win_flag, bool *reopen_flag) {
     if (win_flag) {
         *win_flag = true;
@@ -401,7 +544,12 @@ void ui_prepare_window_open(UiWorkbench *wb, bool *reopen_flag,
     }
     int out_w = (wb->last_out_w > 0) ? wb->last_out_w : (int)XL1200_OVERSCAN_TRIM_W;
     int out_h = (wb->last_out_h > 0) ? wb->last_out_h : 862;
-    int min_y = wb->last_is_fullscreen ? 0 : XL1200_TOP_MENUBAR_HEIGHT;
+    int min_y = wb->last_is_fullscreen
+                    ? 0
+                    : (XL1200_TOP_MENUBAR_HEIGHT +
+                       ((wb->host.con && sdl_console_has_tabbed_displays(wb->host.con))
+                            ? XL1200_TABBAR_HEIGHT
+                            : 0));
     if (cnt->rect.w > out_w - 8) {
         cnt->rect.w = (out_w > 120) ? (out_w - 8) : default_rect.w;
     }
@@ -489,9 +637,22 @@ static int ui_dropdown_item_count(UiWorkbench *wb) {
         return (int)((n_act > 0U ? n_act : 1U) + 8U);
     }
     case TOP_MENU_VIEW: {
+        bool color_prim = (wb->host.con != NULL) && sdl_console_is_color_primary(wb->host.con);
         uint32_t nheads = wb_enum_color_heads(wb, NULL);
-        int extra_color = (nheads > 1U) ? (int)(nheads - 1U) : 0;
-        return ((wb->host.con && sdl_console_is_color_primary(wb->host.con)) ? 15 : 14) + extra_color;
+        int count = 13; /* 5 top + 8 bottom fixed items */
+        if (nheads == 0U) {
+            count += 1;
+        } else {
+            int dockable_color = color_prim ? (int)(nheads - 1U) : (int)nheads;
+            count += (int)nheads + dockable_color;
+        }
+        if (color_prim) {
+            count += 2; /* B&W visibility + B&W Dock/Pop Out */
+        }
+        if (color_prim || nheads > 0U) {
+            count += 1; /* Dock All / Pop Out All */
+        }
+        return count;
     }
     case TOP_MENU_KEYMAP:  return (int)IVORY_KEYMAP_COUNT;
     default:               return 1;
@@ -779,6 +940,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
             {
                 char head_labels[SDL_CONSOLE_MAX_COLOR_HEADS][48];
                 uint32_t nheads = wb_enum_color_heads(wb, head_labels);
+                bool color_prim = (wb->host.con != NULL) && sdl_console_is_color_primary(wb->host.con);
                 if (nheads == 0U) {
                     if (mu_button_ex(ctx, "  Show Color Monitor", 0, 0)) {
                         wb_set_status(wb, "Color Monitor unavailable (enable Univision/FrameThrower/IVFB in Machine Setup)");
@@ -800,7 +962,7 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                         if (mu_button_ex(ctx, item_lbl, 0, 0)) {
                             if (wb->host.con) {
                                 bool next_vis = !color_vis;
-                                if (hi == 0U && sdl_console_is_color_primary(wb->host.con)) {
+                                if (hi == 0U && color_prim) {
                                     next_vis = true;
                                 }
                                 sdl_console_set_color_head_visible(wb->host.con, hi, next_vis);
@@ -811,16 +973,76 @@ void ui_draw_open_dropdown(UiWorkbench *wb, int out_w) {
                             }
                             wb->open_menu = TOP_MENU_NONE;
                         }
+                        if (!(hi == 0U && color_prim)) {
+                            bool is_tabbed = wb->host.con
+                                                 ? sdl_console_is_color_head_tabbed(wb->host.con, hi)
+                                                 : false;
+                            char dock_lbl[96];
+                            if (nheads == 1U) {
+                                snprintf(dock_lbl, sizeof(dock_lbl), "%s",
+                                         is_tabbed ? "* Pop Out Color Window" : "  Dock Color as Tab");
+                            } else {
+                                snprintf(dock_lbl, sizeof(dock_lbl),
+                                         is_tabbed ? "* Pop Out %.40s" : "  Dock %.40s as Tab",
+                                         head_labels[hi]);
+                            }
+                            if (mu_button_ex(ctx, dock_lbl, 0, 0)) {
+                                if (wb->host.con) {
+                                    sdl_console_set_color_head_tabbed(wb->host.con, hi, !is_tabbed);
+                                    char st_msg[96];
+                                    snprintf(st_msg, sizeof(st_msg), "%.48s: %s",
+                                             head_labels[hi],
+                                             !is_tabbed ? "Docked as tab" : "Popped out");
+                                    wb_set_status(wb, st_msg);
+                                }
+                                wb->open_menu = TOP_MENU_NONE;
+                            }
+                        }
                     }
                 }
-            }
-            if (wb->host.con && sdl_console_is_color_primary(wb->host.con)) {
-                bool bw_vis = sdl_console_is_bw_visible(wb->host.con);
-                if (mu_button_ex(ctx, bw_vis ? "* B&W Console (Debug)" : "  B&W Console (Debug)", 0, 0)) {
-                    sdl_console_set_bw_visible(wb->host.con, !bw_vis);
-                    wb_set_status(wb, !bw_vis ? "B&W Debug Console: Visible"
-                                              : "B&W Debug Console: Hidden");
-                    wb->open_menu = TOP_MENU_NONE;
+                if (color_prim) {
+                    bool bw_vis = sdl_console_is_bw_visible(wb->host.con);
+                    if (mu_button_ex(ctx, bw_vis ? "* B&W Console (Debug)" : "  B&W Console (Debug)", 0, 0)) {
+                        sdl_console_set_bw_visible(wb->host.con, !bw_vis);
+                        wb_set_status(wb, !bw_vis ? "B&W Debug Console: Visible"
+                                                  : "B&W Debug Console: Hidden");
+                        wb->open_menu = TOP_MENU_NONE;
+                    }
+                    bool bw_tabbed = sdl_console_is_bw_tabbed(wb->host.con);
+                    if (mu_button_ex(ctx,
+                                     bw_tabbed ? "* Pop Out B&W Window" : "  Dock B&W as Tab",
+                                     0, 0)) {
+                        sdl_console_set_bw_tabbed(wb->host.con, !bw_tabbed);
+                        wb_set_status(wb, !bw_tabbed ? "B&W Console: Docked as tab"
+                                                     : "B&W Console: Popped out");
+                        wb->open_menu = TOP_MENU_NONE;
+                    }
+                }
+                if (color_prim || nheads > 0U) {
+                    bool any_tabbed = (wb->host.con != NULL) &&
+                                      sdl_console_has_tabbed_displays(wb->host.con);
+                    if (mu_button_ex(ctx,
+                                     any_tabbed ? "Pop Out All Tabs" : "Dock All Displays as Tabs",
+                                     0, 0)) {
+                        if (wb->host.con) {
+                            bool target = !any_tabbed;
+                            if (color_prim) {
+                                sdl_console_set_bw_tabbed(wb->host.con, target);
+                            }
+                            for (uint32_t hi = 0U; hi < nheads; hi++) {
+                                if (hi == 0U && color_prim) {
+                                    continue;
+                                }
+                                sdl_console_set_color_head_tabbed(wb->host.con, hi, target);
+                            }
+                            if (target) {
+                                sdl_console_set_active_tab(wb->host.con, -1);
+                            }
+                            wb_set_status(wb, target ? "Docked all displays as tabs"
+                                                     : "Popped out all display tabs");
+                        }
+                        wb->open_menu = TOP_MENU_NONE;
+                    }
                 }
             }
             {

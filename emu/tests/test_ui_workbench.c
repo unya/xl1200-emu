@@ -1007,6 +1007,69 @@ int main(void) {
     ui_click_label(wb, &board->console, mem, "View");
     ui_click_label(wb, &board->console, mem, "  Show Color Monitor");
     assert(sdl_console_is_color_visible(&board->console));
+
+    /* 8b. Tabbed display mode: dock via View menu, switch tabs, pop out via tab bar & Dock/Pop Out All. */
+    assert(!sdl_console_has_tabbed_displays(&board->console));
+    assert(!sdl_console_is_color_head_tabbed(&board->console, 0U));
+    assert(sdl_console_get_active_tab(&board->console) == -1);
+    sdl_console_present(&board->console, mem);
+    assert(sdl_console_get_vram_rect(&board->console, &vx, &vy, &vw, &vh));
+    assert(vy >= (float)XL1200_TOP_MENUBAR_HEIGHT &&
+           vy < (float)(XL1200_TOP_MENUBAR_HEIGHT + XL1200_TABBAR_HEIGHT));
+
+    /* Supply a dummy color frame so tab_tex creation + blitting is exercised too. */
+    static uint32_t dummy_color_fb[64 * 64];
+    for (size_t i = 0U; i < 64U * 64U; i++) {
+        dummy_color_fb[i] = UINT32_C(0xFF224488);
+    }
+    sdl_console_present_color_head(&board->console, 0U, dummy_color_fb, 64U, 64U, true, "FrameThrower");
+
+    ui_click_label(wb, &board->console, mem, "View");
+    ui_click_label(wb, &board->console, mem, "  Dock Color as Tab");
+    sdl_console_present(&board->console, mem);
+    assert(sdl_console_is_color_head_tabbed(&board->console, 0U));
+    assert(sdl_console_has_tabbed_displays(&board->console));
+    assert(sdl_console_get_active_tab(&board->console) == 0);
+    assert(sdl_console_get_vram_rect(&board->console, &vx, &vy, &vw, &vh));
+    assert(vy >= (float)(XL1200_TOP_MENUBAR_HEIGHT + XL1200_TABBAR_HEIGHT));
+    assert(ui_workbench_find_label_rect(wb, "B&W Console", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "FrameThrower", NULL, NULL, NULL, NULL));
+    assert(ui_workbench_find_label_rect(wb, "Pop Out", NULL, NULL, NULL, NULL));
+
+    /* Switch to B&W Console tab -> active_tab == -1 and Pop Out button hidden. */
+    ui_click_label(wb, &board->console, mem, "B&W Console");
+    sdl_console_present(&board->console, mem);
+    assert(sdl_console_get_active_tab(&board->console) == -1);
+    assert(!ui_workbench_find_label_rect(wb, "Pop Out", NULL, NULL, NULL, NULL));
+
+    /* Switch back to FrameThrower tab -> Pop Out button returns; click Pop Out to undock. */
+    ui_click_label(wb, &board->console, mem, "FrameThrower");
+    sdl_console_present(&board->console, mem);
+    assert(sdl_console_get_active_tab(&board->console) == 0);
+    assert(ui_workbench_find_label_rect(wb, "Pop Out", NULL, NULL, NULL, NULL));
+
+    ui_click_label(wb, &board->console, mem, "Pop Out");
+    sdl_console_present(&board->console, mem);
+    assert(!sdl_console_is_color_head_tabbed(&board->console, 0U));
+    assert(!sdl_console_has_tabbed_displays(&board->console));
+    assert(sdl_console_get_active_tab(&board->console) == -1);
+    assert(sdl_console_get_vram_rect(&board->console, &vx, &vy, &vw, &vh));
+    assert(vy >= (float)XL1200_TOP_MENUBAR_HEIGHT &&
+           vy < (float)(XL1200_TOP_MENUBAR_HEIGHT + XL1200_TABBAR_HEIGHT));
+
+    /* Dock All Displays as Tabs -> Pop Out All Tabs via View menu. */
+    ui_click_label(wb, &board->console, mem, "View");
+    ui_click_label(wb, &board->console, mem, "Dock All Displays as Tabs");
+    sdl_console_present(&board->console, mem);
+    assert(sdl_console_has_tabbed_displays(&board->console));
+    assert(sdl_console_is_color_head_tabbed(&board->console, 0U));
+    ui_click_label(wb, &board->console, mem, "View");
+    ui_click_label(wb, &board->console, mem, "Pop Out All Tabs");
+    sdl_console_present(&board->console, mem);
+    assert(!sdl_console_has_tabbed_displays(&board->console));
+    assert(!sdl_console_is_color_head_tabbed(&board->console, 0U));
+    printf("PASS: test_view_tabbed_display_dock_switch_and_popout\n");
+
     sdl_console_set_color_enabled(&board->console, false);
     cfg.vme_framethrower = false;
     cfg.vme_univision = saved_uni;

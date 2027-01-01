@@ -141,6 +141,13 @@ void        sdl_console_set_color_primary(Xl1200Console *con, bool color_primary
 bool        sdl_console_is_color_primary(const Xl1200Console *con);
 void        sdl_console_set_bw_visible(Xl1200Console *con, bool visible);
 bool        sdl_console_is_bw_visible(const Xl1200Console *con);
+bool        sdl_console_is_color_head_tabbed(const Xl1200Console *con, uint32_t head_idx);
+void        sdl_console_set_color_head_tabbed(Xl1200Console *con, uint32_t head_idx, bool tabbed);
+bool        sdl_console_is_bw_tabbed(const Xl1200Console *con);
+void        sdl_console_set_bw_tabbed(Xl1200Console *con, bool tabbed);
+int         sdl_console_get_active_tab(const Xl1200Console *con);
+void        sdl_console_set_active_tab(Xl1200Console *con, int tab_id);
+bool        sdl_console_has_tabbed_displays(const Xl1200Console *con);
 void        sdl_console_compose_frame(Xl1200Console *con, const IvoryMem *mem,
                                       uint32_t *dst_argb, uint32_t width,
                                       uint32_t total_height);

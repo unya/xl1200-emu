@@ -228,6 +228,7 @@ int ui_btn_w(const mu_Context *ctx, const char *label, int min_w);
 void ui_dlg_mu_ensure(void);
 void ui_do_reload_core(UiWorkbench *wb);
 void ui_drain_dialog_result(UiWorkbench *wb);
+void ui_draw_display_tabbar(UiWorkbench *wb, int out_w);
 void ui_draw_machine_setup(UiWorkbench *wb);
 void ui_draw_open_dropdown(UiWorkbench *wb, int out_w);
 void ui_draw_repl_window(UiWorkbench *wb);

@@ -774,12 +774,17 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
 
     wb->last_click_dismissed_menu = false;
 
+    int top_chrome_h = XL1200_TOP_MENUBAR_HEIGHT +
+                       ((wb->host.con && sdl_console_has_tabbed_displays(wb->host.con))
+                            ? XL1200_TABBAR_HEIGHT
+                            : 0);
+
     switch (ev->type) {
     case SDL_EVENT_MOUSE_MOTION: {
         int mx = (int)ev->motion.x;
         int my = (int)ev->motion.y;
         mu_input_mousemove(&wb->mu, mx, my);
-        if ((!is_fullscreen && my < XL1200_TOP_MENUBAR_HEIGHT) ||
+        if ((!is_fullscreen && my < top_chrome_h) ||
             wb->open_menu != TOP_MENU_NONE ||
             ui_point_over_container(&wb->mu, mx, my)) {
             return true;
@@ -800,12 +805,13 @@ static bool ui_overlay_handle_event(void *vctx, const void *sdl_event,
             mb = MU_MOUSE_MIDDLE;
         }
         bool over_bar = (!is_fullscreen && my < XL1200_TOP_MENUBAR_HEIGHT);
+        bool over_tabbar = (!is_fullscreen && my >= XL1200_TOP_MENUBAR_HEIGHT && my < top_chrome_h);
         bool over_drop = (wb->open_menu != TOP_MENU_NONE &&
                           mx >= wb->dropdown_rect.x &&
                           mx < (wb->dropdown_rect.x + wb->dropdown_rect.w) &&
                           my >= wb->dropdown_rect.y &&
                           my < (wb->dropdown_rect.y + wb->dropdown_rect.h));
-        bool over_ui = over_bar || over_drop || ui_point_over_container(&wb->mu, mx, my);
+        bool over_ui = over_bar || over_tabbar || over_drop || ui_point_over_container(&wb->mu, mx, my);
 
         if (ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             if (wb->open_menu != TOP_MENU_NONE && !over_bar && !over_drop) {
@@ -1076,11 +1082,16 @@ static void ui_overlay_render(void *vctx, void *sdl_renderer,
 
     if (is_fullscreen) {
         wb->open_menu = TOP_MENU_NONE;
+        mu_Container *tb = mu_get_container(&wb->mu, "##tabbar");
+        if (tb) {
+            tb->open = 0;
+        }
     }
 
     mu_begin(&wb->mu);
     if (!is_fullscreen) {
         ui_draw_top_menubar(wb, out_w);
+        ui_draw_display_tabbar(wb, out_w);
         ui_draw_open_dropdown(wb, out_w);
     }
     ui_draw_machine_setup(wb);
