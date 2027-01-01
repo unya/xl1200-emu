@@ -999,155 +999,88 @@ _INSTANCE_PROP = {
 def build_tool_specs() -> List[Dict[str, Any]]:
     return [
         {
-            "name": "list_instances",
+            "name": "instances",
             "description": (
-                "Discover all live local Ivory XL1200 emulator instances (AF_UNIX / Windows Named Pipes) "
-                "plus any registered TCP or MCP-launched instances, and optionally query their live state in parallel."
+                "Manage Ivory XL1200 emulator instances: 'list' (discover local AF_UNIX sockets / "
+                "Windows Named Pipes + registered/launched instances and probe state), 'register' "
+                "(alias a TCP/socket/pipe endpoint), 'unregister' (remove alias), or 'launch' "
+                "(spawn a new headless/GUI ivory-xl1200 instance and wait for IPC readiness)."
             ),
             "inputSchema": {
                 "type": "object",
+                "required": ["action"],
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "register", "unregister", "launch"],
+                    },
                     "probe_state": {
                         "type": "boolean",
-                        "description": "Query live CPU/board state from each instance in parallel (default true).",
+                        "description": "For 'list': query live CPU/board state in parallel (default true).",
                         "default": True,
-                    }
-                },
-            },
-            "annotations": {"readOnlyHint": True},
-        },
-        {
-            "name": "register_instance",
-            "description": (
-                "Register a remote TCP (host:port), Unix socket, or Windows Named Pipe endpoint under a "
-                "friendly alias, or assign an alias to an already-discovered local instance."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["alias", "endpoint"],
-                "properties": {
-                    "alias": {"type": "string", "description": "Short alias (e.g. 'node-a', 'genera83')."},
+                    },
+                    "alias": {"type": "string", "description": "Alias for 'register' or 'launch'."},
+                    "instance": {"type": "string", "description": "Alias or endpoint to remove for 'unregister'."},
                     "endpoint": {
                         "type": "string",
-                        "description": "Socket path, Windows pipe path, or TCP host:port (e.g. '127.0.0.1:12345').",
+                        "description": "For 'register': socket path, Windows pipe, or TCP host:port.",
                     },
                     "transport": {
                         "type": "string",
                         "enum": ["auto", "unix", "pipe", "tcp"],
                         "default": "auto",
                     },
-                },
-            },
-        },
-        {
-            "name": "unregister_instance",
-            "description": "Remove a registered instance alias or endpoint from the MCP registry.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["instance"],
-                "properties": {"instance": {"type": "string"}},
-            },
-        },
-        {
-            "name": "launch_instance",
-            "description": (
-                "Spawn a new ivory-xl1200 emulator instance (headless by default), wait until its "
-                "debug IPC socket/pipe/TCP port is ready, and register it under an alias."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["alias"],
-                "properties": {
-                    "alias": {"type": "string", "description": "Alias for the launched instance."},
-                    "headless": {"type": "boolean", "default": True},
-                    "binary": {"type": "string", "description": "Optional explicit path to ivory-xl1200 binary."},
-                    "config": {"type": "string", "description": "Path to xl1200.scm config file."},
-                    "rom": {"type": "string", "description": "Path to Boot PROM dump."},
-                    "ram_mw": {"type": "integer", "description": "RAM size in megawords (e.g. 16, 32, 64)."},
-                    "disk": {"type": "string", "description": "SCSI target 0 disk image path."},
-                    "disk_overlay": {"type": "string", "description": "Ephemeral COW overlay base disk path."},
-                    "cdrom": {"type": "string", "description": "SCSI CD-ROM ISO image path."},
-                    "load_snap": {"type": "string", "description": "Sparse .snap snapshot to resume immediately."},
-                    "debug_tcp": {"type": "string", "description": "Optional TCP listen address (e.g. 127.0.0.1:12345)."},
+                    "headless": {"type": "boolean", "description": "For 'launch' (default true).", "default": True},
+                    "binary": {"type": "string", "description": "For 'launch': explicit ivory-xl1200 path."},
+                    "config": {"type": "string", "description": "For 'launch': xl1200.scm config path."},
+                    "rom": {"type": "string", "description": "For 'launch': Boot PROM dump path."},
+                    "ram_mw": {"type": "integer", "description": "For 'launch': RAM size in megawords."},
+                    "disk": {"type": "string", "description": "For 'launch': SCSI target 0 disk path."},
+                    "disk_overlay": {"type": "string", "description": "For 'launch': COW overlay base disk path."},
+                    "cdrom": {"type": "string", "description": "For 'launch': SCSI CD-ROM ISO path."},
+                    "load_snap": {"type": "string", "description": "For 'launch': sparse .snap file to resume."},
+                    "debug_tcp": {"type": "string", "description": "For 'launch': TCP listen address (host:port)."},
                     "extra_args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Additional CLI flags passed verbatim to ivory-xl1200.",
+                        "description": "For 'launch': additional CLI flags.",
                     },
                     "startup_timeout": {"type": "number", "default": 15.0},
                 },
             },
         },
         {
-            "name": "get_state",
+            "name": "exec",
             "description": (
-                "Read-only status inspection of an emulator instance. Supports selecting one or more "
-                "sections: state, hw, vme-list, pv-status, scsi, serial, keymap, audio, clock, idle-yield."
+                "Execute any debug_ctl IPC command or s7 Scheme S-expression ('(...)') on a single "
+                "instance or across multiple instances in parallel. "
+                "Common verbs: help, state, hw, regs, bt, bt-sym, disasm [--lisp] [vma] [n], inspect <vma>, "
+                "trap-info, pause, cont, step [n], wait-vram [n], nmi, reset, power-reset, reload, quit, "
+                "break/watch, sample/sample-sym, ft <subcmd>, serial status|a|b|..., serial-rx <ch> <hex>, "
+                "scsi/disk/keymap/audio/record/bug-report, ckpt/rewind/save/load, or any s7 form like "
+                "(emu/state), (emu/serial-read :b), (emu/wait-serial-text :b \"pat\"). "
+                "Pass 'command' (+ optional 'instance' or 'instances'), or 'commands' ({id: cmd}) for heterogeneous parallel dispatch."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "instance": _INSTANCE_PROP,
-                    "sections": {
-                        "type": "array",
-                        "items": {
-                            "type": "string",
-                            "enum": [
-                                "state",
-                                "hw",
-                                "vme-list",
-                                "pv-status",
-                                "scsi",
-                                "serial",
-                                "keymap",
-                                "audio",
-                                "clock",
-                                "idle-yield",
-                            ],
-                        },
-                        "default": ["state"],
-                    },
-                },
-            },
-            "annotations": {"readOnlyHint": True},
-        },
-        {
-            "name": "execution_control",
-            "description": (
-                "Control emulator CPU execution, power, resets, pacing, tracing, hot-reload, or shutdown."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "pause",
-                            "cont",
-                            "resume",
-                            "step",
-                            "wait-vram",
-                            "nmi",
-                            "reset",
-                            "power-reset",
-                            "power-on",
-                            "clock",
-                            "idle-yield",
-                            "trace",
-                            "reload",
-                            "quit",
+                    "instances": {
+                        "description": "For parallel broadcast: array of instance IDs/aliases, or 'all'.",
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}},
                         ],
                     },
-                    "steps": {"type": "integer", "description": "Instruction count for 'step' (default 1)."},
-                    "max_steps": {"type": "integer", "description": "Max steps for 'wait-vram' (default 20000000)."},
-                    "chunk": {"type": "integer", "description": "Optional chunk size for 'wait-vram'."},
-                    "value": {
+                    "command": {
                         "type": "string",
-                        "description": "Mode value for clock (realtime|deterministic), idle-yield (on|off|status), or trace (on|off).",
+                        "description": "debug_ctl command line or s7 S-expression starting with '('.",
                     },
-                    "path": {"type": "string", "description": "Optional libivory_core path for 'reload'."},
+                    "commands": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Map of {instance_id: command_or_s7_expr} to execute in parallel.",
+                    },
                     "timeout": {"type": "number", "description": "Optional IPC timeout in seconds."},
                 },
             },
@@ -1155,61 +1088,29 @@ def build_tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "screenshot",
             "description": (
-                "Capture an emulator display and return it as a standard inline PNG image (image/png) "
-                "using a built-in zero-dependency encoder. Modes: 'panel' (monochrome console + LED strip), "
-                "'bw' (raw 1-bit monochrome VRAM), or 'color' (VMEbus color head 0..3)."
+                "Capture display(s) as inline PNG image(s) (image/png) via built-in zero-dependency encoder. "
+                "Pass 'instance' for a single capture or 'instances' ('all' or array) for parallel multi-instance capture. "
+                "Modes: 'panel' (B&W + LED bezel), 'bw' (1-bit VRAM), or 'color' (VME head 0..3)."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "instance": _INSTANCE_PROP,
-                    "mode": {
-                        "type": "string",
-                        "enum": ["panel", "bw", "color"],
-                        "default": "panel",
-                    },
-                    "head": {
-                        "type": "integer",
-                        "description": "Color display head index 0..3 (used when mode='color').",
-                        "default": 0,
-                    },
-                    "scale": {
-                        "type": "number",
-                        "description": "Optional downscale factor (1.0 = native, 0.5 = half-res).",
-                        "default": 1.0,
-                    },
-                    "save_path": {
-                        "type": "string",
-                        "description": "Optional local file path to also save the encoded .png file.",
-                    },
-                },
-            },
-            "annotations": {"readOnlyHint": True},
-        },
-        {
-            "name": "multi_screenshot",
-            "description": (
-                "Capture PNG screenshots simultaneously across multiple emulator instances in parallel "
-                "(e.g. for side-by-side dual-node Genera networking or multi-VM workflows)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
                     "instances": {
-                        "description": "Array of instance IDs/aliases, or 'all' (default 'all').",
+                        "description": "Capture multiple instances in parallel ('all' or array of IDs).",
                         "oneOf": [
                             {"type": "string"},
                             {"type": "array", "items": {"type": "string"}},
                         ],
-                        "default": "all",
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["panel", "bw", "color"],
                         "default": "panel",
                     },
-                    "head": {"type": "integer", "default": 0},
-                    "scale": {"type": "number", "default": 1.0},
+                    "head": {"type": "integer", "description": "Color head 0..3 (mode='color').", "default": 0},
+                    "scale": {"type": "number", "description": "Downscale factor (1.0=native, 0.5=half).", "default": 1.0},
+                    "save_path": {"type": "string", "description": "Optional .png output path (single-instance)."},
                 },
             },
             "annotations": {"readOnlyHint": True},
@@ -1217,8 +1118,8 @@ def build_tool_specs() -> List[Dict[str, Any]]:
         {
             "name": "send_input",
             "description": (
-                "Puppet an emulator's keyboard and mouse: type text, press named Symbolics keys, "
-                "hold/release keys, send simultaneous modifier chords, or inject relative/absolute mouse events."
+                "Puppet keyboard and mouse: type text (direct or s7 step-paced), press/hold/release named "
+                "Symbolics keys, send simultaneous modifier chords, or inject relative/IVPV absolute mouse events."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1229,90 +1130,30 @@ def build_tool_specs() -> List[Dict[str, Any]]:
                         "type": "string",
                         "enum": ["type", "key", "keydown", "keyup", "chord", "mouse", "pv_mouse"],
                     },
-                    "text": {"type": "string", "description": "ASCII text for action='type' (supports \\n, \\r, \\t, \\b, \\e)."},
-                    "key": {"type": "string", "description": "Named key for key/keydown/keyup (e.g. return, space, abort, suspend, select, complete)."},
+                    "text": {"type": "string", "description": "ASCII text for action='type'."},
+                    "key": {"type": "string", "description": "Named key (return, space, abort, suspend, select, complete, ...)."},
                     "keys": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Ordered key list for action='chord' (e.g. ['control', 'm'] or ['meta', 'x']).",
+                        "description": "Ordered key list for action='chord' (e.g. ['control', 'm']).",
                     },
-                    "dx": {"type": "integer", "description": "Relative mouse X delta for action='mouse'."},
-                    "dy": {"type": "integer", "description": "Relative mouse Y delta for action='mouse'."},
-                    "buttons": {"type": "integer", "description": "Optional mouse button bitmask."},
-                    "screen_id": {"type": "integer", "description": "IVPV screen ID for action='pv_mouse'."},
-                    "x": {"type": "integer", "description": "Absolute X coordinate for action='pv_mouse'."},
-                    "y": {"type": "integer", "description": "Absolute Y coordinate for action='pv_mouse'."},
-                    "wheel": {"type": "integer", "description": "Optional wheel delta for action='pv_mouse'."},
-                    "use_s7_type": {
-                        "type": "boolean",
-                        "description": "Use s7 (emu/type-line ...) for deterministic step-paced typing (default false).",
-                        "default": False,
-                    },
-                    "gap_steps": {
-                        "type": "integer",
-                        "description": "Instruction gap between characters when use_s7_type=true (default 120000).",
-                        "default": 120000,
-                    },
+                    "dx": {"type": "integer"},
+                    "dy": {"type": "integer"},
+                    "buttons": {"type": "integer"},
+                    "screen_id": {"type": "integer"},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "wheel": {"type": "integer"},
+                    "use_s7_type": {"type": "boolean", "default": False},
+                    "gap_steps": {"type": "integer", "default": 120000},
                 },
             },
-        },
-        {
-            "name": "serial_io",
-            "description": (
-                "Inspect, configure, or communicate over DUSCC Serial Channel A/B (status, backend config, "
-                "inject hex or UTF-8 text into RX, drain TX buffer, or deterministically wait for serial text via s7)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "configure", "send_hex", "send_text", "read", "wait_text"],
-                    },
-                    "channel": {
-                        "type": "string",
-                        "enum": ["a", "b"],
-                        "default": "b",
-                    },
-                    "spec": {"type": "string", "description": "Backend spec for action='configure' (e.g. 'script', 'tcp-listen:0', 'off')."},
-                    "hex": {"type": "string", "description": "Hex-encoded bytes for action='send_hex'."},
-                    "text": {"type": "string", "description": "Plain text to encode and inject for action='send_text'."},
-                    "pattern": {"type": "string", "description": "Substring pattern to expect for action='wait_text'."},
-                    "max_steps": {"type": "integer", "default": 50000000},
-                    "slice_steps": {"type": "integer", "default": 50000},
-                },
-            },
-        },
-        {
-            "name": "debug_inspect",
-            "description": (
-                "Read-only symbolic Ivory CPU & Genera debugging: full registers, raw/symbolic backtraces, "
-                "40-bit instruction disassembly (compact or S-expr --lisp), tagged word/symbol inspection, and trap microstate."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": ["regs", "bt", "bt-sym", "disasm", "inspect", "trap-info"],
-                    },
-                    "vma": {"type": "string", "description": "Hex VMA (e.g. '0xF8007162') for disasm/inspect."},
-                    "count": {"type": "integer", "description": "Instruction count for disasm."},
-                    "max_frames": {"type": "integer", "description": "Frame limit for bt / bt-sym."},
-                    "lisp": {"type": "boolean", "description": "Emit canonical S-expression disassembly (--lisp).", "default": False},
-                },
-            },
-            "annotations": {"readOnlyHint": True},
         },
         {
             "name": "read_memory",
             "description": (
-                "Peek 40-bit Ivory words from virtual memory ('vma', stack-cache + Zone31 + PHT aware) "
-                "or physical memory ('pma'). Automatically chunks reads larger than 128 words."
+                "Peek 40-bit Ivory words from virtual ('vma') or physical ('pma') memory. "
+                "Automatically chunks reads larger than 128 words."
             ),
             "inputSchema": {
                 "type": "object",
@@ -1325,186 +1166,6 @@ def build_tool_specs() -> List[Dict[str, Any]]:
                 },
             },
             "annotations": {"readOnlyHint": True},
-        },
-        {
-            "name": "breakpoints",
-            "description": "Manage up to 8 VMA breakpoints and up to 4 virtual/physical write watchpoints.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "break_add",
-                            "break_del",
-                            "break_clear",
-                            "break_list",
-                            "watch_vma",
-                            "watch_pma",
-                            "watch_list",
-                            "watch_clear",
-                        ],
-                    },
-                    "address": {"type": "string", "description": "Hex address for add/del/watch."},
-                    "index": {"type": "integer", "description": "Optional watchpoint index for watch_clear."},
-                },
-            },
-        },
-        {
-            "name": "profile",
-            "description": "Run on-demand hot-PC ('sample') or symbolic flamegraph ('sample-sym') CPU profiling.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {"type": "string", "enum": ["sample", "sample-sym"]},
-                    "steps": {"type": "integer", "description": "Step count for 'sample' (default 20000)."},
-                    "samples": {"type": "integer", "description": "Number of samples for 'sample-sym' (default 200)."},
-                    "steps_per_sample": {"type": "integer", "description": "Steps per sample for 'sample-sym' (default 100)."},
-                    "folded_path": {"type": "string", "description": "Optional output path for speedscope .folded stacks."},
-                    "timeout": {"type": "number", "default": 60.0},
-                },
-            },
-        },
-        {
-            "name": "framethrower",
-            "description": "Inspect or step Symbolics FrameThrower (ASQ LLE, 8136/8137, scratchpad, BIT, hazards).",
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "regs", "disasm", "spad", "bit", "step", "hazards"],
-                    },
-                    "slot": {"type": "string", "description": "Optional VME slot number or 'all'."},
-                    "address": {"type": "string", "description": "Optional start address for disasm/spad/bit."},
-                    "count": {"type": "integer", "description": "Optional item/step count."},
-                },
-            },
-        },
-        {
-            "name": "storage_and_devices",
-            "description": (
-                "Manage SCSI drives/CD-ROMs/tapes, disk image creation/probing, host keymaps, console audio, "
-                "Y4M video recording, and diagnostic bug reports."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["subsystem"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "subsystem": {
-                        "type": "string",
-                        "enum": ["scsi", "disk", "keymap", "audio", "record", "bug-report"],
-                    },
-                    "args": {
-                        "type": "string",
-                        "description": "Subcommand arguments (e.g. 'list', 'attach 4 cdrom /path.iso', 'set mac', 'volume 50', 'start /tmp/out.y4m 15').",
-                        "default": "",
-                    },
-                },
-            },
-        },
-        {
-            "name": "snapshot_and_checkpoint",
-            "description": (
-                "Manage in-memory COW time-travel checkpoints ('ckpt', 'rewind') and persistent "
-                "versioned sparse .snap v2 snapshots ('save', 'load')."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["action"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "action": {
-                        "type": "string",
-                        "enum": [
-                            "ckpt_take",
-                            "ckpt_list",
-                            "ckpt_config",
-                            "ckpt_purge",
-                            "ckpt_pin",
-                            "ckpt_unpin",
-                            "ckpt_del",
-                            "ckpt_clear",
-                            "rewind",
-                            "save",
-                            "load",
-                        ],
-                    },
-                    "arg": {
-                        "type": "string",
-                        "description": "Optional label, checkpoint id/-N, config args, or .snap file path.",
-                        "default": "",
-                    },
-                    "timeout": {"type": "number", "default": 60.0},
-                },
-            },
-        },
-        {
-            "name": "run_command",
-            "description": (
-                "Send any raw debug_ctl IPC command line directly to an instance (100% coverage escape hatch)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["command"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "command": {"type": "string", "description": "Exact debug_ctl command line (e.g. 'help', 'state', 'ft status')."},
-                    "timeout": {"type": "number"},
-                },
-            },
-        },
-        {
-            "name": "s7_eval",
-            "description": (
-                "Evaluate an s7 Scheme S-expression inside a running emulator's scripting workbench "
-                "(e.g. '(emu/state)', '(emu/help)', '(emu/actions)', '(emu/chord \\'control \\'m)', '(emu/serial-read :b)')."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "required": ["expr"],
-                "properties": {
-                    "instance": _INSTANCE_PROP,
-                    "expr": {"type": "string", "description": "s7 Scheme S-expression starting with '('."},
-                    "timeout": {"type": "number"},
-                },
-            },
-        },
-        {
-            "name": "multi_exec",
-            "description": (
-                "Execute a debug_ctl command or s7 Scheme expression simultaneously across multiple "
-                "running emulator instances in parallel. Supply either ('instances' + 'command'/'s7_expr') "
-                "for broadcast, or 'commands' ({instance_id: cmd}) for heterogeneous parallel dispatch."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "instances": {
-                        "description": "Array of instance IDs/aliases, or 'all' (default 'all').",
-                        "oneOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}},
-                        ],
-                        "default": "all",
-                    },
-                    "command": {"type": "string", "description": "Broadcast debug_ctl command to run on all target instances."},
-                    "s7_expr": {"type": "string", "description": "Broadcast s7 S-expression to evaluate on all target instances."},
-                    "commands": {
-                        "type": "object",
-                        "additionalProperties": {"type": "string"},
-                        "description": "Map of {instance_id: command_or_s7_expr} to execute simultaneously.",
-                    },
-                    "timeout": {"type": "number"},
-                },
-            },
         },
     ]
 
@@ -1524,115 +1185,151 @@ def _escape_s7_string(s: str) -> str:
     )
 
 
+def _normalize_exec_cmd(cmd: str) -> str:
+    stripped = cmd.strip()
+    if stripped.startswith("("):
+        return re.sub(r"[\r\n]+", " ", stripped)
+    return cmd
+
+
 def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     args = args or {}
 
-    if name == "list_instances":
-        items = mgr.list_with_status(probe_state=bool(args.get("probe_state", True)))
-        return _text_result({"count": len(items), "instances": items})
-
-    if name == "register_instance":
-        rec = mgr.register(
-            alias=str(args["alias"]),
-            endpoint=str(args["endpoint"]),
-            transport=str(args.get("transport", "auto")),
-        )
-        return _text_result(
-            {
-                "id": rec.id,
-                "transport": rec.transport,
-                "endpoint": rec.endpoint,
-                "pid": rec.pid,
-                "registered": True,
-            }
-        )
-
-    if name == "unregister_instance":
-        removed = mgr.unregister(str(args["instance"]))
-        return _text_result({"instance": args["instance"], "removed": removed}, is_error=not removed)
-
-    if name == "launch_instance":
-        info = mgr.launch_instance(
-            alias=str(args["alias"]),
-            headless=bool(args.get("headless", True)),
-            binary=args.get("binary"),
-            config=args.get("config"),
-            rom=args.get("rom"),
-            ram_mw=args.get("ram_mw"),
-            disk=args.get("disk"),
-            disk_overlay=args.get("disk_overlay"),
-            cdrom=args.get("cdrom"),
-            load_snap=args.get("load_snap"),
-            debug_tcp=args.get("debug_tcp"),
-            extra_args=args.get("extra_args"),
-            startup_timeout=float(args.get("startup_timeout", 15.0)),
-        )
-        return _text_result(info)
-
-    if name == "get_state":
-        sections = args.get("sections") or ["state"]
-        sec_cmds = {
-            "state": "state",
-            "hw": "hw",
-            "vme-list": "vme-list",
-            "pv-status": "pv-status",
-            "scsi": "scsi list",
-            "serial": "serial status",
-            "keymap": "keymap status",
-            "audio": "audio status",
-            "clock": "clock",
-            "idle-yield": "idle-yield status",
-        }
-        inst = args.get("instance")
-        out: Dict[str, Any] = {}
-        any_err = False
-        resolved_id = None
-        for sec in sections:
-            cmd = sec_cmds.get(sec)
-            if not cmd:
-                out[sec] = {"ok": False, "error": f"unknown section '{sec}'"}
-                any_err = True
-                continue
-            res = mgr.exec_command(inst, cmd)
-            resolved_id = res.instance_id
-            entry: Dict[str, Any] = {"ok": res.ok, "output": res.text}
-            if sec == "state" and res.ok:
-                entry["parsed"] = parse_kv_status(res.status_line)
-            if not res.ok:
-                any_err = True
-                entry["error"] = res.error
-            out[sec] = entry
-        return _text_result({"instance": resolved_id, "sections": out}, is_error=any_err)
-
-    if name == "execution_control":
+    if name == "instances":
         action = str(args["action"])
-        inst = args.get("instance")
+        if action == "list":
+            items = mgr.list_with_status(probe_state=bool(args.get("probe_state", True)))
+            return _text_result({"count": len(items), "instances": items})
+        if action == "register":
+            rec = mgr.register(
+                alias=str(args["alias"]),
+                endpoint=str(args["endpoint"]),
+                transport=str(args.get("transport", "auto")),
+            )
+            return _text_result(
+                {
+                    "id": rec.id,
+                    "transport": rec.transport,
+                    "endpoint": rec.endpoint,
+                    "pid": rec.pid,
+                    "registered": True,
+                }
+            )
+        if action == "unregister":
+            ref = str(args.get("instance") or args.get("alias") or "")
+            removed = mgr.unregister(ref)
+            return _text_result({"instance": ref, "removed": removed}, is_error=not removed)
+        if action == "launch":
+            info = mgr.launch_instance(
+                alias=str(args["alias"]),
+                headless=bool(args.get("headless", True)),
+                binary=args.get("binary"),
+                config=args.get("config"),
+                rom=args.get("rom"),
+                ram_mw=args.get("ram_mw"),
+                disk=args.get("disk"),
+                disk_overlay=args.get("disk_overlay"),
+                cdrom=args.get("cdrom"),
+                load_snap=args.get("load_snap"),
+                debug_tcp=args.get("debug_tcp"),
+                extra_args=args.get("extra_args"),
+                startup_timeout=float(args.get("startup_timeout", 15.0)),
+            )
+            return _text_result(info)
+        return _text_result(f"unknown instances action '{action}'", is_error=True)
+
+    if name == "exec":
         timeout = args.get("timeout")
-        if action == "step":
-            steps = int(args.get("steps", 1))
-            cmd = f"step {steps}"
-        elif action == "wait-vram":
-            max_steps = int(args.get("max_steps", 20000000))
-            chunk = args.get("chunk")
-            cmd = f"wait-vram {max_steps}" + (f" {int(chunk)}" if chunk is not None else "")
-        elif action in ("clock", "idle-yield", "trace"):
-            val = args.get("value", "")
-            cmd = f"{action} {val}".strip()
-        elif action == "reload":
-            p = args.get("path", "")
-            cmd = f"reload {p}".strip()
-        else:
-            cmd = action
-        res = mgr.exec_command(inst, cmd, timeout=timeout)
+        commands_map = args.get("commands")
+        targets = args.get("instances")
+        if commands_map is not None or targets is not None:
+            norm_map = (
+                {k: _normalize_exec_cmd(str(v)) for k, v in commands_map.items()}
+                if commands_map is not None
+                else None
+            )
+            raw_cmd = args.get("command")
+            norm_cmd = _normalize_exec_cmd(str(raw_cmd)) if raw_cmd is not None else None
+            results = mgr.multi_exec(
+                instances=targets if targets is not None else "all",
+                command=norm_cmd,
+                commands=norm_map,
+                timeout=timeout,
+            )
+            any_err = any(not r.ok for r in results)
+            all_err = bool(results) and all(not r.ok for r in results)
+            return _text_result(
+                {
+                    "count": len(results),
+                    "all_ok": not any_err,
+                    "results": [r.to_dict() for r in results],
+                },
+                is_error=all_err,
+            )
+        raw_cmd = args.get("command")
+        if not raw_cmd:
+            return _text_result("exec requires 'command' or 'commands'", is_error=True)
+        res = mgr.exec_command(
+            args.get("instance"),
+            _normalize_exec_cmd(str(raw_cmd)),
+            timeout=timeout,
+        )
         return _text_result(res.to_dict(), is_error=not res.ok)
 
     if name == "screenshot":
+        mode = str(args.get("mode", "panel"))
+        head = int(args.get("head", 0))
+        scale = float(args.get("scale", 1.0))
+        targets = args.get("instances")
+        if targets is not None:
+            if targets == "all" or targets == ["all"]:
+                recs = mgr.discover()
+                if not recs:
+                    return _text_result("No running instances found for screenshot.", is_error=True)
+                target_refs = [r.id for r in recs]
+            elif isinstance(targets, str):
+                target_refs = [targets]
+            else:
+                target_refs = list(targets)
+
+            def cap_one(ref: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[bytes], Optional[str]]:
+                try:
+                    m, b = capture_screenshot_png(mgr, ref, mode=mode, head=head, scale=scale)
+                    return ref, m, b, None
+                except Exception as exc:
+                    return ref, None, None, str(exc)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(target_refs), 16)) as pool:
+                results = list(pool.map(cap_one, target_refs))
+
+            content: List[Dict[str, Any]] = []
+            any_err = False
+            for ref, meta, png_bytes, err in results:
+                if err is not None or png_bytes is None:
+                    any_err = True
+                    content.append(
+                        {"type": "text", "text": json.dumps({"instance": ref, "ok": False, "error": err})}
+                    )
+                else:
+                    content.append({"type": "text", "text": json.dumps(meta, indent=2)})
+                    content.append(
+                        {
+                            "type": "image",
+                            "data": base64.b64encode(png_bytes).decode("ascii"),
+                            "mimeType": "image/png",
+                        }
+                    )
+            return {
+                "content": content,
+                "isError": any_err and len(results) == sum(1 for r in results if r[3]),
+            }
+
         meta, png_bytes = capture_screenshot_png(
             mgr,
             instance_ref=args.get("instance"),
-            mode=str(args.get("mode", "panel")),
-            head=int(args.get("head", 0)),
-            scale=float(args.get("scale", 1.0)),
+            mode=mode,
+            head=head,
+            scale=scale,
             save_path=args.get("save_path"),
         )
         return {
@@ -1646,51 +1343,6 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
             ],
             "isError": False,
         }
-
-    if name == "multi_screenshot":
-        targets = args.get("instances", "all")
-        if targets == "all" or targets == ["all"] or targets is None:
-            recs = mgr.discover()
-            if not recs:
-                return _text_result("No running instances found for multi_screenshot.", is_error=True)
-            target_refs = [r.id for r in recs]
-        elif isinstance(targets, str):
-            target_refs = [targets]
-        else:
-            target_refs = list(targets)
-
-        mode = str(args.get("mode", "panel"))
-        head = int(args.get("head", 0))
-        scale = float(args.get("scale", 1.0))
-
-        def cap_one(ref: str) -> Tuple[str, Optional[Dict[str, Any]], Optional[bytes], Optional[str]]:
-            try:
-                m, b = capture_screenshot_png(mgr, ref, mode=mode, head=head, scale=scale)
-                return ref, m, b, None
-            except Exception as exc:
-                return ref, None, None, str(exc)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(target_refs), 16)) as pool:
-            results = list(pool.map(cap_one, target_refs))
-
-        content: List[Dict[str, Any]] = []
-        any_err = False
-        for ref, meta, png_bytes, err in results:
-            if err is not None or png_bytes is None:
-                any_err = True
-                content.append(
-                    {"type": "text", "text": json.dumps({"instance": ref, "ok": False, "error": err})}
-                )
-            else:
-                content.append({"type": "text", "text": json.dumps(meta, indent=2)})
-                content.append(
-                    {
-                        "type": "image",
-                        "data": base64.b64encode(png_bytes).decode("ascii"),
-                        "mimeType": "image/png",
-                    }
-                )
-        return {"content": content, "isError": any_err and len(results) == sum(1 for r in results if r[3])}
 
     if name == "send_input":
         inst = args.get("instance")
@@ -1714,7 +1366,6 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
             keys = [str(k).strip() for k in (args.get("keys") or []) if str(k).strip()]
             if not keys:
                 return _text_result("chord requires non-empty 'keys' array", is_error=True)
-            # Execute keydown sequence, brief step/edge, then keyup in reverse
             trace = []
             for k in keys:
                 r = mgr.exec_command(inst, f"keydown {k}")
@@ -1751,60 +1402,6 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
 
         return _text_result(f"unknown send_input action '{action}'", is_error=True)
 
-    if name == "serial_io":
-        inst = args.get("instance")
-        action = str(args["action"])
-        ch = str(args.get("channel", "b")).lower()
-        if action == "status":
-            res = mgr.exec_command(inst, "serial status")
-        elif action == "configure":
-            spec = str(args.get("spec", "")).strip()
-            res = mgr.exec_command(inst, f"serial {ch} {spec}".strip())
-        elif action == "send_hex":
-            hex_s = str(args["hex"]).strip()
-            res = mgr.exec_command(inst, f"serial-rx {ch} {hex_s}")
-        elif action == "send_text":
-            hex_s = str(args["text"]).encode("utf-8").hex()
-            res = mgr.exec_command(inst, f"serial-rx {ch} {hex_s}")
-        elif action == "read":
-            res = mgr.exec_command(inst, f"(emu/serial-read :{ch})")
-        elif action == "wait_text":
-            pat = _escape_s7_string(str(args["pattern"]))
-            max_steps = int(args.get("max_steps", 50000000))
-            slice_steps = int(args.get("slice_steps", 50000))
-            res = mgr.exec_command(
-                inst,
-                f'(emu/wait-serial-text :{ch} "{pat}" {max_steps} {slice_steps})',
-                timeout=max(mgr.default_timeout, 60.0),
-            )
-        else:
-            return _text_result(f"unknown serial_io action '{action}'", is_error=True)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "debug_inspect":
-        inst = args.get("instance")
-        action = str(args["action"])
-        if action in ("regs", "trap-info"):
-            cmd = action
-        elif action in ("bt", "bt-sym"):
-            mf = args.get("max_frames")
-            cmd = f"{action} {int(mf)}" if mf is not None else action
-        elif action == "disasm":
-            parts = ["disasm"]
-            if args.get("lisp"):
-                parts.append("--lisp")
-            if args.get("vma"):
-                parts.append(str(args["vma"]))
-            if args.get("count") is not None:
-                parts.append(str(int(args["count"])))
-            cmd = " ".join(parts)
-        elif action == "inspect":
-            cmd = f"inspect {args['vma']}"
-        else:
-            return _text_result(f"unknown debug_inspect action '{action}'", is_error=True)
-        res = mgr.exec_command(inst, cmd)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
     if name == "read_memory":
         inst = args.get("instance")
         space = str(args.get("space", "vma")).lower()
@@ -1821,7 +1418,6 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
             last_res = res
             if not res.ok:
                 return _text_result(res.to_dict(), is_error=True)
-            # Strip intermediate OK lines except the last
             body = res.lines[:-1] if res.lines and _is_term(res.lines[-1]) else res.lines
             all_lines.extend(body)
             offset += chunk
@@ -1834,110 +1430,6 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
                 "ok": True,
                 "output": "\n".join(all_lines),
             }
-        )
-
-    if name == "breakpoints":
-        inst = args.get("instance")
-        action = str(args["action"])
-        addr = str(args.get("address", "")).strip()
-        idx = args.get("index")
-        mapping = {
-            "break_add": f"break {addr}",
-            "break_del": f"break del {addr}",
-            "break_clear": "break clear",
-            "break_list": "break list",
-            "watch_vma": f"watch vma {addr}",
-            "watch_pma": f"watch pma {addr}",
-            "watch_list": "watch list",
-            "watch_clear": f"watch clear {int(idx)}" if idx is not None else "watch clear",
-        }
-        cmd = mapping.get(action)
-        if not cmd:
-            return _text_result(f"unknown breakpoints action '{action}'", is_error=True)
-        res = mgr.exec_command(inst, cmd)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "profile":
-        inst = args.get("instance")
-        action = str(args["action"])
-        timeout = float(args.get("timeout", 60.0))
-        if action == "sample":
-            steps = args.get("steps")
-            cmd = f"sample {int(steps)}" if steps is not None else "sample"
-        else:
-            s = int(args.get("samples", 200))
-            k = int(args.get("steps_per_sample", 100))
-            fp = args.get("folded_path")
-            cmd = f"sample-sym {s} {k}" + (f" {fp}" if fp else "")
-        res = mgr.exec_command(inst, cmd, timeout=timeout)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "framethrower":
-        inst = args.get("instance")
-        action = str(args["action"])
-        parts = ["ft", action]
-        if args.get("slot") is not None:
-            parts.append(str(args["slot"]))
-        if args.get("address") is not None:
-            parts.append(str(args["address"]))
-        if args.get("count") is not None:
-            parts.append(str(int(args["count"])))
-        res = mgr.exec_command(inst, " ".join(parts))
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "storage_and_devices":
-        inst = args.get("instance")
-        sub = str(args["subsystem"])
-        extra = str(args.get("args", "")).strip()
-        cmd = f"{sub} {extra}".strip()
-        res = mgr.exec_command(inst, cmd)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "snapshot_and_checkpoint":
-        inst = args.get("instance")
-        action = str(args["action"])
-        arg = str(args.get("arg", "")).strip()
-        timeout = float(args.get("timeout", 60.0))
-        if action.startswith("ckpt_"):
-            sub = action[5:]
-            cmd = f"ckpt {sub} {arg}".strip()
-        else:
-            cmd = f"{action} {arg}".strip()
-        res = mgr.exec_command(inst, cmd, timeout=timeout)
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "run_command":
-        res = mgr.exec_command(
-            args.get("instance"),
-            str(args["command"]),
-            timeout=args.get("timeout"),
-        )
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "s7_eval":
-        expr = re.sub(r"[\r\n]+", " ", str(args["expr"])).strip()
-        if not expr.startswith("("):
-            return _text_result("s7_eval expects an S-expression starting with '('", is_error=True)
-        res = mgr.exec_command(args.get("instance"), expr, timeout=args.get("timeout"))
-        return _text_result(res.to_dict(), is_error=not res.ok)
-
-    if name == "multi_exec":
-        results = mgr.multi_exec(
-            instances=args.get("instances", "all"),
-            command=args.get("command"),
-            s7_expr=args.get("s7_expr"),
-            commands=args.get("commands"),
-            timeout=args.get("timeout"),
-        )
-        any_err = any(not r.ok for r in results)
-        all_err = bool(results) and all(not r.ok for r in results)
-        return _text_result(
-            {
-                "count": len(results),
-                "all_ok": not any_err,
-                "results": [r.to_dict() for r in results],
-            },
-            is_error=all_err,
         )
 
     return _text_result(f"unknown tool '{name}'", is_error=True)

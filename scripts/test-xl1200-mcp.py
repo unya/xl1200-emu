@@ -193,28 +193,13 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         tools_resp = cli.call("tools/list")
         tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
         expected_tools = {
-            "list_instances",
-            "register_instance",
-            "unregister_instance",
-            "launch_instance",
-            "get_state",
-            "execution_control",
+            "instances",
+            "exec",
             "screenshot",
-            "multi_screenshot",
             "send_input",
-            "serial_io",
-            "debug_inspect",
             "read_memory",
-            "breakpoints",
-            "profile",
-            "framethrower",
-            "storage_and_devices",
-            "snapshot_and_checkpoint",
-            "run_command",
-            "s7_eval",
-            "multi_exec",
         }
-        assert expected_tools.issubset(tool_names), f"missing tools: {expected_tools - tool_names}"
+        assert tool_names == expected_tools, f"unexpected tools: got {tool_names}, expected {expected_tools}"
 
         # Parse error & unknown method
         cli.send_raw("{not valid json")
@@ -226,7 +211,7 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         # Resource templates
         rt = cli.call("resources/templates/list")
         assert len(rt["result"]["resourceTemplates"]) >= 2
-        print("[PASS] MCP JSON-RPC 2.0 protocol & tool schema tests")
+        print("[PASS] MCP JSON-RPC 2.0 protocol & 5-tool schema tests")
 
         if not os.path.isfile(emu_bin):
             print(f"[SKIP] Live multi-instance test ({emu_bin} not built)")
@@ -234,6 +219,7 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
 
         # 2. Launch TWO simultaneous headless ivory-xl1200 instances!
         launch_args_common: Dict[str, Any] = {
+            "action": "launch",
             "headless": True,
             "binary": emu_bin,
             "ram_mw": 4,
@@ -242,27 +228,27 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         if rom_path:
             launch_args_common["rom"] = rom_path
 
-        r_a = cli.tool("launch_instance", {**launch_args_common, "alias": "node-a"})
+        r_a = cli.tool("instances", {**launch_args_common, "alias": "node-a"})
         assert not r_a["isError"], f"launch node-a failed: {r_a}"
-        r_b = cli.tool("launch_instance", {**launch_args_common, "alias": "node-b"})
+        r_b = cli.tool("instances", {**launch_args_common, "alias": "node-b"})
         assert not r_b["isError"], f"launch node-b failed: {r_b}"
 
-        # 3. Verify list_instances discovers both in parallel
-        lst = cli.tool("list_instances", {"probe_state": True})
+        # 3. Verify instances(list) discovers both in parallel
+        lst = cli.tool("instances", {"action": "list", "probe_state": True})
         assert not lst["isError"]
         lst_data = json.loads(lst["content"][0]["text"])
         ids = {i["id"] for i in lst_data["instances"] if i.get("alive")}
         assert {"node-a", "node-b"}.issubset(ids), f"expected both nodes alive, got {ids}"
 
-        # 4. Pause both simultaneously via multi_exec broadcast
-        p_res = cli.tool("multi_exec", {"instances": ["node-a", "node-b"], "command": "pause"})
+        # 4. Pause both simultaneously via exec broadcast
+        p_res = cli.tool("exec", {"instances": ["node-a", "node-b"], "command": "pause"})
         assert not p_res["isError"]
         p_data = json.loads(p_res["content"][0]["text"])
-        assert p_data["all_ok"], f"multi_exec pause failed: {p_data}"
+        assert p_data["all_ok"], f"exec broadcast pause failed: {p_data}"
 
-        # 5. Heterogeneous simultaneous multi_exec (s7 eval on node-a + regs on node-b)
+        # 5. Heterogeneous simultaneous exec (s7 eval on node-a + node-b)
         m_res = cli.tool(
-            "multi_exec",
+            "exec",
             {
                 "commands": {
                     "node-a": "(+ 40 2)",
@@ -276,12 +262,12 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         assert "42" in by_id["node-a"]["output"] and by_id["node-a"]["ok"]
         assert "123" in by_id["node-b"]["output"] and by_id["node-b"]["ok"]
 
-        # 6. Direct s7_eval tool
-        s7_r = cli.tool("s7_eval", {"instance": "node-a", "expr": "(list 'ok (emu/paused?))"})
+        # 6. Single-instance multiline s7 eval via exec
+        s7_r = cli.tool("exec", {"instance": "node-a", "command": "(list\n  'ok\n  (emu/paused?))"})
         assert not s7_r["isError"]
         assert "(ok #t)" in json.loads(s7_r["content"][0]["text"])["output"]
 
-        # 7. Screenshots (panel, bw, downscaled, save_path) & multi_screenshot
+        # 7. Screenshots (single panel, bw, downscaled, save_path) & multi-instance screenshot
         with tempfile.TemporaryDirectory(prefix="xl1200-mcp-test-") as td:
             out_png = os.path.join(td, "node-a.png")
             sh_r = cli.tool(
@@ -303,12 +289,12 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
             assert bw_w > 0 and bw_h > 0 and bw_bd == 1 and bw_ct == 0
 
         msh_r = cli.tool(
-            "multi_screenshot",
+            "screenshot",
             {"instances": ["node-a", "node-b"], "mode": "panel", "scale": 0.5},
         )
         assert not msh_r["isError"]
         images = [c for c in msh_r["content"] if c.get("type") == "image"]
-        assert len(images) == 2, f"expected 2 images from multi_screenshot, got {len(images)}"
+        assert len(images) == 2, f"expected 2 images from multi-instance screenshot, got {len(images)}"
         for img in images:
             assert img["mimeType"] == "image/png"
             verify_png_bytes(base64.b64decode(img["data"]))
@@ -321,18 +307,18 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         verify_png_bytes(base64.b64decode(res_png["result"]["contents"][0]["blob"]))
 
         # 9. Puppetry & debugging spot checks (breakpoints, read_memory, ckpt, mouse/chord)
-        bp_r = cli.tool("breakpoints", {"instance": "node-a", "action": "break_add", "address": "0xF8000000"})
+        bp_r = cli.tool("exec", {"instance": "node-a", "command": "break 0xF8000000"})
         assert not bp_r["isError"]
-        bpl_r = cli.tool("breakpoints", {"instance": "node-a", "action": "break_list"})
+        bpl_r = cli.tool("exec", {"instance": "node-a", "command": "break list"})
         assert "F8000000" in json.loads(bpl_r["content"][0]["text"])["output"].upper()
-        cli.tool("breakpoints", {"instance": "node-a", "action": "break_clear"})
+        cli.tool("exec", {"instance": "node-a", "command": "break clear"})
 
         mem_r = cli.tool("read_memory", {"instance": "node-a", "space": "pma", "address": "0x0", "count": 4})
         assert not mem_r["isError"]
 
-        ck_r = cli.tool("snapshot_and_checkpoint", {"instance": "node-a", "action": "ckpt_take", "arg": "mcp-test"})
+        ck_r = cli.tool("exec", {"instance": "node-a", "command": "ckpt take mcp-test"})
         assert not ck_r["isError"]
-        rw_r = cli.tool("snapshot_and_checkpoint", {"instance": "node-a", "action": "rewind"})
+        rw_r = cli.tool("exec", {"instance": "node-a", "command": "rewind"})
         assert not rw_r["isError"]
 
         inp_r = cli.tool("send_input", {"instance": "node-a", "action": "mouse", "dx": 5, "dy": -3, "buttons": 0})
@@ -341,9 +327,9 @@ def test_mcp_protocol_and_live_multi_instance() -> None:
         assert not ch_r["isError"]
 
         # 10. Cleanly quit both instances simultaneously
-        q_res = cli.tool("multi_exec", {"instances": ["node-a", "node-b"], "command": "quit"})
+        q_res = cli.tool("exec", {"instances": ["node-a", "node-b"], "command": "quit"})
         assert not q_res["isError"]
-        print("[PASS] Live 2-instance simultaneous MCP integration tests (launch, multi_exec, s7_eval, PNG screenshots, resources, puppetry, ckpt/rewind, quit)")
+        print("[PASS] Live 2-instance simultaneous MCP integration tests (instances, exec, s7, PNG screenshots, resources, puppetry, ckpt/rewind, quit)")
     finally:
         cli.close()
 
