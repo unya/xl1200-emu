@@ -59,7 +59,7 @@ items = [
   "**Ivory Rev 4A + W3x64 FPA** — 40-bit tagged Lisp processor and floating-point accelerator",
   "**x86-64 JIT (~113–122 MIPS)** — strict-W^X basic-block compiler (default on x86-64-v3+)",
   "**ARM64 ASM & Portable C11** — native ARMv8.0-A hot loop plus portable fallback",
-  "**Live Core Hot-Reload** — stateless ABI v7 library reloads mid-session without rebooting",
+  "**Live Core Hot-Reload** — stateless ABI v8 library reloads mid-session without rebooting",
   "**Lockstep Verification** — 27 unit test suites and differential lockstep testing",
 ]
 
@@ -76,10 +76,10 @@ items = [
 [[hardwareGroups]]
 title = "Networking & Serial"
 items = [
-  "**Intel 82586 Ethernet** — `libslirp` user-mode NAT, Linux/Windows TAP, and `libpcap`/Npcap",
+  "**Intel 82586 Ethernet (IO0–IO2)** — `libslirp` NAT, Linux/Windows TAP, `libpcap`/Npcap, and `--eth1`/`--eth2`",
   "**Multi-Protocol Stack** — verified with IPv4/TCP, [Chaosnet](docs/chaosnet-protocols-and-site-bootstrap.md), and DECnet Phase IV",
   "**Chaosnet UDP & Mux** — built-in `CHUDP` bridge and EtherType splitting",
-  "**Dual Serial + DMAC** — Signetics SCN68562 UARTs (including sync HDLC/modem)",
+  "**7-Channel DUSCC Serial** — async + sync (COP/BOP/Loop), Console SLB Ch. 2, physical `dev:` ports & POSIX `pty:`",
   "**Genera Network Server** — portable Common Lisp server suite (`tools/gns/`)",
 ]
 
@@ -96,9 +96,9 @@ items = [
 [[hardwareGroups]]
 title = "Workbench UI"
 items = [
-  "**Multi-Head SDL3 Console** — simultaneous windows per color board, scaling & B&W CRT modes",
-  "**Machine Setup** — 4-bus ESDI/multi-IO tabs, `Clone / Save As...`, and **Create Disk / Tape Image** with XL1200 drive presets",
-  "**Focused Floating Windows** — `Serial Console`, `Keyboard Reference`, and `s7 Listener` (Tab completion, history, paren balance)",
+  "**Multi-Head & Tabbed Displays** — simultaneous windows per color board or dock/pop-out tabs in the primary window",
+  "**Machine Setup** — 4-bus ESDI/multi-IO tabs, live `Net & Serial` tab, `Clone / Save As...`, and **Create Disk / Tape Image**",
+  "**Focused Floating Windows** — `Serial Console` (`DEV`/`PTY` & live line params), `Keyboard Reference`, and `s7 Listener`",
   "**Extensible Menu Bar** — 2× HiDPI typography, `$CONFIG_DIR/action-scripts/*.scm` drop-ins, and 9 keyboard profiles",
   "**One-Click Diagnostics** — directory-based `Bug Dump` bundle with zero proprietary assets",
 ]
@@ -107,10 +107,10 @@ items = [
 title = "Scripting, Firmware & Tooling"
 items = [
   "**`s7` Scheme Engine** — `(define-machine ...)` configs and cooperative `call/cc` automation",
-  "**Snapshots & Time Travel** — copy-on-write rewind checkpoints and sparse `.snap` v2 saves",
-  "**Live Control & Auto-Install** — `AF_UNIX` / Named Pipe / TCP IPC, 1.2G Genera builder, and fast snapshot eval",
+  "**Snapshots & Time Travel** — copy-on-write rewind checkpoints and sparse `.snap` v2 saves (`VME0`/`ESDI`/`XIO0`/`SEXT`)",
+  "**Live Control & MCP Server** — `AF_UNIX`/Named Pipe/TCP IPC with `s7` eval and multi-instance [MCP server](docs/MCP_SERVER.md) (`nix run .#mcp`)",
   "**Clean-Room Boot PROM v1.2** — open-source `\"IFEP prom\"` (`prom/`) with SCSI/ESDI boot menu and formatter",
-  "**Common Lisp Toolchain** — `tools/ivasm/` (host + native Genera 8.3), `tools/doc-convert/`, and `tools/doc-examiner/`",
+  "**Common Lisp Toolchain** — `tools/ivasm/` (Ivory Rev 4 + OpenGenera `.vbin`/`.vlod`/Alpha AXP + FrameThrower), `doc-convert`, `doc-examiner`",
 ]
 
 [[screenshots]]

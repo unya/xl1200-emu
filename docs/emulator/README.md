@@ -6,7 +6,7 @@ The `emu/` subsystem is a from-scratch C11 (plus optional strict-W^X x86-64 JIT 
 
 ## Architecture Overview
 
-`ivory-xl1200` strictly separates the **Host Shell** (OS threads, SDL3 display, `microui` workbench, `s7` Scheme runtime, file/socket/named-pipe I/O, snapshots, SLIRP/TAP networking) from the **Hardware Core** (`libivory_core.so` / `libivory_core.dll`) across the versioned C ABI (`IVORY_CORE_ABI_VERSION = 7` in [ivory_core_api.h](../../emu/include/ivory_core_api.h)). Core object files (`core/*.o`) carry zero writable static `.data`/`.bss` state so the hardware engine is hot-reloadable live via `--core-so`, the `Actions -> Hot-Reload Core` menu action, or the `reload` debug command.
+`ivory-xl1200` strictly separates the **Host Shell** (OS threads, SDL3 display, `microui` workbench, `s7` Scheme runtime, file/socket/named-pipe I/O, snapshots, SLIRP/TAP networking) from the **Hardware Core** (`libivory_core.so` / `libivory_core.dll`) across the versioned C ABI (`IVORY_CORE_ABI_VERSION = 8` in [ivory_core_api.h](../../emu/include/ivory_core_api.h)). Core object files (`core/*.o`) carry zero writable static `.data`/`.bss` state so the hardware engine is hot-reloadable live via `--core-so`, the `Actions -> Hot-Reload Core` menu action, or the `reload` debug command.
 
 In continuous interactive and `--cmd` execution, the Host Shell runs a strict **2-thread runtime** (`emu/src/shell/main.c`):
 
@@ -23,10 +23,10 @@ flowchart TD
         DBG["shell/debug_ctl*.c + emu_ipc.c + cpu/ivory_{disasm,sym_walk}.c + shell/bug_report.c"]
         SNAP["shell/snapshot.c (COW Checkpoints, Input Replay, Sparse .snap v2)"]
         NETSER["net/eth_{slirp,tap_*,chaos_udp,mux,pcap}.c + shell/{serial,pv_rpc}_host.c"]
-        LOAD["shell/loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI v7 Loader)"]
+        LOAD["shell/loader.c + fep_convert.c + core_loader.c (PROM/IFEP Load, ABI v8 Loader)"]
     end
 
-    ABI["Versioned ABI v7 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
+    ABI["Versioned ABI v8 Boundary (ivory_core_get_api -> IvoryCoreApi)"]
 
     subgraph Core["Hot-Reloadable Hardware Core (libivory_core.so / .dll — 41 C11 / 43 ARM64 CORE_OBJS)"]
         CPU["cpu/cpu.c + cpu_decode.c (Ivory Rev 4 Loop, 512x4 Dcache, Split I-TLB)"]
@@ -62,14 +62,15 @@ flowchart TD
 ## Documentation Index
 
 ### Emulator Subsystem Guides
-- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, addressing-mode specialization (`272..282`), W3x64 FPA, inlined scalar PHT/Zone 31 paging, strict-W^X x86-64 JIT / ARM64 ASM / portable C11 (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v7 (`41` C11 / `43` ARM64 `CORE_OBJS`).
-- **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & 1–3 I/O boards, MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & simultaneous multi-head expansion cards (Univision UDC-3400, Symbolics FrameThrower + AVP, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + sparse overlay), DP8466 ESDI, Intel 82586 NIC + SLIRP/TAP/PCAP/`CHUDP`/`eth_mux`, Signetics SCN68562 DUSCC (incl. sync HDLC/modem) + 8237A DMAC + `serial_host`, and IFEP/EPROM image conversion.
-- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console, 2× HiDPI `microui` workbench with 4 floating windows (`Machine Setup` with Create Disk / Tape presets, `Serial Console`, `Keyboard Reference`, and `s7 Listener`), `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC, `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`) persistence.
+- **[Core CPU, ISA & Acceleration](core-and-acceleration.md)** — `IvoryCpu`, `IvoryMem` (sparse RAM expansion up to 776 MW), 512×4 `IvoryDcache` & split I/D Map Cache, addressing-mode specialization (`272..282`), W3x64 FPA, inlined scalar PHT/Zone 31 paging, strict-W^X x86-64 JIT / ARM64 ASM / portable C11 (`IVORY_ACCEL`), and the versioned `libivory_core` ABI v8 (`41` C11 / `43` ARM64 `CORE_OBJS`).
+- **[Peripherals, Buses & Host Backends](peripherals-and-backends.md)** — Merlin-II bus & 1–3 I/O boards (including IO1/IO2 serial & Ethernet), MK48T02 NVRAM/RTC, monochrome console hardware & SDL3 console beeper (`sdl_audio.c`), shared VMEbus (`vme_bus.c`) & simultaneous multi-head expansion cards (Univision UDC-3400, Symbolics FrameThrower + AVP, `IVPV` + `pv_rpc_host.c`, `IVFB`), WD33C93A SCSI-2 (disk/CD-ROM/tape + sparse overlay), DP8466 ESDI, Intel 82586 NIC + SLIRP/TAP/PCAP/`CHUDP`/`eth_mux`, Signetics SCN68562 DUSCC (async + sync COP/BOP/Loop + SLB Ch. 2) + 8237A DMAC + 7-channel `serial_host` (`dev:`, `pty:`, TCP/pipe/HDLC), and IFEP/EPROM image conversion.
+- **[GUI, Scripting, Debug IPC & Snapshots](gui-scripting-and-debug.md)** — 2-thread host runtime (`emu_os.h`, `emu_io.h`, `emu_ipc.h`), SDL3 multi-head console with tabbed display docking (`View -> Dock ... as Tab` / `Pop Out`), 2× HiDPI `microui` workbench with 4 floating windows (`Machine Setup` with 4 tabs including `Net & Serial` and Create Disk / Tape presets, `Serial Console`, `Keyboard Reference`, and `s7 Listener`), `s7` Scheme machine config & cooperative `call/cc` scheduler, live `debug_ctl` IPC (with `s7` eval) & MCP server (`scripts/xl1200-mcp.py`), `Bug Dump`, COW checkpoints, time-travel rewind/replay, and sparse `.snap` v2 (`EBNK`/`VME0`/`ESDI`/`XIO0`/`SEXT`) persistence.
 
 ### Related Repository References
 - **[Engineering Roadmap](../ROADMAP.md)** — Completed milestones (including Chaosnet/PCAP/TAP networking & `tools/gns/`) and archived implementation plans.
 - **[Clean-Room XL1200 Boot PROM & Overlays](../custom-boot-prom.md)** — Open-source `"IFEP prom"` (`v330`, Boot PROM v1.2) firmware (`prom/`, ESDI + SCSI `0..6` + ISO-9660 CD-ROM boot, interactive FEPFS formatter, full 88-key SLB decode) and `custom-diag.flod`.
-- **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, and container formats.
+- **[Ivory Assembler & Disassembler](../ivory-assembler.md)** — Portable ANSI CL `tools/ivasm/` (`SBCL`/`ECL`/`CLISP`), canonical S-expression syntax shared with `ivory_disasm.c`, OpenGenera VLM / Alpha AXP / `.vbin` / `.vlod` support, and container formats.
+- **[Multi-Instance MCP Server](../MCP_SERVER.md)** — Zero-dependency Python 3 MCP stdio server (`scripts/xl1200-mcp.py`, `nix run .#mcp`) with built-in PNG screenshot encoding and simultaneous multi-instance control.
 - **[Troubleshooting & Live Debug Guide](../TROUBLESHOOTING.md)** — Beta-tester `Bug Dump` workflow, `scripts/xl1200-ctl.py`, `sample-sym` flamegraphs, and triage playbook.
 - **[Developer Guide](../DEVELOPER_GUIDE.md)** — Master hardware/Genera bringup reference and reverse-engineering invariants.
 - **[Hardware Reference](../hardware-reference/README.md)** — Hardware specification (`01` through `07` + `ivory_hw.h`) and **[FrameThrower Architecture & Pipelines](../framethrower-architecture-and-pipelines.md)**.
@@ -84,7 +85,7 @@ flowchart TD
 ### Hardware Core (`emu/src/` -> `41` C11 `CORE_SRCS`, or `+2` ARM64 ASM = `43` `CORE_OBJS`)
 | Directory / File | Role |
 | :--- | :--- |
-| `cpu/` — [cpu.c](../../emu/src/cpu/cpu.c), [cpu_decode.c](../../emu/src/cpu/cpu_decode.c), [mem.c](../../emu/src/cpu/mem.c), [core_api.c](../../emu/src/cpu/core_api.c) | CPU reset & threaded loop (`sizeof(IvoryCpu) == 4096`), `512×4` `IvoryDcache` & addressing-mode specialization, sparse multi-bank RAM (up to 776 MW) & inlined scalar PHT, and `ivory_core_get_api()` ABI v7 export |
+| `cpu/` — [cpu.c](../../emu/src/cpu/cpu.c), [cpu_decode.c](../../emu/src/cpu/cpu_decode.c), [mem.c](../../emu/src/cpu/mem.c), [core_api.c](../../emu/src/cpu/core_api.c) | CPU reset & threaded loop (`sizeof(IvoryCpu) == 4096`), `512×4` `IvoryDcache` & addressing-mode specialization, sparse multi-bank RAM (up to 776 MW) & inlined scalar PHT, and `ivory_core_get_api()` ABI v8 export |
 | `cpu/` — [jit_x64_arena.c](../../emu/src/cpu/jit_x64_arena.c), [cpu_jit_x64.c](../../emu/src/cpu/cpu_jit_x64.c) (+ `_arena.c`, `_stubs.c`, `_analysis.c`, `_emit.c`) | Shared baseline-compiled x86-64 CPUID/W^X/THP arena helpers and strict-W^X basic-block x86-64 JIT (`128 MiB` THP arena, `jit_l0[2048]`) |
 | `cpu/` — [cpu_arm64_loop.S](../../emu/src/cpu/cpu_arm64_loop.S), [asm_abi_arm64.h](../../emu/src/cpu/asm_abi_arm64.h) | 64-bit ARMv8.0-A assembly hot loop (`arm64_asm`) |
 | `cpu/` — [isa_stack.c](../../emu/src/cpu/isa_stack.c), [isa_arith.c](../../emu/src/cpu/isa_arith.c), [isa_lisp.c](../../emu/src/cpu/isa_lisp.c), [isa_call.c](../../emu/src/cpu/isa_call.c), [isa_sys.c](../../emu/src/cpu/isa_sys.c), [fpa_w3x64.c](../../emu/src/cpu/fpa_w3x64.c) | Full Ivory Rev 4/4A macroinstruction set and Weitek W3x64 IEEE-754 FPA |
@@ -95,8 +96,8 @@ flowchart TD
 ### Host Shell & Utilities (`emu/src/` -> `SHELL_SRCS` & CLI tools)
 | Directory / File | Role |
 | :--- | :--- |
-| `shell/` — [main.c](../../emu/src/shell/main.c) (+ `main_cli.c`, `main_machine.c`), [core_loader.c](../../emu/src/shell/core_loader.c), [loader.c](../../emu/src/shell/loader.c), [fep_convert.c](../../emu/src/shell/fep_convert.c) | CLI parser, machine builder, 2-thread `EmuRuntime` coordinator, ABI v7 dynamic core loader, `"IFEP prom"` loader, and `ivory-fep-convert` toolkit |
-| `shell/` — [debug_ctl.c](../../emu/src/shell/debug_ctl.c) (+ `_inspect.c`, `_devices.c`), [emu_ipc.c](../../emu/src/shell/emu_ipc.c), [emu_script.c](../../emu/src/shell/emu_script.c) (+ `_bindings.c`), [prelude.scm](../../emu/src/shell/prelude.scm), [snapshot.c](../../emu/src/shell/snapshot.c), [bug_report.c](../../emu/src/shell/bug_report.c), [serial_host.c](../../emu/src/shell/serial_host.c), [pv_rpc_host.c](../../emu/src/shell/pv_rpc_host.c) | Live debug/command IPC (`AF_UNIX`/Named Pipe/TCP/`--cmd`), `s7` Scheme runtime & embedded `prelude.scm` (sole S-expr parser, prefs, action-scripts, `call/cc` scheduler), COW checkpoints & `.snap` v2, directory-based `Bug Dump`, 2-channel serial host (incl. sync HDLC/modem), and `IVPV` host `HOST:` DMA/clipboard engine |
+| `shell/` — [main.c](../../emu/src/shell/main.c) (+ `main_cli.c`, `main_machine.c`), [core_loader.c](../../emu/src/shell/core_loader.c), [loader.c](../../emu/src/shell/loader.c), [fep_convert.c](../../emu/src/shell/fep_convert.c) | CLI parser, machine builder, 2-thread `EmuRuntime` coordinator, ABI v8 dynamic core loader, `"IFEP prom"` loader, and `ivory-fep-convert` toolkit |
+| `shell/` — [debug_ctl.c](../../emu/src/shell/debug_ctl.c) (+ `_inspect.c`, `_devices.c`), [emu_ipc.c](../../emu/src/shell/emu_ipc.c), [emu_script.c](../../emu/src/shell/emu_script.c) (+ `_bindings.c`), [prelude.scm](../../emu/src/shell/prelude.scm), [snapshot.c](../../emu/src/shell/snapshot.c), [bug_report.c](../../emu/src/shell/bug_report.c), [serial_host.c](../../emu/src/shell/serial_host.c), [pv_rpc_host.c](../../emu/src/shell/pv_rpc_host.c) | Live debug/command IPC (`AF_UNIX`/Named Pipe/TCP/`--cmd`, with `s7` eval), `s7` Scheme runtime & embedded `prelude.scm` (sole S-expr parser, prefs, action-scripts, `call/cc` scheduler), COW checkpoints & `.snap` v2 (`VME0`/`ESDI`/`XIO0`/`SEXT`), directory-based `Bug Dump`, 7-channel serial host (`dev:`, `pty:`, TCP/pipe/HDLC), and `IVPV` host `HOST:` DMA/clipboard engine |
 | `cpu/` (shell-linked) — [ivory_disasm.c](../../emu/src/cpu/ivory_disasm.c), [ivory_sym_walk.c](../../emu/src/cpu/ivory_sym_walk.c) | 40-bit Ivory Rev 4/4A disassembler (`human` & `ivasm` S-expr) and read-only Genera symbol/backtrace/trap walker |
 | `ui/` — [sdl_console.c](../../emu/src/ui/sdl_console.c), [sdl_audio.c](../../emu/src/ui/sdl_audio.c), [keymap.c](../../emu/src/ui/keymap.c), [ui_workbench.c](../../emu/src/ui/ui_workbench.c) (+ `ui_wb_{menus,render,windows}.c`), [ui_font_atlas.c](../../emu/src/ui/ui_font_atlas.c), [ui_kbd_sheet.c](../../emu/src/ui/ui_kbd_sheet.c), [ui_serial_term.c](../../emu/src/ui/ui_serial_term.c), [ui_repl.c](../../emu/src/ui/ui_repl.c) | Simultaneous multi-head SDL3 console, B&W CRT & scaling modes, 48 kHz console beeper + `.wav` sidecar, 9 keyboard profiles, PackBits-RLE 2× HiDPI `microui` 4-window workbench (`Machine Setup`, `Serial Console`, `Keyboard Reference`, `s7 Listener`) |
 | `net/` — [eth_slirp.c](../../emu/src/net/eth_slirp.c), [eth_tap_linux.c](../../emu/src/net/eth_tap_linux.c), [eth_tap_win.c](../../emu/src/net/eth_tap_win.c), [eth_chaos_udp.c](../../emu/src/net/eth_chaos_udp.c), [eth_mux.c](../../emu/src/net/eth_mux.c), [eth_pcap.c](../../emu/src/net/eth_pcap.c) | `libslirp` NAT, Linux TAP/`AF_PACKET`, Windows TAP, Chaosnet UDP (`CHUDP`/`cbridge`), EtherType mux, and dynamic `libpcap`/Npcap |
@@ -105,7 +106,7 @@ flowchart TD
 ### Headers (`emu/include/`) & Vendored Libraries (`emu/vendor/`)
 | Path | Purpose |
 | :--- | :--- |
-| [ivory_core_api.h](../../emu/include/ivory_core_api.h) | Versioned `IvoryCoreApi` function table (`IVORY_CORE_ABI_VERSION = 7U`) & `IvoryCoreLoader` |
+| [ivory_core_api.h](../../emu/include/ivory_core_api.h) | Versioned `IvoryCoreApi` function table (`IVORY_CORE_ABI_VERSION = 8U`) & `IvoryCoreLoader` |
 | [ivory_emu.h](../../emu/include/ivory_emu.h) | Core struct definitions (`IvoryCpu`, `IvoryMem`, `MerlinBoard`, `Xl1200Console`, `Wd33c93Scsi`, `Eth82586`) |
 | [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h) | Shared C / x86-64 ASM & JIT offsets verified via `_Static_assert` in `cpu.c` (`IvoryCpu == 4096`, `MerlinBoard == 278528`, `IvoryAsmLoopCtx == 112`) |
 | [ivory_jit_x64.h](../../emu/include/ivory_jit_x64.h) | W^X basic-block x86-64 JIT contract (`128 MiB` arena, `64 KiB` stubs, `jit_l0[2048]`, `IvoryJitLoopCtx == 136`, x86-64 emitter helpers) |
@@ -114,7 +115,7 @@ flowchart TD
 | [ivory_keymap.h](../../emu/include/ivory_keymap.h) | `IvoryKeymapId` enum (`IVORY_KEYMAP_COUNT = 9`), `IvoryKeymapInfo`, SLB key event emitter types |
 | [ivory_serial_host.h](../../emu/include/ivory_serial_host.h) | `Xl1200SerialHost` backend configuration and polling API |
 | [ivory_script.h](../../emu/include/ivory_script.h) | `EmuMachineConfig`, `EmuScriptAction`, `EmuScriptHost`, and `emu_script_*` lifecycle/API |
-| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `Xl1200UiOverlay` hook struct, `Xl1200PvMouseSink`, `UiWorkbenchHost`, `UiWorkbenchTestState` |
+| [ivory_ui.h](../../emu/include/ivory_ui.h) | `XL1200_TOP_MENUBAR_HEIGHT` (`28`), `XL1200_TABBAR_HEIGHT` (`26`), `Xl1200UiOverlay` hook struct, `Xl1200PvMouseSink`, `UiWorkbenchHost`, `UiWorkbenchTestState` |
 | [ui_font_atlas.h](../../emu/include/ui_font_atlas.h) | Embedded antialiased proportional bitmap font atlas (`15 px` Normal and `18 px` Large UI Font) for `microui` |
 | [ivory_disasm.h](../../emu/include/ivory_disasm.h) | 40-bit Ivory Rev 4/4A disassembler API (`IVORY_DISASM_HUMAN`, `IVORY_DISASM_LISP`) |
 | [ivory_sym_walk.h](../../emu/include/ivory_sym_walk.h) | Read-only Genera symbol/function/backtrace/object/trap inspection API |
@@ -155,7 +156,7 @@ nix develop --command make -C emu -j all ISA_MODE=native
 
 Core ABI and hot-reload invariants are enforced at compile and load time:
 - C11 `_Static_assert` checks in `cpu.c`, `test_cpu_core.c`, and `test_console.c` verify ABI struct sizes (`sizeof(IvoryCpu) == 4096U`, `sizeof(IvoryMem) == 32768U`, `sizeof(MerlinBoard) == 278528U`, `sizeof(IvoryDecodedSlot) == 8U`, `sizeof(IvoryAsmLoopCtx) == 112U`) and `offsetof` parity with [ivory_asm_offsets.h](../../emu/include/ivory_asm_offsets.h).
-- `IvoryCoreApi` runtime validation in [core_loader.c](../../emu/src/shell/core_loader.c) checks `abi_version == 7U`, `struct_size`, `cpu_size`, `mem_size`, `board_size`, and FrameThrower `ft_ctx_version`/`ft_ctx_size` on `dlopen`/`LoadLibraryA` reload; core objects (`core/*.o`) must keep zero writable `.data`/`.bss` state per [emu/AGENTS.md](../../emu/AGENTS.md).
+- `IvoryCoreApi` runtime validation in [core_loader.c](../../emu/src/shell/core_loader.c) checks `abi_version == 8U`, `struct_size`, `cpu_size`, `mem_size`, `board_size`, and FrameThrower `ft_ctx_version`/`ft_ctx_size` on `dlopen`/`LoadLibraryA` reload; core objects (`core/*.o`) must keep zero writable `.data`/`.bss` state per [emu/AGENTS.md](../../emu/AGENTS.md).
 
 ### Windows Cross-Compile & Wine 11 CI
 The `.#mingw` Nix devShell (`flake.nix`) cross-compiles the full emulator (`SDL3`, `libslirp`, `glib`, `s7`, `microui`, Win64-ABI strict-W^X x86-64 JIT, Windows sockets/named pipes) and runs both unit tests and the Scheme E2E suite under Wine 11:
@@ -176,6 +177,7 @@ nix develop .#mingw --command make -C emu test-e2e-win TARGET_OS=windows
 ### Nix Packages (`flake.nix`, v0.13 / `0.13.0`) & GitHub Actions CI
 `flake.nix` scopes `emuSrc` to `./emu` so documentation edits do not needlessly invalidate C builds (use top-level `make emu|windows|linux-bundle|site` locally when working with uncommitted changes):
 - `nix build .#default` — builds native Linux `ivory-xl1200`, `libivory_core.so`, and `ivory-fep-convert`.
+- `nix build .#mcp` — packages the zero-dependency multi-instance MCP server (`ivory-xl1200-mcp`, `nix run .#mcp`).
 - `nix build .#boot-prom` — assembles the clean-room Boot PROM v1.2 (`custom-rom.dump`, split `115988`/`115989`, `custom-diag.flod`).
 - `nix build .#windows` — builds the unpack-and-run Windows x86_64 distribution bundle (`*.exe`, DLLs, `prom/`, ready-to-run `xl1200.scm` with Actions-menu `genera-autoinstall.scm`, scripts, `lisp/xl1200-emu/`, and `skills/`).
 - `nix build .#linux-bundle` — builds the self-contained Linux `.tar.gz` and `.run` unpack-and-run bundles (zero FUSE, same staged extras via `scripts/stage-release-extras.sh`).

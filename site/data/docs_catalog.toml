@@ -19,6 +19,7 @@ homeSections = [
 "ROADMAP.md" = 20
 "DEVELOPER_GUIDE.md" = 30
 "TROUBLESHOOTING.md" = 35
+"MCP_SERVER.md" = 37
 "KEYBOARD_REFERENCE.md" = 40
 "genera-8.3-cdrom-install.md" = 50
 "custom-boot-prom.md" = 55

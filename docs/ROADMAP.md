@@ -12,9 +12,9 @@ All planned architectural milestones for the Symbolics Ivory XL1200 emulator hav
 | :--- | :---: | :--- |
 | [`cpu-acceleration-plan.md`](archive/plans/cpu-acceleration-plan.md) | `[DONE]` | Multi-tier execution, `512×4` `IvoryDcache`, split I/D map cache, strict-W^X x86-64 JIT, ARM64 ASM. |
 | [`avx512.md`](avx512.md) | `[DONE]` | Empirical Zen 4 AVX-512 postmortem (superseded by x86-64-v3 + `JIT_X64`). |
-| [`gui-scripting-windows-plan.md`](archive/plans/gui-scripting-windows-plan.md) | `[DONE]` | SDL3 + `microui` workbench, `s7` Scheme runtime, portable serial host, Windows MinGW-w64 + Wine CI. |
-| [`debugger-profiler-plan.md`](archive/plans/debugger-profiler-plan.md) | `[DONE]` | Disassembler, read-only Genera symbol/stack/trap walker, `sample-sym`, bug reports, live IPC. |
-| [`assembler-disassembler-plan.md`](archive/plans/assembler-disassembler-plan.md) | `[DONE]` | Multi-arch ANSI CL assembler/disassembler (`tools/ivasm/`). |
+| [`gui-scripting-windows-plan.md`](archive/plans/gui-scripting-windows-plan.md) | `[DONE]` | SDL3 + `microui` workbench (with tabbed display docking and `Net & Serial` tab), `s7` Scheme runtime, 7-channel serial host (`dev:`/`pty:`/TCP/HDLC), Windows MinGW-w64 + Wine CI. |
+| [`debugger-profiler-plan.md`](archive/plans/debugger-profiler-plan.md) | `[DONE]` | Disassembler, read-only Genera symbol/stack/trap walker, `sample-sym`, bug reports, live IPC (with `s7` eval), and multi-instance MCP server ([`MCP_SERVER.md`](MCP_SERVER.md)). |
+| [`assembler-disassembler-plan.md`](archive/plans/assembler-disassembler-plan.md) | `[DONE]` | Multi-arch ANSI CL assembler/disassembler (`tools/ivasm/`: Ivory Rev 4, OpenGenera VLM / Alpha AXP / `.vbin` / `.vlod`, FrameThrower ASQ/FPU/AVP). |
 | [`custom-boot-prom-plan.md`](archive/plans/custom-boot-prom-plan.md) | `[DONE]` | Clean-room XL1200 Boot PROM v1.2 (`prom/`), `.flod` SDK, diagnostic PROM (`prom/diag/`). |
 | [`memory-expansion-plan.md`](archive/plans/memory-expansion-plan.md) | `[DONE]` | Sparse RAM expansion up to 776 MW (`Mem0..2`), `.snap` v2 `EBNK`. |
 | [`vme-bus-plan.md`](archive/plans/vme-bus-plan.md) | `[DONE]` | Shared Merlin-II VMEbus & Cypress VIC068 bridge (`vme_bus.c`). |
