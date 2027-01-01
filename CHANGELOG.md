@@ -2,6 +2,15 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
+## [v0.14.1] — 2027-01-01
+
+- **Genera Network Server (`tools/gns/`) Interoperability Fixes**:
+  - Fixed TCP auxiliary data channel port negotiation (`start-open-auxiliary-stream` in `mediums.lisp`) to return Genera's FTP-style `"h1,h2,h3,h4,p_hi,p_lo"` string instead of a raw integer port, fixing TCP `PRINTER-QUEUE` (`Hardcopy File`) and TCP `NFILE` auxiliary connections.
+  - Fixed `PRINTER-QUEUE` `:queue-query` reply framing (`proto-hardcopy.lisp`) to splat `descs` directly (`((summary-string) . requests)`), fixing `Show Printer Status` table rendering in Genera 8.3.
+  - Added Linux `AF_PACKET` (`--eth`) L2 Chaosnet + Chaos ARP transport support, Namespace v5/v6 query/filtering fixes (`site-dsl.lisp`, `proto-namespace.lisp`), and `babel`/`trivial-garbage` dependencies in `tools/gns/Makefile` (`58/58` unit & loopback tests passing).
+- **macOS PTY Test Portability (`emu/tests/test_serial_host.c`)**:
+  - Put the opened PTY slave fd into raw mode (`termios`) in `test_pty_and_dev_backends` so macOS/BSD runners (which reset PTY slave `termios` on last-close) pass `test_serial_host` reliably in Release CI.
+
 ## [v0.14] — 2027-01-01
 
 - **Tabbed Display Mode for Extra Windows (`emu/src/ui/`)**:

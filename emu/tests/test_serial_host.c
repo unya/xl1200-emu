@@ -11,6 +11,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <termios.h>
 #include <unistd.h>
 #endif
 
@@ -439,6 +440,19 @@ static void test_pty_and_dev_backends(void) {
 
     int sfd = open(link_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
     assert(sfd >= 0);
+    {
+        /* macOS/BSD resets PTY slave termios to canonical/echo defaults on last-close;
+         * put the opened slave end into raw mode just like a real serial terminal client. */
+        struct termios tio;
+        if (tcgetattr(sfd, &tio) == 0) {
+            tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF);
+            tio.c_oflag &= (tcflag_t)~OPOST;
+            tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+            tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+            tio.c_cflag |= (CS8 | CREAD | CLOCAL);
+            assert(tcsetattr(sfd, TCSANOW, &tio) == 0);
+        }
+    }
 
     /* Guest TX -> slave PTY read */
     const char *g2h = "XL1200-PTY-TX";

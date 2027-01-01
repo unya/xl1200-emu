@@ -189,12 +189,18 @@
    #:chudp-hub-stop
    #:chudp-hub-send-packet
    #:chudp-hub-peers
-   ;; Optional Linux TAP
+   ;; Optional Linux TAP / AF_PACKET L2 Chaosnet
    #:tap-supported-p
    #:tap-transport
    #:make-tap-transport
+   #:tap-transport-interface
+   #:tap-transport-mode
+   #:tap-transport-mac
+   #:tap-transport-arp-table
    #:tap-transport-start
-   #:tap-transport-stop))
+   #:tap-transport-stop
+   #:tap-process-frame
+   #:format-mac-address))
 
 (defpackage #:gns.medium
   (:use #:cl #:gns.compat #:gns.charset #:gns.chaos)
@@ -335,6 +341,7 @@
    #:server-config-chudp-port
    #:server-config-tcp-offset
    #:server-config-tap-interface
+   #:server-config-eth-interface
    #:server-config-nfile-root
    #:server-config-auto-sys-translations
    #:server-config-spool-dir
@@ -360,6 +367,8 @@
    #:who-am-i-lookup
    #:query-ns-objects
    #:complete-ns-names
+   #:upsert-ns-object
+   #:delete-ns-object
    #:get-server-chaos-addr
    #:get-server-host-name
    #:get-site-directory

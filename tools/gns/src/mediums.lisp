@@ -391,6 +391,7 @@ Example:
   (tcp-offset 0 :type fixnum)
   (udp-offset 0 :type fixnum)
   (tap-interface nil)
+  (eth-interface nil)
   (ncp nil)
   (chudp nil)
   (tap nil)
@@ -438,6 +439,12 @@ Calling (FUNCALL accept-fn) blocks until the client connects and returns the wra
       (:tcp
        (let* ((listener (open-tcp-listener (if server (server-tcp-host server) "0.0.0.0") 0))
               (port (socket-local-port listener))
+              (local-addr (or (ignore-errors (usocket:get-local-address (stream-raw parent-stream)))
+                              #(127 0 0 1)))
+              (id (format nil "~D,~D,~D,~D,~D,~D"
+                          (aref local-addr 0) (aref local-addr 1)
+                          (aref local-addr 2) (aref local-addr 3)
+                          (ldb (byte 8 8) port) (ldb (byte 8 0) port)))
               (accept-fn
                 (lambda ()
                   (unwind-protect
@@ -451,7 +458,7 @@ Calling (FUNCALL accept-fn) blocks until the client connects and returns the wra
                              (%wrap-for-medium medium ms nil))
                            (error "Timed out waiting for auxiliary TCP connection on port ~D" port))
                     (close-socket-safely listener)))))
-         (values accept-fn port))))))
+         (values accept-fn id))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Server Dispatch & Lifecycle (start-server / stop-server)
@@ -534,13 +541,17 @@ Calling (FUNCALL accept-fn) blocks until the client connects and returns the wra
 (defun start-server (&key site-db config (local-addr #o402)
                           (chudp-host "0.0.0.0") (chudp-port +chudp-default-port+)
                           (tcp-host "0.0.0.0") (tcp-offset 0) (udp-offset 0)
-                          tap-interface (enable-ip t) (enable-chudp t))
+                          tap-interface eth-interface (enable-ip t) (enable-chudp t))
   "Create and start a GNS-SERVER binding all registered DEFINE-SERVICE protocols."
   (let* ((ncp (make-chaos-ncp :local-addr local-addr))
          (chudp (when enable-chudp
                   (make-chudp-hub :host chudp-host :port chudp-port :ncp ncp)))
-         (tap (when (and tap-interface (tap-supported-p))
-                (make-tap-transport :interface tap-interface :ncp ncp)))
+         (tap (cond
+                ((and eth-interface (tap-supported-p))
+                 (make-tap-transport :interface eth-interface :mode :packet :ncp ncp))
+                ((and tap-interface (tap-supported-p))
+                 (make-tap-transport :interface tap-interface :mode :tap :ncp ncp))
+                (t nil)))
          (ip (when enable-ip
                (make-ip-transport :host tcp-host :tcp-offset tcp-offset :udp-offset udp-offset)))
          (server (make-gns-server :site-db site-db
@@ -552,6 +563,7 @@ Calling (FUNCALL accept-fn) blocks until the client connects and returns the wra
                                   :tcp-offset tcp-offset
                                   :udp-offset udp-offset
                                   :tap-interface tap-interface
+                                  :eth-interface eth-interface
                                   :ncp ncp
                                   :chudp chudp
                                   :tap tap

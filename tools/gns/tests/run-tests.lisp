@@ -156,7 +156,16 @@
            (not (null (search (concatenate 'string "ADDRESS CHAOS 402 " cr) v6))))
     (check "Site DSL v5 emits 'ADDRESS CHAOS 402' without trailing space"
            (and (not (null (search (concatenate 'string "ADDRESS CHAOS 402" cr) v5)))
-                (null (search (concatenate 'string "ADDRESS CHAOS 402 " cr) v5)))))
+                (null (search (concatenate 'string "ADDRESS CHAOS 402 " cr) v5))))
+    (check "Site DSL QUERY matches namespace-qualified NAME (LOCAL-SITE|GNS-SRV)"
+           (= 1 (length (query-ns-objects *site-db* "LOCAL-SITE" :host
+                                          :filters '((:name "LOCAL-SITE|GNS-SRV"))))))
+    (check "Site DSL QUERY matches namespace-qualified ADDRESS network (LOCAL-SITE|CHAOS 401)"
+           (= 1 (length (query-ns-objects *site-db* "LOCAL-SITE" :host
+                                          :filters '((:address "LOCAL-SITE|CHAOS" "401"))))))
+    (check "Site DSL QUERY matches multi-token SERVICE wildcards (TAPE * *)"
+           (= 1 (length (query-ns-objects *site-db* "LOCAL-SITE" :host
+                                          :filters '((:service "TAPE" "*" "*")))))))
 
   ;; Path jail rejection
   (let ((tmp-root (format nil "/tmp/gns-jail-test-~D" (universal-time-now))))
@@ -164,7 +173,61 @@
     (check "safe-join-path rejects .. path traversal"
            (handler-case
                (progn (safe-join-path tmp-root "/foo/../../etc/passwd") nil)
-             (error () t)))))
+             (error () t))))
+
+  ;; L2 Chaosnet ARP (38-byte unpadded) + self-MAC echo filter + 0x0804 learning
+  (let* ((sent-frames nil)
+         (ncp (make-chaos-ncp :local-addr #o402))
+         (srv-mac (make-array 6 :element-type '(unsigned-byte 8)
+                                :initial-contents '(#x02 #xAA #xBB #xCC #xDD #x01)))
+         (cli-mac (make-array 6 :element-type '(unsigned-byte 8)
+                                :initial-contents '(#x08 #x00 #x05 #x11 #x22 #x33)))
+         (tap (make-tap-transport :interface "veth0"
+                                  :mode :packet
+                                  :ncp ncp
+                                  :mac srv-mac
+                                  :write-fn (lambda (f) (push f sent-frames)))))
+    ;; Build unpadded 38-byte Chaos ARP request (ptype 0x0804, plen 2, LE addresses)
+    (let ((req (make-octets 38 0)))
+      (replace req #(#xFF #xFF #xFF #xFF #xFF #xFF) :start1 0)
+      (replace req cli-mac :start1 6)
+      (write-u16-be req 12 #x0806)
+      (write-u16-be req 14 1)
+      (write-u16-be req 16 #x0804)
+      (setf (aref req 18) 6 (aref req 19) 2)
+      (write-u16-be req 20 1)
+      (replace req cli-mac :start1 22)
+      (write-u16-le req 28 #o401)
+      (write-u16-le req 36 #o402)
+      (tap-process-frame tap req 38))
+    (check "L2 Chaosnet answers unpadded 38-byte Chaos ARP request with 60B LE reply"
+           (and (= (length sent-frames) 1)
+                (let ((rep (first sent-frames)))
+                  (and (= (length rep) 60)
+                       (= (read-u16-be rep 12) #x0806)
+                       (= (read-u16-be rep 16) #x0804)
+                       (= (read-u16-be rep 20) 2)
+                       (= (read-u16-le rep 28) #o402)
+                       (= (read-u16-le rep 36) #o401)
+                       (equalp (subseq rep 0 6) cli-mac)
+                       (equalp (subseq rep 6 12) srv-mac)))))
+    (check "L2 Chaosnet learns peer MAC from Chaos ARP into arp-table"
+           (equalp (gethash #o401 (tap-transport-arp-table tap)) cli-mac))
+    ;; Self-originated ARP frame (src MAC == srv-mac) must be dropped without reply
+    (let ((self-req (make-octets 38 0)))
+      (replace self-req #(#xFF #xFF #xFF #xFF #xFF #xFF) :start1 0)
+      (replace self-req srv-mac :start1 6)
+      (write-u16-be self-req 12 #x0806)
+      (write-u16-be self-req 14 1)
+      (write-u16-be self-req 16 #x0804)
+      (setf (aref self-req 18) 6 (aref self-req 19) 2)
+      (write-u16-be self-req 20 1)
+      (replace self-req srv-mac :start1 22)
+      (write-u16-le self-req 28 #o402)
+      (write-u16-le self-req 36 #o402)
+      (tap-process-frame tap self-req 38))
+    (check "L2 Chaosnet filters self-originated frames (no AF_PACKET echo)"
+           (= (length sent-frames) 1))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 2. Live Loopback usocket CHUDP & TCP Integration Tests
@@ -372,7 +435,43 @@
                                 while (and l (plusp (length l)))
                                 do (push l comp))
                           (check "NAMESPACE COMPLETE XL -> (XL-A)"
-                                 (equal comp '("XL-A")))))
+                                 (equal comp '("XL-A"))))
+
+                        ;; Write-side UPDATE-BY (create new host XL-C)
+                        (let ((old-ts (site-db-timestamp *site-db*)))
+                          (write-lispm-line ms "UPDATE-BY LISPM")
+                          (write-lispm-line ms "NAMESPACE LOCAL-SITE")
+                          (write-lispm-line ms "CLASS HOST")
+                          (write-lispm-line ms "NAME LOCAL-SITE|XL-C")
+                          (write-lispm-line ms "SITE LOCAL-SITE")
+                          (write-lispm-line ms "SYSTEM-TYPE LISPM")
+                          (write-lispm-line ms "MACHINE-TYPE XL1200")
+                          (write-lispm-line ms "ADDRESS CHAOS 405")
+                          (stream-write-byte ms +lispm-cr+)
+                          (stream-flush ms)
+                          (let ((ts-line (read-lispm-line ms)))
+                            (read-lispm-line ms) ; blank terminator
+                            (check "NAMESPACE UPDATE-BY creates XL-C and bumps TIMESTAMP"
+                                   (and ts-line
+                                        (>= (length ts-line) 10)
+                                        (string= (subseq ts-line 0 10) "TIMESTAMP ")
+                                        (> (parse-integer (subseq ts-line 10)) old-ts)
+                                        (not (null (find-ns-object *site-db* :host "XL-C")))))))
+
+                        ;; Write-side DELETE (remove XL-C)
+                        (write-lispm-line ms "UPDATE-BY LISPM")
+                        (write-lispm-line ms "NAMESPACE LOCAL-SITE")
+                        (write-lispm-line ms "CLASS HOST")
+                        (write-lispm-line ms "DELETE LOCAL-SITE|XL-C")
+                        (stream-write-byte ms +lispm-cr+)
+                        (stream-flush ms)
+                        (let ((del-line (read-lispm-line ms)))
+                          (read-lispm-line ms) ; blank terminator
+                          (check "NAMESPACE DELETE removes XL-C and returns TIMESTAMP"
+                                 (and del-line
+                                      (>= (length del-line) 10)
+                                      (string= (subseq del-line 0 10) "TIMESTAMP ")
+                                      (null (find-ns-object *site-db* :host "XL-C"))))))
                    (stream-close ms))))
 
              ;; TCP NAMESPACE v5 fallback
@@ -474,9 +573,15 @@
                       (read-token-list ctrl)
                       (write-token-list ctrl '(:data-connection "T2" "I1" "O1"))
                       (let* ((rep (read-token-list ctrl))
-                             (aux-port (third rep)))
-                        (check "NFILE TCP :DATA-CONNECTION returns ephemeral TCP port"
+                             (aux-id (third rep))
+                             (parts (when (stringp aux-id)
+                                      (mapcar #'parse-integer
+                                              (split-sequence:split-sequence #\, aux-id))))
+                             (aux-port (when (= (length parts) 6)
+                                         (+ (ash (fifth parts) 8) (sixth parts)))))
+                        (check "NFILE TCP :DATA-CONNECTION returns Genera h1,h2,h3,h4,p_hi,p_lo port string"
                                (and (eq (first rep) :data-connection)
+                                    (stringp aux-id)
                                     (integerp aux-port)
                                     (plusp aux-port)))
                         (setf aux-ts (make-token-stream :raw (tcp-connect-medium aux-port :with-mark-p t :charset :binary))))
@@ -517,6 +622,8 @@
                                (ps-files (list-dir-files spool-dir)))
                           (check "PRINTER-QUEUE spools PostScript job to .ps file and answers :queue-query"
                                  (and (eq (first qrep) :queue-query)
+                                      (consp (third qrep))
+                                      (stringp (first (third qrep)))
                                       (plusp (length ps-files))
                                       (some (lambda (p) (search "%!PS-Adobe-3.0" (read-file-string p)))
                                             ps-files))))))

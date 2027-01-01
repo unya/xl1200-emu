@@ -11,6 +11,8 @@ SPLIT_SEQ_DIR := $(VENDOR_LISP)/split-sequence
 ALEXANDRIA_DIR := $(VENDOR_LISP)/alexandria
 TRIVIAL_FEATURES_DIR := $(VENDOR_LISP)/trivial-features
 GLOBAL_VARS_DIR := $(VENDOR_LISP)/global-vars
+BABEL_DIR := $(VENDOR_LISP)/babel
+TRIVIAL_GARBAGE_DIR := $(VENDOR_LISP)/trivial-garbage
 
 ASDF_INIT = (asdf:initialize-source-registry '(:source-registry (:tree \"$(VENDOR_LISP)/\") (:tree \"$(CURDIR)/\") :inherit-configuration))
 
@@ -47,6 +49,16 @@ deps:
 		git clone --depth 1 https://github.com/lmj/global-vars.git "$(GLOBAL_VARS_DIR)"; \
 	else \
 		git -C "$(GLOBAL_VARS_DIR)" pull --ff-only; \
+	fi
+	@if [ ! -d "$(BABEL_DIR)/.git" ]; then \
+		git clone --depth 1 https://github.com/cl-babel/babel.git "$(BABEL_DIR)"; \
+	else \
+		git -C "$(BABEL_DIR)" pull --ff-only; \
+	fi
+	@if [ ! -d "$(TRIVIAL_GARBAGE_DIR)/.git" ]; then \
+		git clone --depth 1 https://github.com/trivial-garbage/trivial-garbage.git "$(TRIVIAL_GARBAGE_DIR)"; \
+	else \
+		git -C "$(TRIVIAL_GARBAGE_DIR)" pull --ff-only; \
 	fi
 
 compile-core:

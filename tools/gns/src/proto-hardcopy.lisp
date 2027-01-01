@@ -247,6 +247,17 @@
                                (:queue-entry-resynchronize-data-channel
                                 (reply :queue-entry-resynchronize-data-channel tid))
 
+                               (:queue-delete-entry
+                                (let ((qid (first args)))
+                                  (remhash qid jobs)
+                                  (with-lock (*print-jobs-lock*)
+                                    (setf *print-jobs*
+                                          (remove qid *print-jobs*
+                                                  :key #'print-job-qid
+                                                  :test #'string-equal)))
+                                  (gns-log "PRINTER-QUEUE :queue-delete-entry -> ~A" qid)
+                                  (reply :queue-delete-entry tid)))
+
                                (:queue-query
                                 (let* ((printer (first args))
                                        (matching (with-lock (*print-jobs-lock*)
@@ -271,7 +282,7 @@
                                                                     :state (print-job-state j)
                                                                     :queue-entry-time (print-job-queue-entry-time j)))
                                                             matching))))
-                                  (reply :queue-query tid descs nil)))
+                                  (apply #'reply :queue-query tid descs)))
 
                                (otherwise
                                 (reply-error tid "UCM" (format nil "Unknown command ~S" cmd))))

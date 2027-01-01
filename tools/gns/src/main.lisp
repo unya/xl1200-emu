@@ -10,7 +10,8 @@
   --site <file.lisp>     Load declarative S-expression site config file~%~
   --chudp-port <port>    CHUDP UDP listen port (default: 42042)~%~
   --tcp-offset <n>       Add offset N to privileged TCP/UDP ports (e.g. 10000)~%~
-  --tap <if>             Optional Linux L2 TAP interface (0x0804 + Chaos ARP)~%~
+  --tap <if>             Optional Linux L2 TAP interface (/dev/net/tun, 0x0804 + Chaos ARP)~%~
+  --eth <if>             Optional Linux L2 AF_PACKET interface (veth/eth/bridge, 0x0804 + Chaos ARP)~%~
   --allow-eval           Enable opt-in Chaos EVAL server (disabled by default)~%~
   --verbose              Enable verbose protocol logging~%~
   --help, -h             Show this help message and exit~%"))
@@ -21,6 +22,7 @@
                     :chudp-port nil
                     :tcp-offset nil
                     :tap nil
+                    :eth nil
                     :allow-eval nil
                     :verbose nil
                     :help nil)))
@@ -46,6 +48,9 @@
                ((string= arg "--tap")
                 (unless argv (error "--tap requires an interface name"))
                 (setf (getf opts :tap) (pop argv)))
+               ((or (string= arg "--eth") (string= arg "--iface"))
+                (unless argv (error "--eth requires an interface name"))
+                (setf (getf opts :eth) (pop argv)))
                (t
                 (error "Unknown option: ~A" arg))))
     opts))
@@ -71,6 +76,8 @@
                                (server-config-tcp-offset cfg)))
                (tap-if (or (getf opts :tap)
                            (server-config-tap-interface cfg)))
+               (eth-if (or (getf opts :eth)
+                           (server-config-eth-interface cfg)))
                (local-addr (or (get-server-chaos-addr db) #o402)))
           (when (getf opts :allow-eval)
             (setf (server-config-allow-eval cfg) t))
@@ -82,12 +89,14 @@
                                       :tcp-offset tcp-offset
                                       :udp-offset tcp-offset
                                       :tap-interface tap-if
+                                      :eth-interface eth-if
                                       :enable-ip t
                                       :enable-chudp t)))
             (format t "~&GNS Genera Network Server started:~%~
   Host:       ~A (Chaos ~O)~%~
   Namespace:  ~A~%~
   CHUDP Hub:  UDP port ~D~%~
+  L2 Chaos:   ~A~%~
   TCP/UDP:    offset ~D~%~
   NFILE root: ~A (auto SYS.TRANSLATIONS: ~A)~%~
   Spool dir:  ~A~%~
@@ -97,6 +106,12 @@
                     local-addr
                     (or (default-namespace-name db) "(none)")
                     (server-chudp-port server)
+                    (if (server-tap server)
+                        (format nil "~A (~A, MAC ~A)"
+                                (tap-transport-interface (server-tap server))
+                                (tap-transport-mode (server-tap server))
+                                (format-mac-address (tap-transport-mac (server-tap server))))
+                        "(disabled)")
                     tcp-offset
                     (server-config-nfile-root cfg)
                     (server-config-auto-sys-translations cfg)

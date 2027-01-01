@@ -17,6 +17,6 @@ fi
 exec "${SBCL}" --noinform --non-interactive --disable-debugger \
   --eval "(require :asdf)" \
   --eval "(asdf:initialize-source-registry '(:source-registry (:tree \"${VENDOR_LISP}/\") (:tree \"${GNS_DIR}/\") :inherit-configuration))" \
-  --eval "(let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream))) (asdf:load-system :gns))" \
+  --eval "(let ((*standard-output* (make-broadcast-stream))) (asdf:load-system :gns))" \
   --eval "(gns:main)" \
   -- "$@"
