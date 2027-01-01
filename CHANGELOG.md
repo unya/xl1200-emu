@@ -2,7 +2,7 @@
 
 All notable changes to the Symbolics XL1200 / Ivory hardware emulator are documented in this file.
 
-## [Unreleased]
+## [v0.14] — 2027-01-01
 
 - **Tabbed Display Mode for Extra Windows (`emu/src/ui/`)**:
   - Added dockable display tabs so VME color heads (FrameThrower, Univision UDC-3400, IVFB heads 1–4) and the B&W debug console in `--color-primary` mode can be docked into the primary window's `26 px` tab bar or popped back out into standalone OS windows at any time.
@@ -11,13 +11,13 @@ All notable changes to the Symbolics XL1200 / Ivory hardware emulator are docume
   - Completed SCN68562 DUSCC async/sync hardware fidelity (line-parameter decoding & propagation, COP modes, BOP secondary address filtering and loop mode, FCS-to-FIFO, Counter/Timer, auto-echo, CTS-gated TX, async Break / sync Abort) and Console SLB Serial Ch. 2 (`--serial-console`).
   - Added physical host serial port (`dev:<path>[,baud[,8N1]]` via POSIX `termios` / Win32 `DCB`) and POSIX pseudo-terminal (`pty:[symlink]`) backends in `serial_host.c`, expanding host serial routing to 7 channels (`--serial-a`, `--serial-b`, `--serial-console`, `--serial-io1-a/b`, `--serial-io2-a/b`).
   - Added DUSCC + 8237A serial controllers and host-wired Intel 82586 Ethernet (`--eth1`, `--eth1-mac`, `--eth2`, `--eth2-mac`; `.scm` `:eth1`/`:eth2`) on expansion I/O Boards 1 and 2.
-  - Added forward-compatible `.snap` v2 chunks (`ESDI`, `XIO0`, `SEXT`) to persist heap-allocated peripheral state across save/load and fixed handle preservation during snapshot restore; bumped `IVORY_CORE_ABI_VERSION` to `8`.
+  - Added forward-compatible `.snap` v2 chunks (`ESDI`, `XIO0`, `SEXT`) to persist heap-allocated peripheral state across save/load (skipping unknown trailing chunks and resetting omitted heap state when loading older snapshots); bumped `IVORY_CORE_ABI_VERSION` to `8`.
   - Added a 4th `Net & Serial` tab in `Machine Setup` (with live `Apply Net & Serial Now`), upgraded `Serial Console` with `DEV`/`PTY` badges, slave PTY path display, live line parameters, and IO1/IO2 channel cycling, and removed the obsolete `FT Mode: LLE` toggle.
 - **OpenGenera (VLM / `.vbin` / `.vlod`) Support in `tools/ivasm/`**:
   - Added the `:ivory-vlm` (`:ivory-rev5` / `:opengenera`) architecture with opcode `#o016` (`double-float-op`), all 27 VLM coprocessor registers, `DTP-NATIVE-INSTRUCTION`, and a zero-dependency 32-bit DEC Alpha AXP instruction disassembler (`alpha-axp.lisp`).
   - Extended the FASL codec for `.vbin` (`BIN-OP-NATIVE-INSTRUCTION` `#xF03A`, verified across 2,917 OpenGenera `.vbin` files with 0 diffs) and added `.vlod`/`.ilod` world load inspection and targeted `disasm --vma <hex> --count <n>` slicing.
 - **Zero-Dependency Multi-Instance MCP Server & IPC `s7` Eval (`scripts/xl1200-mcp.py`, `docs/MCP_SERVER.md`, `flake.nix`)**:
-  - Added a pure-Python-3-stdlib Model Context Protocol (MCP) stdio server exposing 20 tools and 3 resources across multiple running emulator instances simultaneously (auto-discovery, remote TCP/pipe/socket aliases, parallel `multi_exec` and `multi_screenshot`, and built-in PNM→PNG screenshot encoding without external image libraries).
+  - Added a pure-Python-3-stdlib Model Context Protocol (MCP) stdio server exposing 5 orthogonal tools (`instances`, `exec`, `screenshot`, `send_input`, `read_memory`) and 3 resources across multiple running emulator instances simultaneously (auto-discovery, remote TCP/pipe/socket aliases, parallel `exec` and `screenshot`, and built-in PNM→PNG screenshot encoding without external image libraries).
   - Enabled direct `s7` Scheme S-expression evaluation over `debug_ctl` IPC (`prelude.scm` + `debug_ctl.c`) for both `xl1200-ctl.py` and `xl1200-mcp.py`, packaged the server as `nix run .#mcp` (`ivory-xl1200-mcp`), and staged it into all release bundles.
 
 ## [v0.13] — 2026-12-24
