@@ -73,24 +73,40 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
-def encode_png_rgb(width: int, height: int, rgb: bytes, compress_level: int = 6) -> bytes:
-    """Encode packed 24-bit RGB bytes (width * height * 3) as a standard PNG."""
+_INV_BITS_TABLE = bytes(b ^ 0xFF for b in range(256))
+
+
+def _encode_png(
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    stride: int,
+    data: bytes,
+    invert_bits: bool = False,
+    compress_level: int = 6,
+) -> bytes:
+    """Encode raw packed scanlines into a standard PNG."""
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid PNG dimensions {width}x{height}")
-    stride = width * 3
-    if len(rgb) < stride * height:
+    if len(data) < stride * height:
         raise ValueError(
-            f"RGB buffer too short: got {len(rgb)} bytes, expected {stride * height}"
+            f"PNG buffer too short: got {len(data)} bytes, expected {stride * height}"
         )
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    raw = bytearray((stride + 1) * height)
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
     dst_stride = stride + 1
-    mv = memoryview(rgb)
+    raw = bytearray(dst_stride * height)
+    mv = memoryview(data)
     for y in range(height):
+        src_off = y * stride
         dst_off = y * dst_stride
         raw[dst_off] = 0  # filter type 0 (None)
-        src_off = y * stride
-        raw[dst_off + 1 : dst_off + dst_stride] = mv[src_off : src_off + stride]
+        if invert_bits:
+            raw[dst_off + 1 : dst_off + dst_stride] = data[src_off : src_off + stride].translate(
+                _INV_BITS_TABLE
+            )
+        else:
+            raw[dst_off + 1 : dst_off + dst_stride] = mv[src_off : src_off + stride]
     idat = zlib.compress(bytes(raw), compress_level)
     return (
         _PNG_SIG
@@ -98,66 +114,23 @@ def encode_png_rgb(width: int, height: int, rgb: bytes, compress_level: int = 6)
         + _png_chunk(b"IDAT", idat)
         + _png_chunk(b"IEND", b"")
     )
+
+
+def encode_png_rgb(width: int, height: int, rgb: bytes, compress_level: int = 6) -> bytes:
+    """Encode packed 24-bit RGB bytes (width * height * 3) as a standard PNG."""
+    return _encode_png(width, height, 8, 2, width * 3, rgb, False, compress_level)
 
 
 def encode_png_gray1(
     width: int, height: int, pbm_bits: bytes, invert_pbm: bool = True, compress_level: int = 6
 ) -> bytes:
-    """Encode packed 1-bit monochrome scanlines as a 1-bit Grayscale PNG.
-
-    In Netpbm P4 PBM, bit 1 = black and bit 0 = white. In PNG grayscale,
-    0 = black and 1 = white, so invert_pbm=True flips bits via XOR 0xFF.
-    """
-    if width <= 0 or height <= 0:
-        raise ValueError(f"invalid PNG dimensions {width}x{height}")
-    row_bytes = (width + 7) // 8
-    if len(pbm_bits) < row_bytes * height:
-        raise ValueError(
-            f"PBM buffer too short: got {len(pbm_bits)} bytes, expected {row_bytes * height}"
-        )
-    ihdr = struct.pack(">IIBBBBB", width, height, 1, 0, 0, 0, 0)
-    inv_table = bytes(b ^ 0xFF for b in range(256)) if invert_pbm else None
-    raw = bytearray((row_bytes + 1) * height)
-    dst_stride = row_bytes + 1
-    for y in range(height):
-        src_off = y * row_bytes
-        row = pbm_bits[src_off : src_off + row_bytes]
-        if inv_table is not None:
-            row = row.translate(inv_table)
-        dst_off = y * dst_stride
-        raw[dst_off] = 0  # filter type 0 (None)
-        raw[dst_off + 1 : dst_off + dst_stride] = row
-    idat = zlib.compress(bytes(raw), compress_level)
-    return (
-        _PNG_SIG
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
-    )
+    """Encode packed 1-bit monochrome scanlines as a 1-bit Grayscale PNG."""
+    return _encode_png(width, height, 1, 0, (width + 7) // 8, pbm_bits, invert_pbm, compress_level)
 
 
 def encode_png_gray8(width: int, height: int, gray: bytes, compress_level: int = 6) -> bytes:
     """Encode packed 8-bit grayscale bytes as a standard PNG."""
-    if width <= 0 or height <= 0:
-        raise ValueError(f"invalid PNG dimensions {width}x{height}")
-    if len(gray) < width * height:
-        raise ValueError(f"PGM buffer too short: got {len(gray)}, expected {width * height}")
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
-    raw = bytearray((width + 1) * height)
-    dst_stride = width + 1
-    mv = memoryview(gray)
-    for y in range(height):
-        dst_off = y * dst_stride
-        raw[dst_off] = 0
-        src_off = y * width
-        raw[dst_off + 1 : dst_off + dst_stride] = mv[src_off : src_off + width]
-    idat = zlib.compress(bytes(raw), compress_level)
-    return (
-        _PNG_SIG
-        + _png_chunk(b"IHDR", ihdr)
-        + _png_chunk(b"IDAT", idat)
-        + _png_chunk(b"IEND", b"")
-    )
+    return _encode_png(width, height, 8, 0, width, gray, False, compress_level)
 
 
 def parse_pnm(data: bytes) -> Tuple[str, int, int, bytes]:
@@ -393,18 +366,26 @@ def _send_over_pipe(pipe_path: str, cmd: str) -> List[str]:
         return lines
 
 
+def _validate_single_line_cmd(cmd: str) -> str:
+    clean = cmd.rstrip("\r\n")
+    if "\n" in clean or "\r" in clean:
+        raise ValueError("IPC command must be a single line (embedded CR/LF is not allowed)")
+    return clean
+
+
 def send_ipc_command(transport: str, endpoint: str, cmd: str, timeout: float = 20.0) -> List[str]:
+    clean_cmd = _validate_single_line_cmd(cmd)
     if transport == "tcp":
         host, port = parse_host_port(endpoint)
         with socket.create_connection((host, port), timeout=timeout) as s:
-            return _send_over_socket(s, cmd, timeout)
+            return _send_over_socket(s, clean_cmd, timeout)
     if transport == "pipe":
-        return _send_over_pipe(endpoint, cmd)
+        return _send_over_pipe(endpoint, clean_cmd)
     if transport == "unix":
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(endpoint)
-            return _send_over_socket(s, cmd, timeout)
+            return _send_over_socket(s, clean_cmd, timeout)
     raise ValueError(f"unsupported transport '{transport}'")
 
 
@@ -431,6 +412,7 @@ class InstanceRecord:
     registered: bool = False
     managed: bool = False
     proc: Optional[subprocess.Popen] = None
+    stderr_file: Optional[Any] = field(default=None, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
 
@@ -475,19 +457,29 @@ class InstanceManager:
         self._endpoint_to_id: Dict[str, str] = {}
         atexit.register(self._cleanup_managed)
 
+    @staticmethod
+    def _terminate_record_proc(rec: InstanceRecord) -> None:
+        if rec.managed and rec.proc is not None and rec.proc.poll() is None:
+            try:
+                rec.proc.terminate()
+                rec.proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    rec.proc.kill()
+                except Exception:
+                    pass
+        if rec.stderr_file is not None:
+            try:
+                rec.stderr_file.close()
+            except Exception:
+                pass
+            rec.stderr_file = None
+
     def _cleanup_managed(self) -> None:
         with self._lock:
             recs = list(self._instances.values())
         for rec in recs:
-            if rec.managed and rec.proc is not None and rec.proc.poll() is None:
-                try:
-                    rec.proc.terminate()
-                    rec.proc.wait(timeout=2.0)
-                except Exception:
-                    try:
-                        rec.proc.kill()
-                    except Exception:
-                        pass
+            self._terminate_record_proc(rec)
 
     def _extract_pid(self, endpoint: str) -> Optional[int]:
         m = _PID_RE.search(endpoint)
@@ -592,6 +584,12 @@ class InstanceManager:
             if rec is None:
                 return False
             self._endpoint_to_id.pop(rec.endpoint, None)
+            if rec.stderr_file is not None and (rec.proc is None or rec.proc.poll() is not None):
+                try:
+                    rec.stderr_file.close()
+                except Exception:
+                    pass
+                rec.stderr_file = None
             return True
 
     def resolve(self, ref: Optional[str]) -> InstanceRecord:
@@ -702,7 +700,10 @@ class InstanceManager:
             for inst_ref, cmd in commands.items():
                 jobs.append((inst_ref, cmd))
         else:
-            effective_cmd = s7_expr if s7_expr is not None else command
+            if s7_expr is not None:
+                effective_cmd = re.sub(r"[\r\n]+", " ", str(s7_expr)).strip()
+            else:
+                effective_cmd = command
             if not effective_cmd:
                 raise ValueError("provide 'command', 's7_expr', or 'commands'")
             if instances == "all" or instances == ["all"] or instances is None:
@@ -820,13 +821,19 @@ class InstanceManager:
         if extra_args:
             argv.extend(str(a) for a in extra_args)
 
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        # Use an unlinked temporary file for stderr instead of subprocess.PIPE so
+        # long-running managed emulators never deadlock once >64 KiB is logged.
+        stderr_tmp = tempfile.TemporaryFile(mode="w+b", prefix="xl1200-mcp-stderr-")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr_tmp,
+            )
+        except Exception:
+            stderr_tmp.close()
+            raise
 
         if transport == "pipe":
             endpoint = rf"\\.\pipe\ivory-xl1200-{proc.pid}"
@@ -838,9 +845,13 @@ class InstanceManager:
             if proc.poll() is not None:
                 stderr_out = ""
                 try:
-                    stderr_out = (proc.stderr.read() if proc.stderr else "")[:2000]
+                    stderr_tmp.flush()
+                    stderr_tmp.seek(0)
+                    stderr_out = stderr_tmp.read(2000).decode("utf-8", errors="replace")
                 except Exception:
                     pass
+                finally:
+                    stderr_tmp.close()
                 raise RuntimeError(
                     f"Emulator exited early (rc={proc.returncode}): {stderr_out.strip()}"
                 )
@@ -859,11 +870,17 @@ class InstanceManager:
                 proc.wait(timeout=2.0)
             except Exception:
                 proc.kill()
+            finally:
+                stderr_tmp.close()
             raise RuntimeError(
                 f"Timed out after {startup_timeout}s waiting for {alias} at {endpoint}: {last_err}"
             )
 
+        prev_rec: Optional[InstanceRecord] = None
         with self._lock:
+            prev_rec = self._instances.get(alias)
+            if prev_rec is not None:
+                self._endpoint_to_id.pop(prev_rec.endpoint, None)
             rec = InstanceRecord(
                 id=alias,
                 transport=transport,
@@ -872,9 +889,12 @@ class InstanceManager:
                 registered=True,
                 managed=True,
                 proc=proc,
+                stderr_file=stderr_tmp,
             )
             self._instances[alias] = rec
             self._endpoint_to_id[endpoint] = alias
+        if prev_rec is not None:
+            self._terminate_record_proc(prev_rec)
 
         state_res = self.exec_command(alias, "state", timeout=5.0)
         return {
@@ -904,6 +924,15 @@ def capture_screenshot_png(
     """Capture screen from an instance and encode as PNG with zero external deps."""
     if mode not in ("panel", "bw", "color"):
         raise ValueError(f"invalid screenshot mode '{mode}' (expected panel, bw, or color)")
+
+    rec = mgr.resolve(instance_ref)
+    if rec.transport == "tcp":
+        host, _ = parse_host_port(rec.endpoint)
+        if host.lower() not in ("127.0.0.1", "::1", "localhost", "0.0.0.0"):
+            raise RuntimeError(
+                f"screenshot is only supported for local emulator instances sharing a filesystem "
+                f"with the MCP server (instance '{rec.id}' is remote TCP at '{rec.endpoint}')"
+            )
 
     ext = ".pbm" if mode == "bw" else ".ppm"
     with tempfile.TemporaryDirectory(prefix="xl1200-mcp-shot-") as tmpdir:
@@ -1886,7 +1915,7 @@ def dispatch_tool(mgr: InstanceManager, name: str, args: Dict[str, Any]) -> Dict
         return _text_result(res.to_dict(), is_error=not res.ok)
 
     if name == "s7_eval":
-        expr = str(args["expr"]).strip()
+        expr = re.sub(r"[\r\n]+", " ", str(args["expr"])).strip()
         if not expr.startswith("("):
             return _text_result("s7_eval expects an S-expression starting with '('", is_error=True)
         res = mgr.exec_command(args.get("instance"), expr, timeout=args.get("timeout"))

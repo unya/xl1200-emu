@@ -381,6 +381,9 @@ Returns (values word-vector mapped-count)."
          (data-base (+ tags-base (* total-pages +vlod-blocks-per-tags+)))
          (total-blocks (+ data-base (* total-pages +vlod-blocks-per-data+)))
          (out (make-octet-vector (* total-blocks +vlod-block-size+) :initial-element 0)))
+    (when (> tags-base #xF)
+      (error "VLOD header too large: tags-base ~D exceeds 4-bit VLM V2 header field (max 15)"
+             tags-base))
     ;; Write VLM V2 header Q0..Q7 (with cookie bytes in Q0..Q3 tag slots!)
     ;; Q0..Q3 tags = #x88, #x89, #x8A, #xA3 -> LE u32 #xA38A8988 (VLMWorldFileCookie)
     (let ((pb (logior (ash (logand tags-base #xF) 28)

@@ -18,6 +18,7 @@
  */
 
 #include "ivory_emu.h"
+#include "block_overlay.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -622,6 +623,9 @@ IvoryStatus merlin_esdi_load_state(MerlinBoard *board, const uint8_t *buf, size_
         return IVORY_ERR_INVALID_ARG;
     }
     if (!buf || len == 0U) {
+        if (board->esdi) {
+            esdi_dp8466_reset(board->esdi);
+        }
         return IVORY_OK;
     }
     if (!board->esdi) {
@@ -636,17 +640,8 @@ IvoryStatus merlin_esdi_load_state(MerlinBoard *board, const uint8_t *buf, size_
 #define XIO_SNAP_MAGIC   UINT32_C(0x304F4958) /* "XIO0" LE */
 #define XIO_SNAP_VERSION 1U
 
-static void xio_put_u32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v & 0xFFU);
-    p[1] = (uint8_t)((v >> 8) & 0xFFU);
-    p[2] = (uint8_t)((v >> 16) & 0xFFU);
-    p[3] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-static uint32_t xio_get_u32(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
+#define xio_put_u32 merlin_ovl_put_le32
+#define xio_get_u32 merlin_ovl_get_le32
 
 static size_t xio_save_one(const MerlinIoBoard *io, uint8_t *buf, size_t cap) {
     if (!io) {
@@ -936,6 +931,22 @@ IvoryStatus merlin_extra_io_load_state(MerlinBoard *board, const uint8_t *buf, s
         return IVORY_ERR_INVALID_ARG;
     }
     if (!buf || len == 0U) {
+        for (size_t i = 0U; i < 2U; i++) {
+            MerlinIoBoard *io = board->extra_io[i];
+            if (!io) {
+                continue;
+            }
+            if (io->io_sram) {
+                memset(io->io_sram, 0, (size_t)MERLIN_IO_SRAM_WORDS * sizeof(IvoryWord));
+            }
+            io->polled_latch = 0U;
+            if (io->esdi) {
+                esdi_dp8466_reset(io->esdi);
+            }
+            free(io->serial_ext);
+            io->serial_ext = NULL;
+        }
+        merlin_refresh_irq_cache(board);
         return IVORY_OK;
     }
     if (len < 12U || xio_get_u32(buf) != XIO_SNAP_MAGIC ||

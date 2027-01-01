@@ -163,6 +163,7 @@ typedef struct EmuScriptHost {
 } EmuScriptHost;
 
 void          emu_machine_config_init_defaults(EmuMachineConfig *cfg);
+bool          emu_eth_parse_extra_spec(const char *spec, EmuMachineExtraNetCfg *out);
 
 EmuScriptCtx *emu_script_create(EmuScriptHost *host, char *err_buf, size_t err_cap);
 void          emu_script_destroy(EmuScriptCtx *sc);

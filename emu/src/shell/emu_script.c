@@ -209,6 +209,55 @@ int64_t days_from_civil(int64_t y, uint32_t m, uint32_t d) {
  * EmuMachineConfig Defaults & (define-machine ...) Parser                    *
  * ========================================================================== */
 
+bool emu_eth_parse_extra_spec(const char *spec, EmuMachineExtraNetCfg *out) {
+    if (!out) {
+        return false;
+    }
+    uint8_t saved_mac[6];
+    bool saved_has_mac = out->has_custom_mac;
+    memcpy(saved_mac, out->mac, 6U);
+    memset(out, 0, sizeof(*out));
+    memcpy(out->mac, saved_mac, 6U);
+    out->has_custom_mac = saved_has_mac;
+
+    if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0) {
+        out->net_mode = ETH_BACKEND_NONE;
+        return true;
+    }
+    if (strcmp(spec, "user") == 0 || strcmp(spec, "slirp") == 0) {
+        out->net_mode = ETH_BACKEND_USER;
+        return true;
+    }
+    if (strncmp(spec, "user+chaos:", 11) == 0 && spec[11] != '\0') {
+        out->net_mode = ETH_BACKEND_USER;
+        safe_copy(out->net_chaos_addr, sizeof(out->net_chaos_addr), spec + 11);
+        return true;
+    }
+    if (strncmp(spec, "tap:", 4) == 0 && spec[4] != '\0') {
+        out->net_mode = ETH_BACKEND_TAP;
+        safe_copy(out->net_ifname, sizeof(out->net_ifname), spec + 4);
+        return true;
+    }
+    if ((strncmp(spec, "veth:", 5) == 0 && spec[5] != '\0') ||
+        (strncmp(spec, "packet:", 7) == 0 && spec[7] != '\0')) {
+        const char *ifn = (spec[0] == 'v') ? (spec + 5) : (spec + 7);
+        out->net_mode = ETH_BACKEND_PACKET;
+        safe_copy(out->net_ifname, sizeof(out->net_ifname), ifn);
+        return true;
+    }
+    if (strncmp(spec, "pcap:", 5) == 0 && spec[5] != '\0') {
+        out->net_mode = ETH_BACKEND_PCAP;
+        safe_copy(out->net_ifname, sizeof(out->net_ifname), spec + 5);
+        return true;
+    }
+    if (strncmp(spec, "chaos:", 6) == 0 && spec[6] != '\0') {
+        out->net_mode = ETH_BACKEND_CHAOS;
+        safe_copy(out->net_chaos_addr, sizeof(out->net_chaos_addr), spec + 6);
+        return true;
+    }
+    return false;
+}
+
 void emu_machine_config_init_defaults(EmuMachineConfig *cfg) {
     if (!cfg) {
         return;
@@ -1213,29 +1262,7 @@ static s7_pointer scm_define_machine(s7_scheme *sc, s7_pointer args) {
             if (!s7_is_string(v)) {
                 return s7_wrong_type_arg_error(sc, "define-machine :eth1/:eth2", 0, v, "string spec");
             }
-            const char *es = s7_string(v);
-            EmuMachineExtraNetCfg *en = &tmp.extra_net[eidx];
-            if (strcmp(es, "none") == 0) {
-                en->net_mode = ETH_BACKEND_NONE;
-            } else if (strcmp(es, "user") == 0 || strcmp(es, "slirp") == 0) {
-                en->net_mode = ETH_BACKEND_USER;
-                en->net_chaos_addr[0] = '\0';
-            } else if (strncmp(es, "user+chaos:", 11) == 0 && es[11] != '\0') {
-                en->net_mode = ETH_BACKEND_USER;
-                safe_copy(en->net_chaos_addr, sizeof(en->net_chaos_addr), es + 11);
-            } else if (strncmp(es, "tap:", 4) == 0 && es[4] != '\0') {
-                en->net_mode = ETH_BACKEND_TAP;
-                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 4);
-            } else if (strncmp(es, "veth:", 5) == 0 && es[5] != '\0') {
-                en->net_mode = ETH_BACKEND_PACKET;
-                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 5);
-            } else if (strncmp(es, "pcap:", 5) == 0 && es[5] != '\0') {
-                en->net_mode = ETH_BACKEND_PCAP;
-                safe_copy(en->net_ifname, sizeof(en->net_ifname), es + 5);
-            } else if (strncmp(es, "chaos:", 6) == 0 && es[6] != '\0') {
-                en->net_mode = ETH_BACKEND_CHAOS;
-                safe_copy(en->net_chaos_addr, sizeof(en->net_chaos_addr), es + 6);
-            } else {
+            if (!emu_eth_parse_extra_spec(s7_string(v), &tmp.extra_net[eidx])) {
                 return s7_wrong_type_arg_error(sc, "define-machine :eth1/:eth2", 0, v,
                                                "none|user|tap:..|veth:..|pcap:..|chaos:..");
             }

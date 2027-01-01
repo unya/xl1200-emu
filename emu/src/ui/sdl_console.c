@@ -2126,6 +2126,71 @@ static bool tab_ensure_texture(SDL_Renderer *ren, SDL_Texture **ptex,
     return true;
 }
 
+static void render_bw_surface(SDL_Renderer *ren, SDL_Texture *tex,
+                              const SdlConsoleState *state, const SDL_FRect *phys_dst,
+                              uint8_t slb_brightness) {
+    uint8_t mod = slb_brightness_to_color_mod(slb_brightness);
+    if (state->height > state->vram_h && state->vram_h > 0U) {
+        float vram_frac = (float)state->vram_h / (float)state->height;
+        float phys_vram_h = phys_dst->h * vram_frac;
+        SDL_FRect src_vram = { 0.0f, 0.0f, (float)state->width, (float)state->vram_h };
+        SDL_FRect dst_vram = { phys_dst->x, phys_dst->y, phys_dst->w, phys_vram_h };
+        SDL_FRect src_bar = {
+            0.0f, (float)state->vram_h,
+            (float)state->width, (float)(state->height - state->vram_h)
+        };
+        SDL_FRect dst_bar = {
+            phys_dst->x, phys_dst->y + phys_vram_h,
+            phys_dst->w, phys_dst->h - phys_vram_h
+        };
+        (void)SDL_SetTextureColorMod(tex, mod, mod, mod);
+        SDL_RenderTexture(ren, tex, &src_vram, &dst_vram);
+        (void)SDL_SetTextureColorMod(tex, 255U, 255U, 255U);
+        SDL_RenderTexture(ren, tex, &src_bar, &dst_bar);
+    } else {
+        (void)SDL_SetTextureColorMod(tex, mod, mod, mod);
+        SDL_RenderTexture(ren, tex, NULL, phys_dst);
+        (void)SDL_SetTextureColorMod(tex, 255U, 255U, 255U);
+    }
+}
+
+static bool render_tabbed_color_head(SdlConsoleState *state, SDL_Renderer *ren,
+                                     SdlColorHead *sub, int phys_w, int phys_h,
+                                     float sx, float sy, bool is_fs) {
+    uint32_t sub_th = (sub->total_h > 0U) ? sub->total_h : sub->fb_h;
+    if (!sub->enabled || !sub->visible || !sub->tabbed || !sub->argb ||
+        sub->fb_w == 0U || sub_th == 0U) {
+        return false;
+    }
+    bool created = false;
+    if (!tab_ensure_texture(ren, &sub->tab_tex, sub->fb_w, sub_th, state->scale_mode, &created)) {
+        return false;
+    }
+    if (created || sub->tab_tex_dirty) {
+        SDL_UpdateTexture(sub->tab_tex, NULL, sub->argb, (int)(sub->fb_w * sizeof(uint32_t)));
+        sub->tab_tex_dirty = false;
+    }
+    int top_log = (is_fs || state->overlay.render == NULL)
+                      ? 0
+                      : (XL1200_TOP_MENUBAR_HEIGHT +
+                         (state_has_tabbed_displays(state) ? XL1200_TABBAR_HEIGHT : 0));
+    float top_phys = (float)top_log * sy;
+    float avail_phys_h = ((float)phys_h > top_phys) ? ((float)phys_h - top_phys) : 1.0f;
+    SDL_FRect sub_phys_dst;
+    compute_scaled_rect_offset(0.0f, top_phys, (float)phys_w, avail_phys_h,
+                               sub->fb_w, sub_th, state->scale_mode, &sub_phys_dst);
+    sub->last_dst_rect.x = sub_phys_dst.x / sx;
+    sub->last_dst_rect.y = sub_phys_dst.y / sy;
+    sub->last_dst_rect.w = sub_phys_dst.w / sx;
+    sub->last_dst_rect.h = sub_phys_dst.h / sy;
+    sub->last_fb_rect = sub->last_dst_rect;
+    if (sub_th > 0U && sub->fb_h > 0U) {
+        sub->last_fb_rect.h = sub->last_dst_rect.h * ((float)sub->fb_h / (float)sub_th);
+    }
+    SDL_RenderTexture(ren, sub->tab_tex, NULL, &sub_phys_dst);
+    return true;
+}
+
 static void color_head_render_present(SdlConsoleState *state, uint32_t h) {
     if (!state || h >= SDL_CONSOLE_MAX_COLOR_HEADS) {
         return;
@@ -2173,13 +2238,6 @@ static void color_head_render_present(SdlConsoleState *state, uint32_t h) {
     bool drew_tab = false;
     if (is_primary) {
         state_sanitize_active_tab(state);
-        int top_log = (is_fs || state->overlay.render == NULL)
-                          ? 0
-                          : (XL1200_TOP_MENUBAR_HEIGHT +
-                             (state_has_tabbed_displays(state) ? XL1200_TABBAR_HEIGHT : 0));
-        float top_phys = (float)top_log * sy;
-        float avail_phys_h = ((float)phys_h > top_phys) ? ((float)phys_h - top_phys) : 1.0f;
-
         if (state->active_tab == -2 && state->bw_visible && state->bw_tabbed &&
             state->pixels && state->width > 0U && state->height > 0U) {
             bool created = false;
@@ -2188,6 +2246,12 @@ static void color_head_render_present(SdlConsoleState *state, uint32_t h) {
                 (void)created;
                 SDL_UpdateTexture(state->bw_tab_tex, NULL, state->pixels,
                                   (int)(state->width * sizeof(uint32_t)));
+                int top_log = (is_fs || state->overlay.render == NULL)
+                                  ? 0
+                                  : (XL1200_TOP_MENUBAR_HEIGHT +
+                                     (state_has_tabbed_displays(state) ? XL1200_TABBAR_HEIGHT : 0));
+                float top_phys = (float)top_log * sy;
+                float avail_phys_h = ((float)phys_h > top_phys) ? ((float)phys_h - top_phys) : 1.0f;
                 SDL_FRect bw_phys_dst;
                 compute_scaled_rect_offset(0.0f, top_phys, (float)phys_w, avail_phys_h,
                                            state->width, state->height, state->scale_mode,
@@ -2204,57 +2268,13 @@ static void color_head_render_present(SdlConsoleState *state, uint32_t h) {
                 uint8_t cur_brightness = state->owner
                                              ? __atomic_load_n(&state->owner->slb_brightness, __ATOMIC_ACQUIRE)
                                              : 70U;
-                uint8_t mod = slb_brightness_to_color_mod(cur_brightness);
-                if (state->height > state->vram_h && state->vram_h > 0U) {
-                    float vram_frac = (float)state->vram_h / (float)state->height;
-                    float phys_vram_h = bw_phys_dst.h * vram_frac;
-                    SDL_FRect src_vram = { 0.0f, 0.0f, (float)state->width, (float)state->vram_h };
-                    SDL_FRect dst_vram = { bw_phys_dst.x, bw_phys_dst.y, bw_phys_dst.w, phys_vram_h };
-                    SDL_FRect src_bar = { 0.0f, (float)state->vram_h, (float)state->width,
-                                          (float)(state->height - state->vram_h) };
-                    SDL_FRect dst_bar = { bw_phys_dst.x, bw_phys_dst.y + phys_vram_h,
-                                          bw_phys_dst.w, bw_phys_dst.h - phys_vram_h };
-                    (void)SDL_SetTextureColorMod(state->bw_tab_tex, mod, mod, mod);
-                    SDL_RenderTexture(hd->ren, state->bw_tab_tex, &src_vram, &dst_vram);
-                    (void)SDL_SetTextureColorMod(state->bw_tab_tex, 255U, 255U, 255U);
-                    SDL_RenderTexture(hd->ren, state->bw_tab_tex, &src_bar, &dst_bar);
-                } else {
-                    (void)SDL_SetTextureColorMod(state->bw_tab_tex, mod, mod, mod);
-                    SDL_RenderTexture(hd->ren, state->bw_tab_tex, NULL, &bw_phys_dst);
-                    (void)SDL_SetTextureColorMod(state->bw_tab_tex, 255U, 255U, 255U);
-                }
+                render_bw_surface(hd->ren, state->bw_tab_tex, state, &bw_phys_dst, cur_brightness);
                 drew_tab = true;
             }
         } else if (state->active_tab > 0 && state->active_tab < (int)SDL_CONSOLE_MAX_COLOR_HEADS) {
-            SdlColorHead *sub = &state->heads[(uint32_t)state->active_tab];
-            uint32_t sub_th = (sub->total_h > 0U) ? sub->total_h : sub->fb_h;
-            if (sub->enabled && sub->visible && sub->tabbed && sub->argb &&
-                sub->fb_w > 0U && sub_th > 0U) {
-                bool created = false;
-                if (tab_ensure_texture(hd->ren, &sub->tab_tex,
-                                       sub->fb_w, sub_th, state->scale_mode, &created)) {
-                    if (created || sub->tab_tex_dirty) {
-                        SDL_UpdateTexture(sub->tab_tex, NULL, sub->argb,
-                                          (int)(sub->fb_w * sizeof(uint32_t)));
-                        sub->tab_tex_dirty = false;
-                    }
-                    SDL_FRect sub_phys_dst;
-                    compute_scaled_rect_offset(0.0f, top_phys, (float)phys_w, avail_phys_h,
-                                               sub->fb_w, sub_th, state->scale_mode,
-                                               &sub_phys_dst);
-                    sub->last_dst_rect.x = sub_phys_dst.x / sx;
-                    sub->last_dst_rect.y = sub_phys_dst.y / sy;
-                    sub->last_dst_rect.w = sub_phys_dst.w / sx;
-                    sub->last_dst_rect.h = sub_phys_dst.h / sy;
-                    sub->last_fb_rect = sub->last_dst_rect;
-                    if (sub_th > 0U && sub->fb_h > 0U) {
-                        sub->last_fb_rect.h = sub->last_dst_rect.h *
-                                              ((float)sub->fb_h / (float)sub_th);
-                    }
-                    SDL_RenderTexture(hd->ren, sub->tab_tex, NULL, &sub_phys_dst);
-                    drew_tab = true;
-                }
-            }
+            drew_tab = render_tabbed_color_head(state, hd->ren,
+                                                &state->heads[(uint32_t)state->active_tab],
+                                                phys_w, phys_h, sx, sy, is_fs);
         }
     }
 
@@ -3099,71 +3119,16 @@ void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
         if (!state->color_primary) {
             state_sanitize_active_tab(state);
             if (state->active_tab >= 0 && state->active_tab < (int)SDL_CONSOLE_MAX_COLOR_HEADS) {
-                SdlColorHead *sub = &state->heads[(uint32_t)state->active_tab];
-                uint32_t sub_th = (sub->total_h > 0U) ? sub->total_h : sub->fb_h;
-                if (sub->enabled && sub->visible && sub->tabbed && sub->argb &&
-                    sub->fb_w > 0U && sub_th > 0U) {
-                    bool created = false;
-                    if (tab_ensure_texture(state->renderer, &sub->tab_tex,
-                                           sub->fb_w, sub_th, state->scale_mode, &created)) {
-                        if (created || sub->tab_tex_dirty) {
-                            SDL_UpdateTexture(sub->tab_tex, NULL, sub->argb,
-                                              (int)(sub->fb_w * sizeof(uint32_t)));
-                            sub->tab_tex_dirty = false;
-                        }
-                        int top_log = (is_fullscreen || state->overlay.render == NULL)
-                                          ? 0
-                                          : (XL1200_TOP_MENUBAR_HEIGHT +
-                                             (state_has_tabbed_displays(state) ? XL1200_TABBAR_HEIGHT : 0));
-                        float top_phys = (float)top_log * sy;
-                        float avail_phys_h = ((float)phys_h > top_phys) ? ((float)phys_h - top_phys) : 1.0f;
-                        SDL_FRect sub_phys_dst;
-                        compute_scaled_rect_offset(0.0f, top_phys, (float)phys_w, avail_phys_h,
-                                                   sub->fb_w, sub_th, state->scale_mode,
-                                                   &sub_phys_dst);
-                        sub->last_dst_rect.x = sub_phys_dst.x / sx;
-                        sub->last_dst_rect.y = sub_phys_dst.y / sy;
-                        sub->last_dst_rect.w = sub_phys_dst.w / sx;
-                        sub->last_dst_rect.h = sub_phys_dst.h / sy;
-                        sub->last_fb_rect = sub->last_dst_rect;
-                        if (sub_th > 0U && sub->fb_h > 0U) {
-                            sub->last_fb_rect.h = sub->last_dst_rect.h *
-                                                  ((float)sub->fb_h / (float)sub_th);
-                        }
-                        SDL_RenderTexture(state->renderer, sub->tab_tex, NULL, &sub_phys_dst);
-                        drew_tab = true;
-                    }
-                }
+                drew_tab = render_tabbed_color_head(state, state->renderer,
+                                                    &state->heads[(uint32_t)state->active_tab],
+                                                    phys_w, phys_h, sx, sy, is_fullscreen);
             }
         }
 
         if (!drew_tab) {
             uint8_t cur_brightness = __atomic_load_n(&con->slb_brightness, __ATOMIC_ACQUIRE);
             state->prev_slb_brightness = cur_brightness;
-            uint8_t mod = slb_brightness_to_color_mod(cur_brightness);
-
-            if (state->height > state->vram_h && state->vram_h > 0U) {
-                float vram_frac = (float)state->vram_h / (float)state->height;
-                float phys_vram_h = phys_dst.h * vram_frac;
-                SDL_FRect src_vram = { 0.0f, 0.0f, (float)state->width, (float)state->vram_h };
-                SDL_FRect dst_vram = { phys_dst.x, phys_dst.y, phys_dst.w, phys_vram_h };
-                SDL_FRect src_bar = {
-                    0.0f, (float)state->vram_h,
-                    (float)state->width, (float)(state->height - state->vram_h)
-                };
-                SDL_FRect dst_bar = {
-                    phys_dst.x, phys_dst.y + phys_vram_h,
-                    phys_dst.w, phys_dst.h - phys_vram_h
-                };
-                (void)SDL_SetTextureColorMod(state->texture, mod, mod, mod);
-                SDL_RenderTexture(state->renderer, state->texture, &src_vram, &dst_vram);
-                (void)SDL_SetTextureColorMod(state->texture, 255U, 255U, 255U);
-                SDL_RenderTexture(state->renderer, state->texture, &src_bar, &dst_bar);
-            } else {
-                (void)SDL_SetTextureColorMod(state->texture, mod, mod, mod);
-                SDL_RenderTexture(state->renderer, state->texture, NULL, &phys_dst);
-                (void)SDL_SetTextureColorMod(state->texture, 255U, 255U, 255U);
-            }
+            render_bw_surface(state->renderer, state->texture, state, &phys_dst, cur_brightness);
         }
 
         if (!state->color_primary) {
@@ -3190,7 +3155,7 @@ void sdl_console_flush_present(Xl1200Console *con, bool texture_dirty) {
                                            false,
                                            hd0->label[0] ? hd0->label : "FrameThrower CCU");
         } else {
-            if (con->status_bar_enabled && hd0->argb &&
+            if (state->active_tab == -1 && con->status_bar_enabled && hd0->argb &&
                 hd0->total_h >= (hd0->fb_h + XL1200_STATUS_BAR_HEIGHT)) {
                 color_head_draw_primary_bezel(state, con);
                 if (hd0->tex) {

@@ -2683,17 +2683,13 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
             }
         }
 
-        /* Forward-compatible optional trailing tagged chunks ("VME0", "ESDI", "XIO0", "SEXT") */
+        /* Forward-compatible optional trailing tagged chunks ("VME0", "ESDI", "XIO0", "SEXT", ...) */
         vme_chunks_offset = sr.pos;
         while (sr.pos < sr.len) {
             uint32_t chunk_tag = 0U;
             uint32_t chunk_len = 0U;
             if (!snap_read_u32(&sr, &chunk_tag) ||
                 !snap_read_u32(&sr, &chunk_len) ||
-                (chunk_tag != SNAP_CHUNK_VME_MAGIC &&
-                 chunk_tag != SNAP_CHUNK_ESDI_MAGIC &&
-                 chunk_tag != SNAP_CHUNK_XIO_MAGIC &&
-                 chunk_tag != SNAP_CHUNK_SEXT_MAGIC) ||
                 (size_t)chunk_len > (sr.len - sr.pos)) {
                 free(payload);
                 return IVORY_ERR_BAD_FORMAT;
@@ -2853,6 +2849,9 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
     }
 
     /* Restore optional VME0 & heap peripheral state chunks */
+    bool saw_esdi = false;
+    bool saw_xio = false;
+    bool saw_sext = false;
     if (vme_chunks_offset > 0U && api != NULL) {
         SnapReader vsr = { payload, (size_t)payload_size, vme_chunks_offset };
         while (vsr.pos < vsr.len) {
@@ -2885,24 +2884,38 @@ IvoryStatus ivory_snap_load_buf(const uint8_t *data, size_t data_len,
                 }
             } else if (chunk_tag == SNAP_CHUNK_ESDI_MAGIC && chunk_len > 0U &&
                        api->merlin_esdi_load_state != NULL) {
+                saw_esdi = true;
                 IvoryStatus est = api->merlin_esdi_load_state(board, cdata, (size_t)chunk_len);
                 if (est != IVORY_OK && overlay_status == IVORY_OK) {
                     overlay_status = est;
                 }
             } else if (chunk_tag == SNAP_CHUNK_XIO_MAGIC && chunk_len > 0U &&
                        api->merlin_extra_io_load_state != NULL) {
+                saw_xio = true;
                 IvoryStatus xst = api->merlin_extra_io_load_state(board, cdata, (size_t)chunk_len);
                 if (xst != IVORY_OK && overlay_status == IVORY_OK) {
                     overlay_status = xst;
                 }
             } else if (chunk_tag == SNAP_CHUNK_SEXT_MAGIC && chunk_len > 0U &&
                        api->console_hw_load_ext_state != NULL) {
+                saw_sext = true;
                 IvoryStatus sst = api->console_hw_load_ext_state(board, cdata, (size_t)chunk_len);
                 if (sst != IVORY_OK && overlay_status == IVORY_OK) {
                     overlay_status = sst;
                 }
             }
             vsr.pos += (size_t)chunk_len;
+        }
+    }
+    if (api != NULL) {
+        if (!saw_esdi && api->merlin_esdi_load_state != NULL) {
+            (void)api->merlin_esdi_load_state(board, NULL, 0U);
+        }
+        if (!saw_xio && api->merlin_extra_io_load_state != NULL) {
+            (void)api->merlin_extra_io_load_state(board, NULL, 0U);
+        }
+        if (!saw_sext && api->console_hw_load_ext_state != NULL) {
+            (void)api->console_hw_load_ext_state(board, NULL, 0U);
         }
     }
 

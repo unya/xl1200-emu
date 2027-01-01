@@ -61,8 +61,11 @@ def _is_term(line):
 
 
 def send_over_socket(sock, cmd, timeout):
+    clean = cmd.rstrip("\r\n")
+    if "\n" in clean or "\r" in clean:
+        raise ValueError("IPC command must be a single line (embedded CR/LF is not allowed)")
     sock.settimeout(timeout)
-    sock.sendall((cmd.rstrip("\r\n") + "\n").encode("utf-8"))
+    sock.sendall((clean + "\n").encode("utf-8"))
     buf = b""
     lines = []
     while True:

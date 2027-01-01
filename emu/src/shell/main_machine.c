@@ -71,52 +71,7 @@ bool main_eth_has_rx(const MainEthBackends *eb) {
 }
 
 bool main_eth_parse_extra_spec(const char *spec, EmuMachineExtraNetCfg *out) {
-    if (!out) {
-        return false;
-    }
-    uint8_t saved_mac[6];
-    bool saved_has_mac = out->has_custom_mac;
-    memcpy(saved_mac, out->mac, 6U);
-    memset(out, 0, sizeof(*out));
-    memcpy(out->mac, saved_mac, 6U);
-    out->has_custom_mac = saved_has_mac;
-
-    if (!spec || spec[0] == '\0' || strcmp(spec, "none") == 0) {
-        out->net_mode = ETH_BACKEND_NONE;
-        return true;
-    }
-    if (strcmp(spec, "user") == 0 || strcmp(spec, "slirp") == 0) {
-        out->net_mode = ETH_BACKEND_USER;
-        return true;
-    }
-    if (strncmp(spec, "user+chaos:", 11) == 0 && spec[11] != '\0') {
-        out->net_mode = ETH_BACKEND_USER;
-        snprintf(out->net_chaos_addr, sizeof(out->net_chaos_addr), "%.127s", spec + 11);
-        return true;
-    }
-    if (strncmp(spec, "tap:", 4) == 0 && spec[4] != '\0') {
-        out->net_mode = ETH_BACKEND_TAP;
-        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", spec + 4);
-        return true;
-    }
-    if ((strncmp(spec, "veth:", 5) == 0 && spec[5] != '\0') ||
-        (strncmp(spec, "packet:", 7) == 0 && spec[7] != '\0')) {
-        const char *ifn = (spec[0] == 'v') ? (spec + 5) : (spec + 7);
-        out->net_mode = ETH_BACKEND_PACKET;
-        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", ifn);
-        return true;
-    }
-    if (strncmp(spec, "pcap:", 5) == 0 && spec[5] != '\0') {
-        out->net_mode = ETH_BACKEND_PCAP;
-        snprintf(out->net_ifname, sizeof(out->net_ifname), "%.63s", spec + 5);
-        return true;
-    }
-    if (strncmp(spec, "chaos:", 6) == 0 && spec[6] != '\0') {
-        out->net_mode = ETH_BACKEND_CHAOS;
-        snprintf(out->net_chaos_addr, sizeof(out->net_chaos_addr), "%.127s", spec + 6);
-        return true;
-    }
-    return false;
+    return emu_eth_parse_extra_spec(spec, out);
 }
 
 void main_eth_format_extra_spec(const EmuMachineExtraNetCfg *cfg, char *out, size_t cap) {

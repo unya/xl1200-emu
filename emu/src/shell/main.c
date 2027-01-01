@@ -3303,7 +3303,6 @@ int main(int argc, char **argv) {
                             }
                         }
                         if (sdl_opened) {
-                            sdl_console_flush_present(&board->console, tex_dirty);
                             for (uint32_t hi = 0U; hi < SDL_CONSOLE_MAX_COLOR_HEADS; hi++) {
                                 if (color_present_now[hi]) {
                                     sdl_console_present_color_head(&board->console, hi, color_present_ptr[hi],
@@ -3313,6 +3312,7 @@ int main(int argc, char **argv) {
                                                                    color_dinfo[hi].label);
                                 }
                             }
+                            sdl_console_flush_present(&board->console, tex_dirty);
                         }
                         serial_host_poll(&serial_host);
                         if (main_eth_has_rx(&eth_backends)) {
